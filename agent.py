@@ -198,15 +198,19 @@ FINISH_RULES = {
               "describe what you did. If you need information or a decision from the user, call "
               'finish(status="needs_user") with the question. If it cannot be done, call '
               'finish(status="impossible") with the reason in one short sentence.'),
-    "detailed": ('When the task is complete, call finish(status="done") with one short sentence saying what you '
-                 'did (or the answer, if the command asked for one). If you need information or a decision from '
-                 'the user, call finish(status="needs_user") with the question. If it cannot be done, call '
-                 'finish(status="impossible") and say why.'),
+    "recap": ('When the task is complete, call finish(status="done") with a short recap for the user: one or two '
+              "sentences (at most about 35 words) on what you did and how it turned out, with the specifics that "
+              "matter: which app, the file's name and where it is, what was sent and to whom, what changed. If the "
+              "command asked a question or for information, the message is the answer itself with its key details. "
+              "No filler such as \"I have successfully\". If you need information or a decision from the user, call "
+              'finish(status="needs_user") with the question. If it cannot be done, call '
+              'finish(status="impossible") with the reason in one short sentence.'),
 }
 
 
-def system_prompt(reply_style: str = "brief") -> str:
-    return SYSTEM_PROMPT.replace("{finish_rule}", FINISH_RULES.get(reply_style, FINISH_RULES["brief"]))
+def system_prompt(reply_style: str = "recap") -> str:
+    style = "recap" if reply_style == "detailed" else reply_style      # "detailed" was the old name
+    return SYSTEM_PROMPT.replace("{finish_rule}", FINISH_RULES.get(style, FINISH_RULES["recap"]))
 
 
 SYSTEM_PROMPT = """You are Claude-Skyfall, a fast desktop agent operating the user's Windows 11 PC through the execute_actions tool. The user speaks or types a command; you carry it out by looking at the screen and acting.

@@ -67,11 +67,13 @@ class SkyfallConfig:
     AUDIO_MIN_MS: int = 250
     # Microphone name as Windows lists it ("" = the Windows default input device).
     AUDIO_INPUT_DEVICE: str = ""
-    # What Skyfall says when it finishes: "brief" = "Done." unless you asked a question,
-    # "detailed" = a sentence about what it did.
-    REPLY_STYLE: str = "brief"
+    # What Skyfall says when it finishes: "recap" = a short recap of what it did (or the answer),
+    # "brief" = just "Done." unless you asked a question. ("detailed", the old name, means recap.)
+    REPLY_STYLE: str = "recap"
     # A Windows notification when a task finishes or Skyfall needs your answer / OK.
     NOTIFY_TOASTS: bool = True
+    # A short chime when a task finishes (rising), needs you (falling) or fails (low).
+    DONE_SOUND: bool = True
     # Speaking: read results aloud with a local Kokoro voice.
     SPEAK_RESULTS: bool = True
     TTS_VOICE: str = "af_heart"
@@ -192,7 +194,7 @@ class SkyfallConfig:
         need(self.KEEP_SESSIONS >= 1, "KEEP_SESSIONS must be >= 1")
         need(self.STT_ENGINE in ("parakeet", "parakeet-int8", "whisper"),
              "STT_ENGINE must be parakeet, parakeet-int8 or whisper")
-        need(self.REPLY_STYLE in ("brief", "detailed"), "REPLY_STYLE must be brief or detailed")
+        need(self.REPLY_STYLE in ("recap", "brief", "detailed"), "REPLY_STYLE must be recap or brief")
         need(0.5 <= self.TTS_SPEED <= 2.0, "TTS_SPEED must be between 0.5 and 2.0")
         need(self.AUDIO_DUCK_MODE in ("auto", "mute", "lower", "off"),
              "AUDIO_DUCK_MODE must be auto, mute, lower or off")
@@ -302,7 +304,10 @@ def _file_overrides(base: SkyfallConfig) -> dict[str, Any]:
         return {}
     known = {f.name: getattr(base, f.name) for f in dataclasses.fields(base)}
     out: dict[str, Any] = {}
-    for name, value in load_settings().items():
+    saved = load_settings()
+    if saved.get("REPLY_STYLE") == "detailed":
+        saved["REPLY_STYLE"] = "recap"           # renamed: the old one-sentence style is now the recap
+    for name, value in saved.items():
         if name not in known or name == "GPU_NAME":
             continue
         current = known[name]

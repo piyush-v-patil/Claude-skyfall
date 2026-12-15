@@ -112,12 +112,44 @@ def sentences(text: str) -> list[str]:
     return out
 
 
+# ----------------------------------------------------------------- chimes
+# (frequency Hz, start s) per note. Done rises (E5 -> B5), "needs you" falls (B5 -> G5), a problem is low.
+CHIMES = {
+    "done": ((659.25, 0.0), (987.77, 0.085)),
+    "attention": ((987.77, 0.0), (783.99, 0.11)),
+    "error": ((392.0, 0.0), (311.13, 0.13)),
+}
+_chime_cache: dict[str, np.ndarray] = {}
+
+
+def chime(kind: str) -> np.ndarray:
+    """A short, soft bell: a sine with gentle overtones, a quick attack and a natural decay."""
+    if kind not in _chime_cache:
+        sr, dur = SAMPLE_RATE, 0.55
+        t = np.arange(int(sr * dur), dtype=np.float32) / sr
+        out = np.zeros_like(t)
+        for freq, start in CHIMES.get(kind, CHIMES["done"]):
+            tt = np.clip(t - start, 0.0, None)
+            on = (t >= start).astype(np.float32)
+            env = on * np.minimum(1.0, tt / 0.006) * np.exp(-tt / 0.14)
+            tone = (np.sin(2 * np.pi * freq * tt) + 0.32 * np.sin(2 * np.pi * 2 * freq * tt)
+                    + 0.08 * np.sin(2 * np.pi * 3.01 * freq * tt))
+            out += env * tone
+        out *= 0.3 / max(1e-6, float(np.max(np.abs(out))))          # gentle, never startling
+        fade = int(sr * 0.04)
+        out[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
+        _chime_cache[kind] = out.astype(np.float32)
+    return _chime_cache[kind]
+
+
 # --------------------------------------------------------------- speaker
 class Speaker:
     """``say(text)`` returns at once; speech plays in the background until done or ``stop()``."""
 
-    def __init__(self, enabled: bool = True, voice: str = "af_heart", speed: float = 1.05) -> None:
+    def __init__(self, enabled: bool = True, voice: str = "af_heart", speed: float = 1.05,
+                 sounds: bool = True) -> None:
         self.enabled = enabled
+        self.sounds = sounds          # a chime when a task finishes or needs you
         self.voice = voice
         self.speed = speed
         self.error: str | None = None
@@ -137,14 +169,18 @@ class Speaker:
         if self.enabled:
             threading.Thread(target=self._ensure_loaded, name="tts-load", daemon=True).start()
 
-    def say(self, text: str, *, force: bool = False, voice: str | None = None, speed: float | None = None) -> None:
-        if not (self.enabled or force):
-            return
-        text = speakable(text)
-        if not text:
+    def say(self, text: str, *, force: bool = False, voice: str | None = None, speed: float | None = None,
+            sound: str | None = None) -> None:
+        """Speak ``text`` (if speaking is on), after a ``sound`` chime (if sounds are on)."""
+        play_sound = sound is not None and self.sounds
+        speak = self.enabled or force
+        text = speakable(text) if speak else ""
+        if not text and not play_sound:
             return
         self.stop()
         gen = self._gen
+        if play_sound:
+            self._audio.put((gen, chime(sound)))
         for piece in sentences(text):
             self._texts.put((gen, piece, voice or self.voice, speed or self.speed))
 

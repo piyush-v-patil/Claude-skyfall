@@ -124,7 +124,7 @@ class SkyfallApp:
 
         from speech_output import Speaker  # noqa: PLC0415
 
-        self.speaker = Speaker(cfg.SPEAK_RESULTS, cfg.TTS_VOICE, cfg.TTS_SPEED)
+        self.speaker = Speaker(cfg.SPEAK_RESULTS, cfg.TTS_VOICE, cfg.TTS_SPEED, sounds=cfg.DONE_SOUND)
         self.speaker.preload()
         # Task finished or Skyfall needs the user: a Windows notification plus a short spoken line.
         self.ui.on_confirm_needed = self._announce_confirm
@@ -261,7 +261,7 @@ class SkyfallApp:
         kind = OUTCOME_KIND.get(status)
         if kind is None or not message:
             return
-        self.speaker.say(message)
+        self.speaker.say(message, sound={"done": "done", "question": "attention"}.get(kind, "error"))
         if self.cfg.NOTIFY_TOASTS:
             # A bare "Done." says nothing in a notification: show which command finished instead.
             bare = message.strip().rstrip(".!").lower() in ("done", "ok", "all done")
@@ -270,7 +270,7 @@ class SkyfallApp:
 
     def _announce_confirm(self, title: str, detail: str) -> None:
         """Skyfall is waiting for Allow / Deny on a risky action."""
-        self.speaker.say(f"{title} Press Enter to allow, or Escape to deny.")
+        self.speaker.say(f"{title} Press Enter to allow, or Escape to deny.", sound="attention")
         if self.cfg.NOTIFY_TOASTS:
             self.ui.notify("Skyfall needs your OK", f"{title} {detail}\nEnter allows, Esc denies.", "confirm")
 

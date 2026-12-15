@@ -707,6 +707,13 @@ class SettingsWindow(QWidget):
                 else:
                     self._speaker.stop()
 
+        def sound_toggled(value: bool) -> None:
+            us.save_settings({"DONE_SOUND": bool(value)})
+            if self._speaker is not None:
+                self._speaker.sounds = bool(value)
+                if value:
+                    self._speaker.say("", sound="done")          # let them hear it
+
         def play_preview() -> None:
             apply()
             if self._speaker is not None:
@@ -719,10 +726,15 @@ class SettingsWindow(QWidget):
         switch.toggled.connect(toggled)
         if self._speaker is None:
             preview.setEnabled(False)
+        sound_switch = ToggleSwitch(bool(getattr(self.cfg, "DONE_SOUND", True)))
+        sound_switch.toggled.connect(sound_toggled)
         return [
+            self._row("Sound when finished", "A soft chime when a task is done, a different one when Skyfall "
+                      "needs you, and a low one if something went wrong.", sound_switch),
             self._combo_row("REPLY_STYLE", "Replies",
-                            "Brief: Skyfall just says \u201cDone\u201d unless you asked a question.",
-                            [("brief", "Brief"), ("detailed", "Say what was done")]),
+                            "What Skyfall says when it finishes: what it did, or just \u201cDone\u201d. "
+                            "Questions are always answered.",
+                            [("recap", "Short recap"), ("brief", "Just \u201cDone\u201d")]),
             self._toggle_row("NOTIFY_TOASTS", "Notifications",
                              "A Windows notification when a task finishes or Skyfall needs your answer or OK.",
                              True),

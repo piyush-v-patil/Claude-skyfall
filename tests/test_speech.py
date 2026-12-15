@@ -147,11 +147,41 @@ def test_parakeet_engine_is_used_and_whisper_is_the_fallback(monkeypatch: pytest
     assert fell_back == [True]
 
 
-def test_brief_replies_are_the_default() -> None:
-    assert SkyfallConfig().REPLY_STYLE == "brief"
-    brief, detailed = agent.system_prompt("brief"), agent.system_prompt("detailed")
-    assert 'exactly "Done."' in brief and "do not describe what you did" in brief
-    assert "saying what you did" in detailed
-    assert "{finish_rule}" not in brief + detailed
+def test_short_recap_is_the_default_and_done_is_an_option() -> None:
+    assert SkyfallConfig().REPLY_STYLE == "recap"
+    recap, brief = agent.system_prompt("recap"), agent.system_prompt("brief")
+    assert "short recap" in recap and "which app" in recap
+    assert 'exactly "Done."' in brief
+    assert agent.system_prompt("detailed") == recap               # the old name still works
+    assert "{finish_rule}" not in recap + brief
     with pytest.raises(ValueError):
         dataclasses.replace(SkyfallConfig(), REPLY_STYLE="chatty").validate()
+
+
+def test_chimes_are_short_soft_and_distinct() -> None:
+    sounds = {k: so.chime(k) for k in ("done", "attention", "error")}
+    for k, a in sounds.items():
+        assert 0.3 < a.size / so.SAMPLE_RATE < 0.7, k               # short
+        assert float(np.max(np.abs(a))) <= 0.31, k                  # never loud
+        assert abs(float(a[-1])) < 1e-3, k                          # no click at the end
+    assert not np.array_equal(sounds["done"], sounds["attention"])
+
+
+def test_chime_plays_before_the_recap(speaker) -> None:  # noqa: ANN001
+    sp, spoken, played = speaker
+    sp.say("Saved notes.txt to Documents.", sound="done")
+    _wait(lambda: spoken and len(played) > 3)
+    assert spoken[0][0] == "Saved notes.txt to Documents."
+    _wait(lambda: not sp.speaking and sp._audio.empty())
+    sp.enabled = False
+    played.clear()
+    spoken.clear()
+    sp.say("Done.", sound="done")                                   # speaking off: the chime still plays
+    _wait(lambda: played)
+    assert played and spoken == []
+    _wait(lambda: not sp.speaking and sp._audio.empty())
+    sp.sounds = False
+    played.clear()
+    sp.say("Done.", sound="done")
+    time.sleep(0.2)
+    assert played == []                                            # both off: silence
