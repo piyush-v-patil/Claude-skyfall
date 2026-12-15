@@ -29,6 +29,7 @@ class SkyfallConfig:
     # ------------------------------------------------------------------ hardware
     USE_GPU: bool = True
     CUDA_DEVICE: str = "cuda:0"
+    ENABLE_VOICE: bool = True
 
     # -------------------------------------------------------------------- models
     FAST_MODEL: str = "claude-haiku-5-5"
@@ -111,9 +112,10 @@ class SkyfallConfig:
     KILL_WINDOW_MS: int = 400
 
     # ------------------------------------------------------------------ overlay
-    OVERLAY_POSITION: str = "top_center"
+    OVERLAY_POSITION: str = "bottom_center"
     OVERLAY_ACCENT: str = "#FF8A4C"
     OVERLAY_AUTOHIDE_SEC: float = 4.0
+    OVERLAY_IDLE_HANDLE: bool = True      # slim resting handle at the screen edge while idle
 
     # -------------------------------------------------------------- logging
     LOG_DIR: str = "logs"
@@ -243,9 +245,45 @@ def resolve_hardware(cfg: SkyfallConfig) -> SkyfallConfig:
     return dataclasses.replace(cfg, GPU_NAME=f"{name} {arch}")
 
 
+def _file_overrides(base: SkyfallConfig) -> dict[str, Any]:
+    """Values saved from the Settings window (lowest precedence after the defaults)."""
+    try:
+        from user_settings import load_settings  # noqa: PLC0415 - avoids a cycle at import time
+    except ImportError:
+        return {}
+    known = {f.name: getattr(base, f.name) for f in dataclasses.fields(base)}
+    out: dict[str, Any] = {}
+    for name, value in load_settings().items():
+        if name not in known or name == "GPU_NAME":
+            continue
+        current = known[name]
+        if isinstance(current, bool) and isinstance(value, bool):
+            out[name] = value
+        elif isinstance(current, bool):
+            continue
+        elif isinstance(current, (int, float)) and isinstance(value, (int, float)):
+            out[name] = type(current)(value)
+        elif isinstance(current, str) and isinstance(value, str):
+            out[name] = value
+        else:
+            log.warning("ignoring setting %s=%r (wrong type)", name, value)
+    return out
+
+
 def load_config(**overrides: Any) -> SkyfallConfig:
+    """Defaults < Settings window (settings.json) < SKYFALL_* environment < command line."""
     base = SkyfallConfig()
-    merged = {**_env_overrides(base), **overrides}
+    saved = _file_overrides(base)
+    merged = {**saved, **_env_overrides(base), **overrides}
     cfg = dataclasses.replace(base, **merged) if merged else base
-    cfg.validate()
+    try:
+        cfg.validate()
+    except ValueError as exc:
+        if not saved:
+            raise
+        # A bad value in settings.json must never stop Skyfall from starting.
+        log.warning("ignoring saved settings (%s)", exc)
+        merged = {**_env_overrides(base), **overrides}
+        cfg = dataclasses.replace(base, **merged) if merged else base
+        cfg.validate()
     return resolve_hardware(cfg)

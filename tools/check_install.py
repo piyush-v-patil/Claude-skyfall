@@ -41,7 +41,8 @@ PACKAGES: list[tuple[str, str, bool]] = [
     ("faster_whisper", "faster-whisper", False),
 ]
 
-PROJECT_MODULES = ["config", "telemetry", "os_control", "perception", "voice_input", "agent", "overlay"]
+PROJECT_MODULES = ["config", "telemetry", "os_control", "perception", "voice_input", "agent", "overlay",
+                   "user_settings", "settings_window"]
 
 
 class Report:

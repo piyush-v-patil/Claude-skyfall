@@ -6,6 +6,9 @@
     python main.py --no-voice           # text command bar only
     python main.py --run "open notepad and type hello"   # one-shot, then exit
 
+The desktop shortcut runs skyfall.pyw with pythonw.exe instead: same app, no console
+window (output goes to logs/console.log). Settings live in the tray icon menu.
+
 Hotkeys:  Ctrl+Shift+Space (hold) talk · Ctrl+Shift+Enter type · Esc Esc stop
 """
 
@@ -32,7 +35,38 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--no-voice", action="store_true", help="disable the microphone / Whisper")
     ap.add_argument("--run", metavar="COMMAND", help="run one command, then exit")
     ap.add_argument("--log-level", default=None, help="DEBUG, INFO, WARNING")
+    ap.add_argument("--wait-pid", type=int, default=0, help=argparse.SUPPRESS)  # used by Restart
     return ap.parse_args()
+
+
+_INSTANCE_MUTEX = 0
+
+
+def _wait_for_exit(pid: int, timeout_s: float = 20.0) -> None:
+    import ctypes  # noqa: PLC0415
+
+    synchronize = 0x00100000
+    handle = ctypes.windll.kernel32.OpenProcess(synchronize, False, pid)
+    if handle:
+        ctypes.windll.kernel32.WaitForSingleObject(handle, int(timeout_s * 1000))
+        ctypes.windll.kernel32.CloseHandle(handle)
+
+
+def _claim_single_instance() -> bool:
+    """One Skyfall per user session: a second launch just points at the tray icon."""
+    import ctypes  # noqa: PLC0415
+
+    global _INSTANCE_MUTEX
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    _INSTANCE_MUTEX = kernel32.CreateMutexW(None, False, "Local\\Claude-Skyfall-Instance")
+    already_exists = 183
+    if ctypes.get_last_error() == already_exists:
+        ctypes.windll.user32.MessageBoxW(
+            None, "Claude-Skyfall is already running.\n\nIts icon is in the system tray "
+            "(click ^ next to the clock). Click it to open Settings.", "Claude-Skyfall", 0x40)
+        return False
+    return True
 
 
 def _setup_logging(level: str) -> None:
@@ -79,15 +113,18 @@ class SkyfallApp:
         self.ui = OverlayController(
             accent=cfg.OVERLAY_ACCENT, position=cfg.OVERLAY_POSITION, autohide_s=cfg.OVERLAY_AUTOHIDE_SEC,
             on_command=self._on_text_command, on_stop=self._on_kill, on_quit=self.app.quit,
-            on_open_logs=lambda: os.startfile(str(self.session.dir)),  # noqa: S606 - opens Explorer
-            confirm_flag=self.hotkeys.confirm_pending)
+            on_open_logs=self.open_logs,
+            confirm_flag=self.hotkeys.confirm_pending, idle_handle=cfg.OVERLAY_IDLE_HANDLE,
+            hint=f"Hold {_key_label(cfg.HOTKEY_VOICE)} to talk  \u00b7  {_key_label(cfg.HOTKEY_TEXT)} to type",
+            on_settings=self.open_settings)
+        self._settings_window: Any = None
         self.perception.ignore_hwnds.add(self.ui.window.hwnd)
 
         self.agent = SkyfallAgent(cfg, self.perception, self.ui, self.session)
         self.agent.warm_up()
 
         self.voice: VoiceCommandListener | None = None
-        if not args.no_voice:
+        if cfg.ENABLE_VOICE:
             self.voice = VoiceCommandListener(
                 cfg, speculative_capture=self._speculative_capture, on_command=self._on_voice_command,
                 on_state=self.ui.state, on_level=self.ui.level)
@@ -182,6 +219,31 @@ class SkyfallApp:
         return True
 
     # ------------------------------------------------------------ shutdown
+    def open_settings(self) -> None:
+        from settings_window import SettingsWindow  # noqa: PLC0415 - only when asked for
+
+        if self._settings_window is None:
+            self._settings_window = SettingsWindow(
+                self.cfg, on_restart=self.restart, on_open_logs=self.open_logs,
+                icon=self.ui.tray.icon())
+        win = self._settings_window
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+    def open_logs(self) -> None:
+        os.startfile(str(self.session.dir.parent))  # noqa: S606 - opens Explorer
+
+    def restart(self) -> None:
+        """Start a fresh, console-less Skyfall (it waits for this one to exit), then quit."""
+        import subprocess  # noqa: PLC0415
+
+        from user_settings import CREATE_NO_WINDOW, gui_command  # noqa: PLC0415
+
+        cmd = [*gui_command(), "--wait-pid", str(os.getpid())]
+        subprocess.Popen(cmd, creationflags=CREATE_NO_WINDOW, close_fds=True)  # noqa: S603 - fixed argv
+        self.app.quit()
+
     def shutdown(self) -> None:
         self.log.info("shutting down")
         self.agent.abort()
@@ -195,17 +257,29 @@ class SkyfallApp:
         self.session.close()
 
 
+def _key_label(hotkey: str) -> str:
+    """'ctrl+shift+space' -> 'Ctrl+Shift+Space'."""
+    return "+".join(part.strip().capitalize() for part in hotkey.split("+"))
+
+
 def main() -> int:
     args = _parse_args()
     if not osc.IS_WINDOWS:
         print("Claude-Skyfall drives the Windows desktop and only runs on Windows 10 2004+ / Windows 11.")
         return 2
 
+    if args.wait_pid:
+        _wait_for_exit(args.wait_pid)
+    if not _claim_single_instance():
+        return 0
+
     from config import load_config  # noqa: PLC0415
 
     overrides: dict[str, Any] = {}
     if args.cpu:
         overrides["USE_GPU"] = False
+    if args.no_voice:
+        overrides["ENABLE_VOICE"] = False
     if args.debug_frames:
         overrides["DEBUG_SAVE_FRAMES"] = True
     _setup_logging(args.log_level or os.environ.get("SKYFALL_LOG_LEVEL", "INFO"))
@@ -219,6 +293,19 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("Claude-Skyfall")
     app.setQuitOnLastWindowClosed(False)
+
+    # Not connected to Claude yet: ask once, in a window, before starting the agent.
+    from user_settings import credential_status  # noqa: PLC0415
+
+    if credential_status() is None:
+        from PySide6.QtGui import QIcon  # noqa: PLC0415
+
+        from overlay import make_tray_icon_pixmap  # noqa: PLC0415
+        from settings_window import SignInDialog  # noqa: PLC0415
+
+        if not SignInDialog(icon=QIcon(make_tray_icon_pixmap())).exec():
+            print("Not connected to Claude - exiting.")
+            return 0
 
     skyfall = SkyfallApp(cfg, app, args)
     app.aboutToQuit.connect(skyfall.shutdown)

@@ -1,0 +1,504 @@
+"""Settings window (opened from the tray icon) and the "Connect to Claude" dialog.
+
+Both follow the overlay's look: near-black surfaces, hairline borders, one accent.
+Every change is saved to settings.json immediately; options that the running
+agent has already loaded show a "Restart to apply" bar.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import sys
+import threading
+from collections.abc import Callable
+from typing import Any
+
+from PySide6.QtCore import (
+    Property,
+    QEasingCurve,
+    QPointF,
+    QPropertyAnimation,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter
+from PySide6.QtWidgets import (
+    QAbstractButton,
+    QComboBox,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+import user_settings as us
+
+ACCENT = "#FF8A4C"
+
+STYLE = """
+QWidget#root, QDialog { background: #0E0E11; }
+QLabel { color: #F0F0F3; }
+QLabel[role="title"] { font-size: 17pt; font-weight: 600; }
+QLabel[role="sub"] { color: #8A8A96; }
+QLabel[role="section"] { color: #8A8A96; font-size: 8pt; font-weight: 600; letter-spacing: 1px; }
+QLabel[role="name"] { font-size: 10pt; }
+QLabel[role="desc"] { color: #8A8A96; font-size: 8.5pt; }
+QLabel[role="status-ok"] { color: #34D399; }
+QLabel[role="status-bad"] { color: #FBBF24; }
+QFrame#card { background: #16161A; border: 1px solid rgba(255,255,255,0.07); border-radius: 14px; }
+QFrame#sep { background: rgba(255,255,255,0.06); max-height: 1px; min-height: 1px; border: none; }
+QFrame#restartBar { background: rgba(255,138,76,0.10); border: 1px solid rgba(255,138,76,0.35);
+                    border-radius: 12px; }
+QPushButton { color: #E8E8EE; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.10);
+              border-radius: 15px; padding: 6px 16px; font-size: 9.5pt; }
+QPushButton:hover { background: rgba(255,255,255,0.12); }
+QPushButton:disabled { color: #5A5A66; }
+QPushButton[kind="primary"] { background: #F0F0F3; color: #111114; border: 1px solid #F0F0F3; font-weight: 600; }
+QPushButton[kind="primary"]:hover { background: #FFFFFF; border-color: #FFFFFF; }
+QPushButton[kind="link"] { background: transparent; border: none; color: #8A8A96; padding: 6px 8px; }
+QPushButton[kind="link"]:hover { color: #F0F0F3; }
+QComboBox, QSpinBox, QLineEdit { color: #F0F0F3; background: #1D1D22; border: 1px solid rgba(255,255,255,0.10);
+              border-radius: 8px; padding: 5px 10px; min-height: 20px; font-size: 9.5pt; }
+QComboBox:hover, QSpinBox:hover, QLineEdit:focus { border-color: rgba(255,255,255,0.22); }
+QComboBox::drop-down { border: none; width: 22px; }
+QComboBox QAbstractItemView { background: #1D1D22; color: #F0F0F3; border: 1px solid rgba(255,255,255,0.10);
+              selection-background-color: rgba(255,138,76,0.35); outline: none; }
+QSpinBox::up-button, QSpinBox::down-button { width: 0; border: none; }
+QScrollArea { border: none; background: transparent; }
+QScrollBar:vertical { background: transparent; width: 8px; margin: 4px; }
+QScrollBar::handle:vertical { background: rgba(255,255,255,0.14); border-radius: 3px; min-height: 30px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+"""
+
+
+def _font() -> QFont:
+    f = QFont()
+    f.setFamilies(["Segoe UI Variable Text", "Segoe UI", "Inter", "Arial"])
+    f.setPointSizeF(9.5)
+    return f
+
+
+def _dark_title_bar(widget: QWidget) -> None:
+    """Ask DWM for a dark title bar (Windows 10 20H1+ / 11)."""
+    if sys.platform != "win32":
+        return
+    try:
+        value = ctypes.c_int(1)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(int(widget.winId()), 20, ctypes.byref(value),
+                                                   ctypes.sizeof(value))
+    except OSError:
+        pass
+
+
+def _label(text: str, role: str) -> QLabel:
+    lbl = QLabel(text)
+    lbl.setProperty("role", role)
+    lbl.setWordWrap(role in ("desc", "sub"))
+    return lbl
+
+
+def _button(text: str, kind: str = "") -> QPushButton:
+    b = QPushButton(text)
+    if kind:
+        b.setProperty("kind", kind)
+    b.setCursor(Qt.CursorShape.PointingHandCursor)
+    return b
+
+
+class ToggleSwitch(QAbstractButton):
+    """An animated on/off switch."""
+
+    def __init__(self, checked: bool = False, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setChecked(checked)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pos = 1.0 if checked else 0.0
+        self._anim = QPropertyAnimation(self, b"knob", self)
+        self._anim.setDuration(160)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.toggled.connect(self._animate)
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt override
+        return QSize(42, 24)
+
+    def _get_knob(self) -> float:
+        return self._pos
+
+    def _set_knob(self, v: float) -> None:
+        self._pos = v
+        self.update()
+
+    knob = Property(float, _get_knob, _set_knob)
+
+    def _animate(self, on: bool) -> None:
+        self._anim.stop()
+        self._anim.setStartValue(self._pos)
+        self._anim.setEndValue(1.0 if on else 0.0)
+        self._anim.start()
+
+    def paintEvent(self, _event) -> None:  # noqa: ANN001, N802 - Qt override
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(1, 2, 40, 22)
+        off, on = QColor(255, 255, 255, 30), QColor(ACCENT)
+        t = self._pos
+        track = QColor(int(off.red() + (on.red() - off.red()) * t), int(off.green() + (on.green() - off.green()) * t),
+                       int(off.blue() + (on.blue() - off.blue()) * t), int(off.alpha() + (255 - off.alpha()) * t))
+        if not self.isEnabled():
+            track.setAlpha(60)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(track)
+        p.drawRoundedRect(r, 11, 11)
+        p.setBrush(QColor(255, 255, 255) if self.isEnabled() else QColor(140, 140, 150))
+        p.drawEllipse(QPointF(r.left() + 11 + t * 18, r.center().y()), 8, 8)
+        p.end()
+
+
+# ----------------------------------------------------------------------------- sign-in dialog
+class SignInDialog(QDialog):
+    """Connect Skyfall to Claude: browser sign-in (default) or an API key."""
+
+    _progress = Signal(str)
+    _finished = Signal(bool, str)
+
+    def __init__(self, parent: QWidget | None = None, icon: QIcon | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Connect Claude-Skyfall")
+        if icon is not None:
+            self.setWindowIcon(icon)
+        self.setFont(_font())
+        self.setStyleSheet(STYLE)
+        self.setMinimumWidth(460)
+        self._proc: Any = None
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(28, 26, 28, 22)
+        lay.setSpacing(10)
+        lay.addWidget(_label("Connect to Claude", "title"))
+        lay.addWidget(_label("Skyfall needs a Claude Console account (platform.claude.com), billed per use. "
+                             "Claude.ai and Claude Code subscriptions can't be used by other apps.", "sub"))
+        lay.addSpacing(8)
+
+        self.btn_browser = _button("Sign in with browser", "primary")
+        self.btn_key = _button("Use an API key")
+        row = QHBoxLayout()
+        row.addWidget(self.btn_browser)
+        row.addWidget(self.btn_key)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+        self.key_row = QWidget()
+        kr = QHBoxLayout(self.key_row)
+        kr.setContentsMargins(0, 4, 0, 0)
+        self.key_edit = QLineEdit()
+        self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.key_edit.setPlaceholderText("sk-ant-...")
+        self.btn_save_key = _button("Save", "primary")
+        kr.addWidget(self.key_edit, 1)
+        kr.addWidget(self.btn_save_key)
+        self.key_row.hide()
+        lay.addWidget(self.key_row)
+
+        self.status = _label("", "desc")
+        lay.addWidget(self.status)
+        lay.addWidget(_label("Using Claude Code too? If it says its /login is expiring, run /login there first, "
+                             "or it may switch to this sign-in and bill your Claude Code use to it.", "desc"))
+        lay.addSpacing(4)
+        bottom = QHBoxLayout()
+        bottom.addStretch(1)
+        self.btn_close = _button("Not now", "link")
+        bottom.addWidget(self.btn_close)
+        lay.addLayout(bottom)
+
+        self.btn_browser.clicked.connect(self._browser)
+        self.btn_key.clicked.connect(self._show_key)
+        self.btn_save_key.clicked.connect(self._save_key)
+        self.key_edit.returnPressed.connect(self._save_key)
+        self.btn_close.clicked.connect(self.reject)
+        self._progress.connect(self.status.setText)
+        self._finished.connect(self._done)
+        self._poll = QTimer(self)
+        self._poll.setInterval(500)
+        self._poll.timeout.connect(self._check_login)
+
+    def showEvent(self, event) -> None:  # noqa: ANN001, N802 - Qt override
+        super().showEvent(event)
+        _dark_title_bar(self)
+
+    def _busy(self, busy: bool) -> None:
+        self.btn_browser.setEnabled(not busy)
+        self.btn_key.setEnabled(not busy)
+
+    def _show_key(self) -> None:
+        self.key_row.show()
+        self.key_edit.setFocus()
+        self.status.setText("Create a key at platform.claude.com/settings/keys. It is saved to your "
+                            "Windows user account, never to a file.")
+
+    def _save_key(self) -> None:
+        key = self.key_edit.text().strip()
+        if not key.startswith("sk-ant-"):
+            self.status.setText("That doesn't look like an Anthropic API key (it starts with sk-ant-).")
+            return
+        us.save_api_key(key)
+        self.key_edit.clear()
+        self.accept()
+
+    def _browser(self) -> None:
+        self._busy(True)
+        self.status.setText("Getting ready...")
+
+        def work() -> None:
+            try:
+                ant = us.find_ant()
+                if not ant:
+                    self._progress.emit("Downloading the sign-in tool (one time)...")
+                    ant = us.install_ant()
+                self._proc = us.start_browser_login(ant)
+                self._progress.emit("Finish signing in in your browser, then come back here.")
+            except Exception as exc:  # noqa: BLE001 - shown to the user
+                self._finished.emit(False, f"Couldn't start the browser sign-in: {exc}")
+
+        threading.Thread(target=work, name="sign-in", daemon=True).start()
+        self._poll.start()
+
+    def _check_login(self) -> None:
+        proc = self._proc
+        if proc is None or proc.poll() is None:
+            return
+        self._poll.stop()
+        out = (proc.stdout.read() if proc.stdout else "") or ""
+        self._proc = None
+        if us.credential_status():
+            self._finished.emit(True, "")
+        else:
+            last = out.strip().splitlines()[-1] if out.strip() else "sign-in was not completed"
+            self._finished.emit(False, f"Not connected yet: {last}")
+
+    def _done(self, ok: bool, message: str) -> None:
+        self._busy(False)
+        if ok:
+            self.accept()
+        else:
+            self._poll.stop()
+            self.status.setText(message)
+
+    def reject(self) -> None:
+        self._poll.stop()
+        if self._proc is not None and self._proc.poll() is None:
+            self._proc.kill()
+        super().reject()
+
+
+# ----------------------------------------------------------------------------- settings window
+class SettingsWindow(QWidget):
+    """Tray -> Settings. `cfg` is the configuration the running app loaded."""
+
+    POSITIONS = (("bottom_center", "Bottom center"), ("top_center", "Top center"), ("bottom_right", "Bottom right"))
+
+    def __init__(self, cfg: Any, on_restart: Callable[[], None], on_open_logs: Callable[[], None],
+                 icon: QIcon | None = None) -> None:
+        super().__init__(None)
+        self.cfg = cfg
+        self._on_restart = on_restart
+        self._icon = icon
+        self.setObjectName("root")
+        self.setWindowTitle("Claude-Skyfall Settings")
+        if icon is not None:
+            self.setWindowIcon(icon)
+        self.setFont(_font())
+        self.setStyleSheet(STYLE)
+        self.resize(540, 720)
+        self.setMinimumWidth(480)
+        self._pending = False
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        body.setObjectName("root")
+        scroll.setWidget(body)
+        outer.addWidget(scroll)
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(28, 26, 28, 18)
+        lay.setSpacing(8)
+
+        lay.addWidget(_label("Settings", "title"))
+        lay.addWidget(_label("Changes are saved as you make them.", "sub"))
+
+        # Connection
+        self.account_status = QLabel()
+        self.account_btn = _button("Sign in...")
+        self.account_btn.clicked.connect(self._sign_in)
+        lay.addWidget(self._section("CONNECTION", [
+            self._row("Claude account", "", self._wrap(self.account_status, self.account_btn))]))
+        self._refresh_account()
+
+        # Input & safety
+        lay.addWidget(self._section("INPUT", [
+            self._toggle_row("ENABLE_VOICE", "Voice input",
+                             f"Hold {self._keys(cfg.HOTKEY_VOICE)} and speak. Off: type commands only.", True),
+            self._toggle_row("CONFIRM_DESTRUCTIVE", "Ask before risky actions",
+                             "Confirm deletes, closing unsaved windows and similar actions.", True),
+        ]))
+
+        # Performance
+        gpu_note = (f"Active on {cfg.GPU_NAME}." if cfg.USE_GPU and cfg.GPU_NAME else
+                    "Not active - running on the CPU." if not cfg.USE_GPU else "Active.")
+        lay.addWidget(self._section("PERFORMANCE", [
+            self._toggle_row("USE_GPU", "GPU acceleration",
+                             f"Use your NVIDIA GPU for vision and speech. {gpu_note}", True, value=self._saved_gpu()),
+        ]))
+
+        # Appearance
+        combo = QComboBox()
+        for key, text in self.POSITIONS:
+            combo.addItem(text, key)
+        combo.setCurrentIndex(max(0, [k for k, _ in self.POSITIONS].index(cfg.OVERLAY_POSITION)
+                                  if cfg.OVERLAY_POSITION in dict(self.POSITIONS) else 0))
+        combo.currentIndexChanged.connect(lambda _i: self._save("OVERLAY_POSITION", combo.currentData(), True))
+        lay.addWidget(self._section("APPEARANCE", [
+            self._row("Position", "Where the capsule appears on screen.", combo),
+            self._toggle_row("OVERLAY_IDLE_HANDLE", "Resting handle",
+                             "A slim handle stays at the screen edge while idle. Hover for hotkeys, click to type.",
+                             True),
+        ]))
+
+        # Limits
+        lay.addWidget(self._section("TASK LIMITS", [
+            self._spin_row("MAX_TURNS", "Steps per task", "Stop a task after this many screen updates.",
+                           5, 100, ""),
+            self._spin_row("MAX_TASK_SECONDS", "Time per task", "Stop a task that runs longer than this.",
+                           30, 1800, " s"),
+        ]))
+
+        # System
+        startup = ToggleSwitch(us.start_with_windows())
+        startup.toggled.connect(us.set_start_with_windows)
+        logs = _button("Open logs")
+        logs.clicked.connect(on_open_logs)
+        lay.addWidget(self._section("SYSTEM", [
+            self._row("Start with Windows", "Launch Skyfall in the background when you sign in.", startup),
+            self._toggle_row("DEBUG_SAVE_FRAMES", "Save debug screenshots",
+                             "Keep an annotated screenshot of every step in the logs folder.", True),
+            self._row("Logs", "Per-session timings and traces (last 5 sessions).", logs),
+        ]))
+        lay.addStretch(1)
+
+        # Restart bar
+        self.restart_bar = QFrame()
+        self.restart_bar.setObjectName("restartBar")
+        rb = QHBoxLayout(self.restart_bar)
+        rb.setContentsMargins(16, 10, 10, 10)
+        rb.addWidget(_label("Restart Skyfall to apply your changes.", "name"), 1)
+        btn = _button("Restart now", "primary")
+        btn.clicked.connect(self._on_restart)
+        rb.addWidget(btn)
+        self.restart_bar.hide()
+        wrap = QWidget()
+        wrap.setObjectName("root")
+        wl = QVBoxLayout(wrap)
+        wl.setContentsMargins(20, 0, 20, 16)
+        wl.addWidget(self.restart_bar)
+        outer.addWidget(wrap)
+
+    # --------------------------------------------------------------- helpers
+    @staticmethod
+    def _keys(hotkey: str) -> str:
+        return "+".join(p.strip().capitalize() for p in hotkey.split("+"))
+
+    def _saved_gpu(self) -> bool:
+        # Show what the user chose, not the CPU fallback the hardware check may have applied.
+        return bool(us.load_settings().get("USE_GPU", True))
+
+    def showEvent(self, event) -> None:  # noqa: ANN001, N802 - Qt override
+        super().showEvent(event)
+        _dark_title_bar(self)
+        self._refresh_account()
+
+    def _section(self, title: str, rows: list[QWidget]) -> QWidget:
+        box = QWidget()
+        v = QVBoxLayout(box)
+        v.setContentsMargins(0, 14, 0, 0)
+        v.setSpacing(8)
+        v.addWidget(_label(title, "section"))
+        card = QFrame()
+        card.setObjectName("card")
+        cv = QVBoxLayout(card)
+        cv.setContentsMargins(18, 6, 18, 6)
+        cv.setSpacing(0)
+        for i, row in enumerate(rows):
+            if i:
+                sep = QFrame()
+                sep.setObjectName("sep")
+                cv.addWidget(sep)
+            cv.addWidget(row)
+        v.addWidget(card)
+        return box
+
+    def _row(self, name: str, desc: str, control: QWidget) -> QWidget:
+        row = QWidget()
+        h = QHBoxLayout(row)
+        h.setContentsMargins(0, 10, 0, 10)
+        h.setSpacing(16)
+        text = QVBoxLayout()
+        text.setSpacing(2)
+        text.addWidget(_label(name, "name"))
+        if desc:
+            text.addWidget(_label(desc, "desc"))
+        h.addLayout(text, 1)
+        h.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
+        return row
+
+    def _wrap(self, *widgets: QWidget) -> QWidget:
+        w = QWidget()
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(12)
+        for x in widgets:
+            h.addWidget(x)
+        return w
+
+    def _toggle_row(self, field: str, name: str, desc: str, restart: bool, value: bool | None = None) -> QWidget:
+        sw = ToggleSwitch(bool(getattr(self.cfg, field)) if value is None else value)
+        sw.toggled.connect(lambda on: self._save(field, bool(on), restart))
+        return self._row(name, desc, sw)
+
+    def _spin_row(self, field: str, name: str, desc: str, lo: int, hi: int, suffix: str) -> QWidget:
+        sp = QSpinBox()
+        sp.setRange(lo, hi)
+        sp.setValue(int(getattr(self.cfg, field)))
+        sp.setSuffix(suffix)
+        sp.setFixedWidth(96)
+        sp.setAlignment(Qt.AlignmentFlag.AlignRight)
+        sp.valueChanged.connect(lambda v: self._save(field, int(v), True))
+        return self._row(name, desc, sp)
+
+    def _save(self, field: str, value: Any, restart: bool) -> None:
+        us.save_settings({field: value})
+        if restart and not self._pending:
+            self._pending = True
+            self.restart_bar.show()
+
+    def _refresh_account(self) -> None:
+        status = us.credential_status()
+        self.account_status.setText(us.describe_credential(status))
+        self.account_status.setProperty("role", "status-ok" if status else "status-bad")
+        self.account_status.style().unpolish(self.account_status)
+        self.account_status.style().polish(self.account_status)
+        self.account_btn.setText("Change..." if status else "Sign in...")
+
+    def _sign_in(self) -> None:
+        SignInDialog(self, self._icon).exec()
+        self._refresh_account()

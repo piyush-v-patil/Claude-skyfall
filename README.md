@@ -65,7 +65,30 @@ The installer does everything else and is safe to run again; every step is idemp
 | Connect to Claude | Keeps an existing `ANTHROPIC_API_KEY` or browser sign-in. Otherwise it downloads the Anthropic CLI and signs you in with your browser, or lets you paste an API key (input hidden; saved to your Windows user environment, never to a file). This needs a Claude Console account (platform.claude.com). A Claude.ai or Claude Code subscription can't be used by other apps. If you skip this step, the Skyfall shortcut asks you to sign in when it starts. |
 | Shortcuts | Adds **Claude-Skyfall** to the Desktop and the Start menu, then offers to launch it. |
 
-After that, start Skyfall from the shortcut or with **`run.bat`**. `run.bat` passes extra arguments on to `main.py`.
+After that, start Skyfall from the **Claude-Skyfall** shortcut. It runs quietly in the background, with no terminal
+window. Its icon sits in the system tray (click **^** next to the clock): click it for **Settings**, or right-click it
+for Stop, Logs and Quit. If Skyfall isn't connected to Claude yet, a sign-in window opens first.
+
+Prefer to watch the live timing HUD? Start **`run.bat`** instead. It opens Skyfall with a terminal and passes extra
+arguments on to `main.py`.
+
+### Settings
+
+<p align="center"><img alt="Settings window" src="docs/settings.png" width="420"></p>
+
+| Setting | What it does |
+|---|---|
+| Claude account | Shows whether Skyfall is connected and lets you sign in again or switch to an API key. |
+| Voice input | Hold-to-talk on or off. Off: type commands only. |
+| Ask before risky actions | Confirmation card before deletes, closing unsaved windows and similar actions. |
+| GPU acceleration | Use the NVIDIA GPU for vision and speech. Shows which GPU is active, or that Skyfall fell back to the CPU. |
+| Position, Resting handle | Where the capsule appears, and the slim handle that waits at the screen edge (hover for the hotkeys, click to type). |
+| Steps / Time per task | Limits for a single task. |
+| Start with Windows | Launch Skyfall in the background when you sign in to Windows. |
+| Save debug screenshots | Annotated screenshot of every step in the logs folder. |
+
+Settings are saved to `%APPDATA%\Claude-Skyfall\settings.json` as you change them, and updates keep them. Some
+settings need a restart: a **Restart now** bar appears when they do.
 
 Installer options, if you run it from a terminal:
 
@@ -115,8 +138,8 @@ python main.py --no-voice            # command bar only
 python main.py --run "open notepad and type hello"   # one-shot
 ```
 
-Any config field can be overridden with an environment variable such as `set SKYFALL_MAX_TURNS=40` or
-`set SKYFALL_USE_GPU=0`.
+Any config field can also be set with an environment variable such as `set SKYFALL_MAX_TURNS=40` or
+`set SKYFALL_USE_GPU=0`. Precedence: defaults < Settings window < environment < command-line flags.
 
 To control **elevated** windows (Task Manager, installers, admin terminals), run Skyfall from an elevated
 terminal. Windows blocks input from a non-elevated process into elevated windows (UIPI). Skyfall detects this
@@ -147,9 +170,12 @@ and reports it instead of failing silently.
 | `perception.py` | dxcam capture thread (30 FPS while active, 2 FPS idle) with mss fallback during UAC / Ctrl+Alt+Del; motion settlement; CUDA (`F.interpolate`, pinned memory) or NumPy / Pillow resize; WebP encode; bounded UI Automation walk. |
 | `voice_input.py` | Always-open 16 kHz mic stream with pre-roll; hold-to-talk; speculative capture at t=0; faster-whisper with automatic GPU-to-CPU fallback. |
 | `agent.py` | HTTP/2 client; prompt caching; rolling image pruning; Haiku/Sonnet routing; pydantic-validated action batches; UIA-first target resolution; confirmation of destructive actions. |
-| `overlay.py` | PySide6 dark-glass overlay. Never takes focus and is excluded from screen capture. Includes the tray icon. |
+| `overlay.py` | PySide6 capsule overlay: resting handle, voice-reactive waveform, action card, confirmations. Never takes focus and is excluded from screen capture. Includes the tray icon. |
+| `settings_window.py` | Tray **Settings** window and the **Connect to Claude** sign-in dialog. |
+| `user_settings.py` | `settings.json`, start-with-Windows, and the sign-in helpers (finds or downloads the Anthropic CLI, runs the browser sign-in with no console). |
+| `skyfall.pyw` | Console-less launcher used by the shortcut (`pythonw.exe`); output goes to `logs/console.log`. |
 | `telemetry.py` | Per-turn HUD line, task summary table, `logs/session_*/trace.jsonl` and annotated frames. |
-| `main.py` | Wiring, lifecycle and CLI flags. |
+| `main.py` | Wiring, lifecycle, CLI flags, single-instance guard, restart. |
 
 ### Where the speed comes from
 

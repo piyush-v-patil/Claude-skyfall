@@ -1,21 +1,22 @@
-"""The floating "dark glass" overlay (PySide6).
+"""The floating overlay (PySide6): a small, quiet capsule in the style of a dictation pill.
 
 A frameless, always-on-top, per-pixel-alpha window that never takes focus
 (WS_EX_NOACTIVATE) and is excluded from screen capture
 (WDA_EXCLUDEFROMCAPTURE), so Claude never sees it in screenshots and clicking
-its buttons never steals focus from the app being driven.
+it never steals focus from the app being driven.
 
 States::
 
-    idle         fully transparent
-    ready        "Ready" hint, fades out
-    listening    breathing orb driven by mic level + live waveform
-    transcribing orb shimmer
-    thinking     streams Claude's one-line intent, model chip on the right
-    acting       action checklist with per-step status
-    observing    same card, header "Looking…"
-    confirm      amber card with Deny (Esc) / Allow (Enter)
-    command      text field (Ctrl+Shift+Enter), Enter submits, Esc cancels
+    idle         a slim resting handle at the screen edge (hover: hotkey hint,
+                 click: command bar); fully hidden with OVERLAY_IDLE_HANDLE=False
+    ready        startup hint, then back to idle
+    listening    compact capsule with a live, voice-reactive waveform
+    transcribing the waveform settles into a travelling ripple
+    thinking     pulsing dot + Claude's one-line intent, model tag on the right
+    acting       the capsule opens into a card with the action checklist
+    observing    same card, header "Looking..."
+    confirm      card with Deny (Esc) / Allow (Enter)
+    command      wide capsule with a text field (Ctrl+Shift+Enter)
     done / question / error / stopped / refusal / impossible   result toasts
 
 All public methods of :class:`OverlayController` are thread-safe: they emit
@@ -55,26 +56,29 @@ import os_control as osc
 
 CANVAS_W = 620
 CANVAS_H = 330
-MARGIN = 14          # room for the soft shadow
-PILL_H = 56
-STEP_ROW = 26
+MARGIN = 16          # room for the soft shadow
+PILL_H = 40
+CARD_RADIUS = 18.0
+STEP_ROW = 24
 MAX_STEPS_SHOWN = 6
+HANDLE_W, HANDLE_H = 44.0, 7.0
+N_BARS = 15
 
-TEXT = QColor(242, 242, 245)
-TEXT_DIM = QColor(150, 150, 162)
+BODY = QColor(14, 14, 17, 238)
+HAIRLINE = QColor(255, 255, 255, 24)
+TEXT = QColor(240, 240, 243)
+TEXT_DIM = QColor(138, 138, 150)
+GREEN = QColor("#34D399")
+RED = QColor("#F87171")
+AMBER = QColor("#FBBF24")
+BLUE = QColor("#60A5FA")
 ACCENTS = {
-    "default": ("#FF8A4C", "#FF5C8A", "#7A5CFF"),
-    "done": ("#3DDC97", "#22B8A0", "#1E90FF"),
-    "error": ("#FF5A5F", "#FF2E63", "#B5179E"),
-    "confirm": ("#FFB020", "#FF8A4C", "#FF5C8A"),
-    "question": ("#4CA8FF", "#6C7BFF", "#A35CFF"),
-    "idle": ("#8A8A96", "#5A5A66", "#3A3A46"),
+    "default": ("#FF8A4C", "#FF5C8A", "#7A5CFF"),   # tray icon gradient; [0] is the UI accent
 }
-STATE_ACCENT = {
-    "done": "done", "error": "error", "stopped": "error", "refusal": "error", "impossible": "error",
-    "confirm": "confirm", "question": "question", "ready": "idle",
-}
+STATUS_COLOR = {"done": GREEN, "error": RED, "refusal": RED, "impossible": RED,
+                "question": BLUE, "confirm": AMBER, "stopped": QColor(160, 160, 170)}
 TERMINAL_STATES = {"done", "question", "error", "stopped", "refusal", "impossible", "ready"}
+BUSY_STATES = {"thinking", "acting", "observing"}
 
 
 def _font(size: float, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
@@ -84,6 +88,10 @@ def _font(size: float, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
     f.setWeight(weight)
     f.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
     return f
+
+
+def _clamp01(v: float) -> float:
+    return min(1.0, max(0.0, v))
 
 
 @dataclass
@@ -96,15 +104,20 @@ class OverlayWindow(QWidget):
     command_submitted = Signal(str)
     confirm_resolved = Signal(bool)
 
-    def __init__(self, accent: str, position: str, autohide_s: float) -> None:
+    def __init__(self, accent: str, position: str, autohide_s: float,
+                 idle_handle: bool = True, hint: str = "") -> None:
         super().__init__(None)
         self.position = position
         self.autohide_ms = int(autohide_s * 1000)
+        self.accent = QColor(accent)
         ACCENTS["default"] = (accent, ACCENTS["default"][1], ACCENTS["default"][2])
+        self.idle_handle = idle_handle
+        self.hint = hint or "Hold Ctrl+Shift+Space to talk  ·  click to type"
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
                             | Qt.WindowType.Tool | Qt.WindowType.NoDropShadowWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setMouseTracking(True)
         self.setFixedSize(CANVAS_W, CANVAS_H)
         self.setWindowTitle("Claude-Skyfall")
 
@@ -113,28 +126,36 @@ class OverlayWindow(QWidget):
         self.subline = ""
         self.model_chip = ""
         self.steps: list[StepView] = []
-        self.levels = [0.0] * 32
+        self.levels = [0.0] * 32          # recent mic levels (kept for callers / tests)
+        self.bars = [0.0] * N_BARS        # smoothed bar heights, 0..1
         self.level = 0.0
         self.phase = 0.0
+        self.hover = False
         self._t0 = time.perf_counter()
         self._prev_fg = 0
         self._hwnd = 0
         self._saved_text = ("", "")
 
-        self._pill_w = 56.0
-        self._pill_h = float(PILL_H)
-        self._target = (56.0, float(PILL_H))
+        self._pill_w, self._pill_h = HANDLE_W, HANDLE_H
+        self._target = (HANDLE_W, HANDLE_H)
+        self._anim_from = self._target
         self._anim = QVariantAnimation(self)
-        self._anim.setDuration(260)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.setDuration(320)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutQuint)
         self._anim.valueChanged.connect(self._on_anim)
-        self._anim_from = (56.0, float(PILL_H))
+
+        # Entrance: the capsule rises a few pixels off the screen edge while fading in.
+        self._rise = 1.0
+        self._rise_anim = QVariantAnimation(self)
+        self._rise_anim.setDuration(280)
+        self._rise_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._rise_anim.valueChanged.connect(self._on_rise)
 
         self._fade = QVariantAnimation(self)
-        self._fade.setDuration(220)
+        self._fade.setDuration(200)
         self._fade.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._fade.valueChanged.connect(lambda v: self.setWindowOpacity(float(v)))
-        # Hide (not just fade) when idle, so no invisible window ever eats clicks.
+        # Hide (not just fade) when idle without a handle, so no invisible window ever eats clicks.
         self._fade.finished.connect(self._after_fade)
 
         self._ticker = QTimer(self)
@@ -146,37 +167,37 @@ class OverlayWindow(QWidget):
 
         self.input = QLineEdit(self)
         self.input.setPlaceholderText("Ask Skyfall to do anything…")
-        self.input.setFont(_font(11.5))
+        self.input.setFont(_font(10.5))
         self.input.setFrame(False)
+        sel = f"rgba({self.accent.red()},{self.accent.green()},{self.accent.blue()},0.40)"
         self.input.setStyleSheet(
-            "QLineEdit { background: transparent; color: #F2F2F5; border: none; "
-            "selection-background-color: rgba(255,138,76,0.45); }"
-            "QLineEdit[placeholderText] { color: #8A8A96; }")
+            "QLineEdit { background: transparent; color: #F0F0F3; border: none; "
+            f"selection-background-color: {sel}; }}")
         self.input.returnPressed.connect(self._submit)
         self.input.hide()
 
-        self.btn_deny = self._make_button("Deny  ·  Esc", primary=False)
-        self.btn_allow = self._make_button("Allow  ·  Enter", primary=True)
+        self.btn_deny = self._make_button("Deny", "Esc", primary=False)
+        self.btn_allow = self._make_button("Allow", "Enter", primary=True)
         self.btn_deny.clicked.connect(lambda: self.confirm_resolved.emit(False))
         self.btn_allow.clicked.connect(lambda: self.confirm_resolved.emit(True))
 
         self.setWindowOpacity(0.0)
 
     # ------------------------------------------------------------- widgets
-    def _make_button(self, text: str, primary: bool) -> QPushButton:
-        b = QPushButton(text, self)
-        b.setFont(_font(9.5, QFont.Weight.DemiBold))
+    def _make_button(self, text: str, key: str, primary: bool) -> QPushButton:
+        b = QPushButton(f"{text}   {key}", self)
+        b.setFont(_font(9, QFont.Weight.DemiBold))
         b.setCursor(Qt.CursorShape.PointingHandCursor)
         b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         if primary:
             b.setStyleSheet(
-                "QPushButton { background: #FFB020; color: #1A1206; border: none; border-radius: 10px;"
-                " padding: 6px 14px; } QPushButton:hover { background: #FFC24D; }")
+                "QPushButton { background: #F0F0F3; color: #111114; border: 1px solid #F0F0F3; border-radius: 13px;"
+                " padding: 5px 14px; } QPushButton:hover { background: #FFFFFF; }")
         else:
             b.setStyleSheet(
-                "QPushButton { background: rgba(255,255,255,0.08); color: #E8E8EE; border: 1px solid "
-                "rgba(255,255,255,0.12); border-radius: 10px; padding: 6px 14px; }"
-                "QPushButton:hover { background: rgba(255,255,255,0.14); }")
+                "QPushButton { background: rgba(255,255,255,0.06); color: #D8D8DE; border: 1px solid "
+                "rgba(255,255,255,0.10); border-radius: 13px; padding: 5px 14px; }"
+                "QPushButton:hover { background: rgba(255,255,255,0.12); }")
         b.hide()
         return b
 
@@ -199,34 +220,40 @@ class OverlayWindow(QWidget):
         x = geo.center().x() - CANVAS_W // 2
         if self.position == "bottom_right":
             x = geo.right() - CANVAS_W - 8
-        y = geo.top() + 4 if self.position == "top_center" else geo.bottom() - CANVAS_H - 4
+        y = geo.top() if self.position == "top_center" else geo.bottom() - CANVAS_H + 1
         self.move(x, y)
 
     def _pill_rect(self) -> QRectF:
         x = (CANVAS_W - self._pill_w) / 2
         if self.position == "bottom_right":
             x = CANVAS_W - MARGIN - self._pill_w
-        y = MARGIN if self.position == "top_center" else CANVAS_H - MARGIN - self._pill_h
+        lift = 8.0 * self._rise
+        y = MARGIN - lift if self.position == "top_center" else CANVAS_H - MARGIN - self._pill_h + lift
         return QRectF(x, y, self._pill_w, self._pill_h)
 
+    def _text_w(self, text: str, size: float = 10.0, weight: QFont.Weight = QFont.Weight.Medium) -> float:
+        return QFontMetricsF(_font(size, weight)).horizontalAdvance(text)
+
     def _desired_size(self) -> tuple[float, float]:
-        fm = QFontMetricsF(_font(11))
         st = self.state
+        if st == "idle":
+            if self.hover:
+                return self._text_w(self.hint, 9) + 40, 30.0
+            return HANDLE_W, HANDLE_H
         if st == "command":
-            return 560.0, float(PILL_H)
-        if st == "listening":
-            return 340.0, float(PILL_H)
-        if st == "transcribing":
-            return 250.0, float(PILL_H)
+            return 540.0, 44.0
+        if st in ("listening", "transcribing"):
+            return 128.0, float(PILL_H)
         if st == "confirm":
-            return 470.0, 136.0
+            return 440.0, 124.0
         if st in ("acting", "observing") and self.steps:
             n = min(len(self.steps), MAX_STEPS_SHOWN)
-            return 470.0, PILL_H + n * STEP_ROW + 10.0
+            return 440.0, PILL_H + n * STEP_ROW + 12.0
         text = self.headline or self.subline
-        chip = 96 if self.model_chip and st == "thinking" else 0
-        w = 64 + fm.horizontalAdvance(text) + 28 + chip
-        return float(max(196, min(CANVAS_W - 2 * MARGIN, w))), float(PILL_H)
+        chip = self._text_w(self.model_chip, 7.5, QFont.Weight.DemiBold) + 26 if (
+            self.model_chip and st == "thinking") else 0
+        w = 44 + self._text_w(text) + 22 + chip
+        return float(max(150, min(CANVAS_W - 2 * MARGIN, w))), float(PILL_H)
 
     def _relayout(self) -> None:
         target = self._desired_size()
@@ -248,21 +275,30 @@ class OverlayWindow(QWidget):
         self._update_mask()
         self.update()
 
+    def _on_rise(self, v: Any) -> None:
+        self._rise = 1.0 - float(v)
+        self._place_children()
+        self._update_mask()
+        self.update()
+
     def _place_children(self) -> None:
         r = self._pill_rect()
         if self.state == "command":
-            self.input.setGeometry(int(r.left() + 58), int(r.top() + 14), int(r.width() - 76), 28)
+            self.input.setGeometry(int(r.left() + 40), int(r.top() + (r.height() - 26) / 2),
+                                   int(r.width() - 112), 26)
         if self.state == "confirm":
-            by = int(r.bottom() - 46)
+            by = int(r.bottom() - 40)
             self.btn_allow.adjustSize()
             self.btn_deny.adjustSize()
-            self.btn_allow.move(int(r.right() - 18 - self.btn_allow.width()), by)
-            self.btn_deny.move(int(self.btn_allow.x() - 10 - self.btn_deny.width()), by)
+            self.btn_allow.move(int(r.right() - 14 - self.btn_allow.width()), by)
+            self.btn_deny.move(int(self.btn_allow.x() - 8 - self.btn_deny.width()), by)
 
     def _update_mask(self) -> None:
-        r = self._pill_rect().adjusted(-6, -4, 6, 10)
+        r = self._pill_rect()
+        # Idle: a generous hover target around the slim handle; otherwise the capsule plus its shadow.
+        r = r.adjusted(-14, -12, 14, 12) if self.state == "idle" else r.adjusted(-6, -4, 6, 10)
         path = QPainterPath()
-        path.addRoundedRect(r, 30, 30)
+        path.addRoundedRect(r, 24, 24)
         self.setMask(QRegion(path.toFillPolygon().toPolygon()))
 
     # ---------------------------------------------------------------- state
@@ -271,15 +307,30 @@ class OverlayWindow(QWidget):
         prev = self.state
         self.state = state
         if state == "idle":
-            self._fade_to(0.0)
-            self._ticker.stop()
             self.input.hide()
             self._hide_confirm()
+            self.headline = self.subline = ""
+            self.steps = []
+            if self.idle_handle:
+                if not self.isVisible():
+                    self._place_on_active_screen()
+                    self.show()
+                self._fade_to(1.0)
+                self._relayout()
+            else:
+                self._fade_to(0.0)
+                self._ticker.stop()
+            self.update()
             return
+        self.hover = False
         if prev == "idle" or not self.isVisible():
             self._place_on_active_screen()
             self.show()
             self.raise_()
+            self._rise_anim.stop()
+            self._rise_anim.setStartValue(0.0)
+            self._rise_anim.setEndValue(1.0)
+            self._rise_anim.start()
         self._fade_to(1.0)
         if not self._ticker.isActive():
             self._ticker.start()
@@ -288,16 +339,17 @@ class OverlayWindow(QWidget):
         if state == "ready":
             self.headline, self.subline = msg or "Ready", ""
         elif state == "listening":
-            self.headline, self.levels = "Listening…", [0.0] * len(self.levels)
+            self.headline = "Listening"
+            self.levels = [0.0] * len(self.levels)
         elif state == "transcribing":
-            self.headline = "Transcribing…"
+            self.headline = "Transcribing"
         elif state == "thinking":
             self.headline = ""
             cmd = str(info.get("command", "")).strip()
             self.subline = f"“{cmd}”" if cmd else "Thinking…"
             model = str(info.get("model", ""))
-            self.model_chip = model.replace("claude-", "").replace("-", " ").upper()
-            self.model_chip = self.model_chip.replace(" 5 5", " 5.5")
+            chip = model.replace("claude-", "").replace("-", " ").upper()
+            self.model_chip = chip.replace(" 5 5", " 5.5")
             self.steps = []
         elif state == "acting":
             if prev == "confirm":
@@ -322,7 +374,7 @@ class OverlayWindow(QWidget):
         self.update()
 
     def _after_fade(self) -> None:
-        if self.state == "idle" and self.windowOpacity() <= 0.02:
+        if self.state == "idle" and not self.idle_handle and self.windowOpacity() <= 0.02:
             self.hide()
 
     def _fade_to(self, target: float) -> None:
@@ -331,6 +383,29 @@ class OverlayWindow(QWidget):
         self._fade.setEndValue(target)
         self._fade.start()
 
+    # ---------------------------------------------------------- idle handle
+    def enterEvent(self, event) -> None:  # noqa: ANN001, N802 - Qt override
+        super().enterEvent(event)
+        if self.state == "idle" and self.idle_handle:
+            self.hover = True
+            self._relayout()
+            self.update()
+
+    def leaveEvent(self, event) -> None:  # noqa: ANN001, N802 - Qt override
+        super().leaveEvent(event)
+        if self.hover:
+            self.hover = False
+            if self.state == "idle":
+                self._relayout()
+            self.update()
+
+    def mousePressEvent(self, event) -> None:  # noqa: ANN001, N802 - Qt override
+        if self.state == "idle" and event.button() == Qt.MouseButton.LeftButton:
+            self.open_command_bar(osc.foreground_window())
+            return
+        super().mousePressEvent(event)
+
+    # -------------------------------------------------------- command bar
     def open_command_bar(self, prev_fg: int) -> None:
         self._prev_fg = prev_fg
         self.set_state("command", {})
@@ -403,203 +478,245 @@ class OverlayWindow(QWidget):
     # ------------------------------------------------------------ animation
     def _tick(self) -> None:
         self.phase = time.perf_counter() - self._t0
+        self._step_bars()
         if self.state != "listening":
             self.level *= 0.85
         self.update()
 
+    def _step_bars(self) -> None:
+        """Ease each waveform bar toward its target so the motion stays smooth at 60 fps."""
+        t = self.phase
+        loud = _clamp01(self.level * 1.7)
+        for i in range(N_BARS):
+            if self.state == "listening":
+                envelope = math.sin(math.pi * (i + 0.5) / N_BARS) ** 0.9
+                jitter = 0.55 + 0.45 * math.sin(t * (5.1 + i * 0.73) + i * 1.9)
+                target = 0.14 + 0.86 * loud * envelope * jitter
+                k = 0.35
+            elif self.state == "transcribing":
+                target = 0.14 + 0.32 * max(0.0, math.sin(t * 5.2 - i * 0.55)) ** 2
+                k = 0.18
+            else:
+                target, k = 0.14, 0.2
+            self.bars[i] += (target - self.bars[i]) * k
+
     # -------------------------------------------------------------- painting
     def paintEvent(self, _event) -> None:  # noqa: ANN001, N802 - Qt override
-        if self.state == "idle" and self.windowOpacity() <= 0.01:
+        if self.windowOpacity() <= 0.01 and self.state == "idle" and not self.idle_handle:
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         r = self._pill_rect()
-        radius = min(28.0, r.height() / 2) if r.height() <= PILL_H + 1 else 22.0
+        capsule = r.height() <= PILL_H + 4.5
+        radius = r.height() / 2 if capsule else CARD_RADIUS
 
-        # Soft shadow: stacked translucent rounded rects.
-        for i in range(8, 0, -1):
-            sr = r.adjusted(-i * 0.8, -i * 0.4 + 2, i * 0.8, i * 1.1 + 2)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(0, 0, 0, int(10 + (8 - i) * 2.2)))
-            p.drawRoundedRect(sr, radius + i, radius + i)
+        if self.state == "idle" and not self.hover:
+            self._paint_handle(p, r)
+            p.end()
+            return
 
-        # Glass body.
-        body = QLinearGradient(r.topLeft(), r.bottomLeft())
-        body.setColorAt(0.0, QColor(36, 36, 42, 238))
-        body.setColorAt(1.0, QColor(16, 16, 20, 242))
-        p.setBrush(QBrush(body))
-        p.setPen(QPen(QColor(255, 255, 255, 30), 1.0))
-        p.drawRoundedRect(r, radius, radius)
-        # Top inner highlight.
-        hl = QLinearGradient(r.topLeft(), QPointF(r.left(), r.top() + 18))
-        hl.setColorAt(0.0, QColor(255, 255, 255, 26))
-        hl.setColorAt(1.0, QColor(255, 255, 255, 0))
-        p.setBrush(QBrush(hl))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.drawRoundedRect(r.adjusted(1, 1, -1, -1), radius - 1, radius - 1)
-
-        accent_key = STATE_ACCENT.get(self.state, "default")
-        colors = [QColor(c) for c in ACCENTS[accent_key]]
-        orb_c = QPointF(r.left() + 28, r.top() + PILL_H / 2)
-        self._paint_orb(p, orb_c, colors)
-
-        text_left = r.left() + 56
-        text_right = r.right() - 18
-        p.setFont(_font(11))
-
-        if self.state == "listening":
-            self._paint_wave(p, QRectF(text_left + 92, r.top() + 14, text_right - text_left - 92, 28), colors)
-            p.setPen(TEXT)
-            p.drawText(QRectF(text_left, r.top(), 90, PILL_H), Qt.AlignmentFlag.AlignVCenter, "Listening")
-        elif self.state == "command":
-            pass  # QLineEdit draws itself
-        elif self.state == "confirm":
-            p.setFont(_font(11.5, QFont.Weight.DemiBold))
-            p.setPen(TEXT)
-            p.drawText(QRectF(text_left, r.top() + 8, text_right - text_left, 40),
-                       Qt.AlignmentFlag.AlignVCenter, self.headline)
-            p.setFont(_font(10))
+        self._paint_body(p, r, radius)
+        st = self.state
+        if self.state == "idle":                       # hover hint
+            p.setFont(_font(9))
             p.setPen(TEXT_DIM)
-            p.drawText(QRectF(r.left() + 20, r.top() + PILL_H - 6, r.width() - 40, 36),
-                       int(Qt.AlignmentFlag.AlignLeft) | int(Qt.TextFlag.TextWordWrap), self.subline)
+            p.drawText(r, Qt.AlignmentFlag.AlignCenter, self.hint)
+        elif st in ("listening", "transcribing"):
+            self._paint_bars(p, r)
+        elif st == "command":
+            self._paint_dot(p, QPointF(r.left() + 22, r.center().y()), self.accent, pulse=False)
+            self._paint_keycap(p, r, "Enter")
+        elif st == "confirm":
+            self._paint_confirm(p, r)
         else:
-            chip_w = 0.0
-            if self.state == "thinking" and self.model_chip:
-                chip_w = self._paint_chip(p, r, self.model_chip)
-            main = self.headline or self.subline
-            is_dim = not self.headline
-            p.setFont(_font(11, QFont.Weight.Medium if not is_dim else QFont.Weight.Normal))
-            fm = QFontMetricsF(p.font())
-            avail = text_right - text_left - chip_w
-            if is_dim:
-                # Shimmer across "Thinking…" / "Looking…" / "Transcribing…".
-                grad = QLinearGradient(QPointF(text_left, 0), QPointF(text_left + avail, 0))
-                pos = (self.phase * 0.6) % 1.4 - 0.2
-
-                def clamp01(v: float) -> float:
-                    return min(1.0, max(0.0, v))
-
-                grad.setColorAt(clamp01(pos - 0.2), TEXT_DIM)
-                grad.setColorAt(clamp01(pos), TEXT)
-                grad.setColorAt(clamp01(pos + 0.2), TEXT_DIM)
-                p.setPen(QPen(QBrush(grad), 1))
-            else:
-                p.setPen(TEXT)
-            p.drawText(QRectF(text_left, r.top(), avail, PILL_H), Qt.AlignmentFlag.AlignVCenter,
-                       fm.elidedText(main, Qt.TextElideMode.ElideRight, avail))
-
-            if self.state in ("acting", "observing") and self.steps:
-                self._paint_steps(p, r, colors[0])
+            self._paint_status(p, r)
         p.end()
 
-    def _paint_orb(self, p: QPainter, c: QPointF, colors: list[QColor]) -> None:
-        t = self.phase
-        if self.state == "listening":
-            radius = 11 + 7 * min(1.0, self.level * 1.4) + 1.2 * math.sin(t * 6)
-        elif self.state in ("thinking", "transcribing", "observing", "acting"):
-            radius = 12 + 1.5 * math.sin(t * 3.2)
-        else:
-            radius = 12 + 0.8 * math.sin(t * 1.6)
-        # Halo.
-        halo = QRadialGradient(c, radius * 2.1)
-        glow = QColor(colors[0])
-        glow.setAlpha(70)
-        halo.setColorAt(0.0, glow)
-        halo.setColorAt(1.0, QColor(0, 0, 0, 0))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(halo))
-        p.drawEllipse(c, radius * 2.1, radius * 2.1)
-        # Core: a radial gradient whose focal point orbits the centre.
-        spin = t * (2.4 if self.state in ("thinking", "transcribing", "acting", "observing") else 0.8)
-        focal = QPointF(c.x() + math.cos(spin) * radius * 0.45, c.y() + math.sin(spin) * radius * 0.45)
-        core = QRadialGradient(c, radius, focal)
-        core.setColorAt(0.0, QColor(255, 255, 255, 235))
-        core.setColorAt(0.25, colors[0])
-        core.setColorAt(0.7, colors[1])
-        core.setColorAt(1.0, colors[2])
-        p.setBrush(QBrush(core))
-        p.drawEllipse(c, radius, radius)
-        if self.state == "done":
-            p.setPen(QPen(QColor(255, 255, 255, 240), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            path = QPainterPath(QPointF(c.x() - 5, c.y()))
-            path.lineTo(c.x() - 1.5, c.y() + 4)
-            path.lineTo(c.x() + 5.5, c.y() - 4)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawPath(path)
+    def _paint_handle(self, p: QPainter, r: QRectF) -> None:
+        p.setPen(QPen(QColor(255, 255, 255, 46), 1.0))
+        p.setBrush(QColor(20, 20, 24, 170))
+        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
 
-    def _paint_wave(self, p: QPainter, area: QRectF, colors: list[QColor]) -> None:
-        n = len(self.levels)
-        gap = 3.0
-        bar_w = max(2.0, (area.width() - gap * (n - 1)) / n)
-        grad = QLinearGradient(area.topLeft(), area.topRight())
-        grad.setColorAt(0.0, colors[0])
-        grad.setColorAt(1.0, colors[2])
-        p.setBrush(QBrush(grad))
+    def _paint_body(self, p: QPainter, r: QRectF, radius: float) -> None:
+        # Soft, wide shadow: stacked translucent rounded rects, offset down.
         p.setPen(Qt.PenStyle.NoPen)
-        mid = area.center().y()
-        for i, lv in enumerate(self.levels):
-            h = max(3.0, min(area.height(), (0.08 + lv) * area.height()))
-            x = area.left() + i * (bar_w + gap)
-            p.drawRoundedRect(QRectF(x, mid - h / 2, bar_w, h), bar_w / 2, bar_w / 2)
+        for i in range(10, 0, -1):
+            sr = r.adjusted(-i * 0.9, -i * 0.5 + 3, i * 0.9, i * 1.0 + 3)
+            p.setBrush(QColor(0, 0, 0, int(4 + (10 - i) * 1.6)))
+            p.drawRoundedRect(sr, radius + i, radius + i)
+        p.setBrush(BODY)
+        p.setPen(QPen(HAIRLINE, 1.0))
+        p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+        # A whisper of light along the top edge.
+        hl = QLinearGradient(r.topLeft(), QPointF(r.left(), r.top() + 14))
+        hl.setColorAt(0.0, QColor(255, 255, 255, 16))
+        hl.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(hl))
+        p.drawRoundedRect(r.adjusted(1, 1, -1, -1), radius - 1, radius - 1)
+
+    def _paint_bars(self, p: QPainter, r: QRectF) -> None:
+        bar_w, gap, max_h = 3.0, 3.6, 22.0
+        total = N_BARS * bar_w + (N_BARS - 1) * gap
+        x0 = r.center().x() - total / 2
+        mid = r.top() + PILL_H / 2
+        alpha = 240 if self.state == "listening" else 150
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255, alpha))
+        for i, v in enumerate(self.bars):
+            h = max(bar_w, v * max_h)
+            p.drawRoundedRect(QRectF(x0 + i * (bar_w + gap), mid - h / 2, bar_w, h), bar_w / 2, bar_w / 2)
+
+    def _paint_dot(self, p: QPainter, c: QPointF, color: QColor, pulse: bool) -> None:
+        p.setPen(Qt.PenStyle.NoPen)
+        if pulse:
+            for k in (0.0, 0.5):
+                frac = (self.phase * 0.85 + k) % 1.0
+                ring = QColor(color)
+                ring.setAlpha(int(110 * (1 - frac)))
+                p.setBrush(ring)
+                p.drawEllipse(c, 4 + 9 * frac, 4 + 9 * frac)
+        glow = QRadialGradient(c, 9)
+        g = QColor(color)
+        g.setAlpha(90)
+        glow.setColorAt(0.0, g)
+        glow.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.setBrush(QBrush(glow))
+        p.drawEllipse(c, 9, 9)
+        p.setBrush(color)
+        p.drawEllipse(c, 4, 4)
+
+    def _paint_icon(self, p: QPainter, c: QPointF, state: str) -> None:
+        if state in BUSY_STATES or state == "ready":
+            self._paint_dot(p, c, self.accent, pulse=state in BUSY_STATES)
+            return
+        color = STATUS_COLOR.get(state, TEXT_DIM)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(color)
+        if state == "stopped":
+            p.drawRoundedRect(QRectF(c.x() - 5, c.y() - 5, 10, 10), 2.5, 2.5)
+            return
+        p.drawEllipse(c, 8, 8)
+        ink = QColor(14, 14, 17)
+        p.setPen(QPen(ink, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        if state == "done":
+            path = QPainterPath(QPointF(c.x() - 3.4, c.y() + 0.2))
+            path.lineTo(c.x() - 0.9, c.y() + 2.7)
+            path.lineTo(c.x() + 3.6, c.y() - 2.6)
+            p.drawPath(path)
+        elif state in ("question", "confirm"):
+            p.setFont(_font(8.5, QFont.Weight.Bold))
+            p.drawText(QRectF(c.x() - 8, c.y() - 8, 16, 16), Qt.AlignmentFlag.AlignCenter,
+                       "?" if state == "question" else "!")
+        else:
+            p.drawLine(QPointF(c.x() - 2.7, c.y() - 2.7), QPointF(c.x() + 2.7, c.y() + 2.7))
+            p.drawLine(QPointF(c.x() + 2.7, c.y() - 2.7), QPointF(c.x() - 2.7, c.y() + 2.7))
+
+    def _paint_status(self, p: QPainter, r: QRectF) -> None:
+        mid = r.top() + PILL_H / 2
+        self._paint_icon(p, QPointF(r.left() + 22, mid), self.state)
+        text_left = r.left() + 40
+        text_right = r.right() - 18
+        chip_w = 0.0
+        if self.state == "thinking" and self.model_chip:
+            chip_w = self._paint_chip(p, r, self.model_chip)
+        main = self.headline or self.subline
+        is_dim = not self.headline
+        p.setFont(_font(10, QFont.Weight.Normal if is_dim else QFont.Weight.Medium))
+        fm = QFontMetricsF(p.font())
+        avail = text_right - text_left - chip_w
+        if is_dim:
+            # Shimmer sweeping across "Thinking..." / "Looking...".
+            grad = QLinearGradient(QPointF(text_left, 0), QPointF(text_left + max(avail, 1.0), 0))
+            pos = (self.phase * 0.6) % 1.4 - 0.2
+            grad.setColorAt(_clamp01(pos - 0.22), TEXT_DIM)
+            grad.setColorAt(_clamp01(pos), TEXT)
+            grad.setColorAt(_clamp01(pos + 0.22), TEXT_DIM)
+            p.setPen(QPen(QBrush(grad), 1))
+        else:
+            p.setPen(TEXT)
+        p.drawText(QRectF(text_left, r.top(), avail, PILL_H), Qt.AlignmentFlag.AlignVCenter,
+                   fm.elidedText(main, Qt.TextElideMode.ElideRight, avail))
+        if self.state in ("acting", "observing") and self.steps:
+            self._paint_steps(p, r)
 
     def _paint_chip(self, p: QPainter, r: QRectF, text: str) -> float:
-        p.setFont(_font(8, QFont.Weight.DemiBold))
+        p.setFont(_font(7.5, QFont.Weight.DemiBold))
         fm = QFontMetricsF(p.font())
-        w = fm.horizontalAdvance(text) + 16
-        chip = QRectF(r.right() - 16 - w, r.top() + (PILL_H - 22) / 2, w, 22)
-        p.setPen(QPen(QColor(255, 255, 255, 40), 1))
-        p.setBrush(QColor(255, 255, 255, 18))
-        p.drawRoundedRect(chip, 11, 11)
+        w = fm.horizontalAdvance(text) + 14
+        chip = QRectF(r.right() - 12 - w, r.top() + (PILL_H - 20) / 2, w, 20)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255, 14))
+        p.drawRoundedRect(chip, 10, 10)
         p.setPen(TEXT_DIM)
         p.drawText(chip, Qt.AlignmentFlag.AlignCenter, text)
-        return w + 10
+        return w + 12
 
-    def _paint_steps(self, p: QPainter, r: QRectF, accent: QColor) -> None:
-        p.setFont(_font(10))
+    def _paint_keycap(self, p: QPainter, r: QRectF, text: str) -> None:
+        p.setFont(_font(7.5, QFont.Weight.DemiBold))
+        w = QFontMetricsF(p.font()).horizontalAdvance(text) + 14
+        cap = QRectF(r.right() - 12 - w, r.center().y() - 10, w, 20)
+        p.setPen(QPen(QColor(255, 255, 255, 30), 1))
+        p.setBrush(QColor(255, 255, 255, 10))
+        p.drawRoundedRect(cap, 6, 6)
+        p.setPen(TEXT_DIM)
+        p.drawText(cap, Qt.AlignmentFlag.AlignCenter, text)
+
+    def _paint_confirm(self, p: QPainter, r: QRectF) -> None:
+        self._paint_icon(p, QPointF(r.left() + 24, r.top() + 24), "confirm")
+        p.setFont(_font(10.5, QFont.Weight.DemiBold))
+        p.setPen(TEXT)
+        fm = QFontMetricsF(p.font())
+        p.drawText(QRectF(r.left() + 42, r.top() + 10, r.width() - 60, 28), Qt.AlignmentFlag.AlignVCenter,
+                   fm.elidedText(self.headline, Qt.TextElideMode.ElideRight, r.width() - 60))
+        p.setFont(_font(9.5))
+        p.setPen(TEXT_DIM)
+        p.drawText(QRectF(r.left() + 42, r.top() + 38, r.width() - 60, 34),
+                   int(Qt.AlignmentFlag.AlignLeft) | int(Qt.TextFlag.TextWordWrap), self.subline)
+
+    def _paint_steps(self, p: QPainter, r: QRectF) -> None:
+        p.setFont(_font(9.5))
         fm = QFontMetricsF(p.font())
         steps = self.steps
         start = 0
         running = next((i for i, s in enumerate(steps) if s.status == "running"), None)
         if len(steps) > MAX_STEPS_SHOWN and running is not None:
             start = max(0, min(running - 2, len(steps) - MAX_STEPS_SHOWN))
-        p.setPen(QPen(QColor(255, 255, 255, 22), 1))
-        p.drawLine(QPointF(r.left() + 18, r.top() + PILL_H - 2), QPointF(r.right() - 18, r.top() + PILL_H - 2))
+        p.setPen(QPen(QColor(255, 255, 255, 16), 1))
+        p.drawLine(QPointF(r.left() + 16, r.top() + PILL_H), QPointF(r.right() - 16, r.top() + PILL_H))
         for row, step in enumerate(steps[start:start + MAX_STEPS_SHOWN]):
-            y = r.top() + PILL_H + row * STEP_ROW + 4
-            icon_c = QPointF(r.left() + 30, y + STEP_ROW / 2)
-            self._paint_step_icon(p, icon_c, step.status, accent)
+            y = r.top() + PILL_H + 6 + row * STEP_ROW
+            self._paint_step_icon(p, QPointF(r.left() + 22, y + STEP_ROW / 2), step.status)
             p.setPen(TEXT if step.status in ("running", "done") else TEXT_DIM)
-            avail = r.width() - 70
-            p.drawText(QRectF(r.left() + 48, y, avail, STEP_ROW), Qt.AlignmentFlag.AlignVCenter,
+            avail = r.width() - 62
+            p.drawText(QRectF(r.left() + 40, y, avail, STEP_ROW), Qt.AlignmentFlag.AlignVCenter,
                        fm.elidedText(step.label, Qt.TextElideMode.ElideRight, avail))
 
-    def _paint_step_icon(self, p: QPainter, c: QPointF, status: str, accent: QColor) -> None:
+    def _paint_step_icon(self, p: QPainter, c: QPointF, status: str) -> None:
         p.setBrush(Qt.BrushStyle.NoBrush)
         if status == "running":
-            p.setPen(QPen(accent, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            start = int(-self.phase * 360 * 1.5) % 360
-            p.drawArc(QRectF(c.x() - 6, c.y() - 6, 12, 12), start * 16, 270 * 16)
+            p.setPen(QPen(QColor(255, 255, 255, 40), 1.6))
+            p.drawEllipse(c, 5.5, 5.5)
+            p.setPen(QPen(self.accent, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            start = int(-self.phase * 360 * 1.4) % 360
+            p.drawArc(QRectF(c.x() - 5.5, c.y() - 5.5, 11, 11), start * 16, 100 * 16)
         elif status == "done":
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor("#3DDC97"))
-            p.drawEllipse(c, 7, 7)
-            p.setPen(QPen(QColor(10, 30, 20), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            path = QPainterPath(QPointF(c.x() - 3, c.y()))
-            path.lineTo(c.x() - 0.8, c.y() + 2.4)
-            path.lineTo(c.x() + 3.2, c.y() - 2.6)
-            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(GREEN, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            path = QPainterPath(QPointF(c.x() - 4, c.y()))
+            path.lineTo(c.x() - 1.2, c.y() + 2.8)
+            path.lineTo(c.x() + 4.2, c.y() - 3.2)
             p.drawPath(path)
         elif status in ("error", "denied"):
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor("#FF5A5F") if status == "error" else QColor("#FFB020"))
-            p.drawEllipse(c, 7, 7)
-            p.setPen(QPen(QColor(30, 10, 10), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            p.drawLine(QPointF(c.x() - 2.6, c.y() - 2.6), QPointF(c.x() + 2.6, c.y() + 2.6))
-            p.drawLine(QPointF(c.x() + 2.6, c.y() - 2.6), QPointF(c.x() - 2.6, c.y() + 2.6))
+            p.setPen(QPen(RED if status == "error" else AMBER, 1.8, Qt.PenStyle.SolidLine,
+                          Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(c.x() - 3, c.y() - 3), QPointF(c.x() + 3, c.y() + 3))
+            p.drawLine(QPointF(c.x() + 3, c.y() - 3), QPointF(c.x() - 3, c.y() + 3))
         else:
-            p.setPen(QPen(QColor(255, 255, 255, 60), 1.4))
-            p.drawEllipse(c, 6, 6)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 50))
+            p.drawEllipse(c, 2.2, 2.2)
 
 
 def make_tray_icon_pixmap(size: int = 64) -> QPixmap:
@@ -635,9 +752,11 @@ class OverlayController(QObject):
     def __init__(self, accent: str, position: str, autohide_s: float,
                  on_command: Callable[[str], None], on_stop: Callable[[], None],
                  on_quit: Callable[[], None], on_open_logs: Callable[[], None],
-                 confirm_flag: threading.Event | None = None) -> None:
+                 confirm_flag: threading.Event | None = None,
+                 idle_handle: bool = True, hint: str = "",
+                 on_settings: Callable[[], None] | None = None) -> None:
         super().__init__()
-        self.window = OverlayWindow(accent, position, autohide_s)
+        self.window = OverlayWindow(accent, position, autohide_s, idle_handle=idle_handle, hint=hint)
         self._on_command = on_command
         self._confirm_event: threading.Event | None = None
         self._confirm_result = False
@@ -668,11 +787,20 @@ class OverlayController(QObject):
         for a in (act_cmd, act_stop):
             menu.addAction(a)
         menu.addSeparator()
+        if on_settings is not None:
+            act_settings = QAction("Settings...", menu)
+            act_settings.triggered.connect(on_settings)
+            menu.addAction(act_settings)
+            # A plain left click on the tray icon opens Settings too.
+            self.tray.activated.connect(
+                lambda reason: on_settings() if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
         menu.addAction(act_logs)
         menu.addAction(act_quit)
         self._menu = menu
         self.tray.setContextMenu(menu)
         self.tray.show()
+        if idle_handle:
+            self.window.set_state("idle", {})
 
     # ------------------------------------------------------- AgentUI protocol
     def state(self, name: str, info: dict[str, Any]) -> None:

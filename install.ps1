@@ -21,7 +21,7 @@
     .\install.ps1 -Cpu            # force the CPU pipeline
     .\install.ps1 -Yes            # accept defaults, no questions
     .\install.ps1 -DryRun         # show what would happen, change nothing
-    .\install.ps1 -SignIn         # only connect Skyfall to Claude (run.bat uses this)
+    .\install.ps1 -SignIn         # only connect Skyfall to Claude
     .\install.ps1 -Uninstall      # remove .venv and shortcuts
 #>
 [CmdletBinding()]
@@ -49,7 +49,8 @@ if ($IsWin) {
 } else {
     $VenvPython = Join-Path $Venv 'bin/python'
 }
-$ArgsFile = Join-Path $Venv 'skyfall_args.txt'
+$VenvPythonW = Join-Path $Venv 'Scripts\pythonw.exe'
+$Launcher = Join-Path $Root 'skyfall.pyw'
 $AppName = 'Claude-Skyfall'
 $AntDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs\ant' } else { Join-Path $Root '.ant' }
 $AntFallbackUrl = 'https://github.com/anthropics/anthropic-cli/releases/download/v2.20.0/ant_2.20.0_windows_{0}.zip'
@@ -312,6 +313,11 @@ function Invoke-Uninstall {
             if ($DryRun) { Write-Info "would delete $l" } else { Remove-Item $l -Force; Write-Ok "removed $l" }
         }
     }
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    if ($IsWin -and (Get-ItemProperty -Path $runKey -Name $AppName -ErrorAction SilentlyContinue)) {
+        if ($DryRun) { Write-Info 'would remove the start-with-Windows entry' }
+        else { Remove-ItemProperty -Path $runKey -Name $AppName; Write-Ok 'removed start-with-Windows entry' }
+    }
     if (Test-Path $Venv) {
         if ($DryRun) { Write-Info "would delete $Venv" } else { Remove-Item $Venv -Recurse -Force; Write-Ok 'removed .venv' }
     }
@@ -470,11 +476,9 @@ Write-Step 'Installing Claude-Skyfall dependencies'
 Invoke-Native $VenvPython @('-m', 'pip', 'install', '--disable-pip-version-check', '-r',
     (Join-Path $Root 'requirements.txt')) 'Installing requirements.txt' | Out-Null
 Write-Ok 'requirements.txt installed'
-if ($DryRun) {
-    Write-Info "would write '$runArgs' to $ArgsFile"
-} else {
-    Set-Content -Path $ArgsFile -Value $runArgs -Encoding ASCII -NoNewline
-}
+# Older versions passed --cpu through this file; the app now picks GPU/CPU itself (and in Settings).
+$oldArgs = Join-Path $Venv 'skyfall_args.txt'
+if ((Test-Path $oldArgs) -and -not $DryRun) { Remove-Item $oldArgs -Force }
 
 # ============================================================================= 6. verify + models
 Write-Step 'Verifying the installation'
@@ -493,7 +497,6 @@ Write-Step 'Connecting to Claude and creating shortcuts'
 Invoke-SignIn
 
 if (-not $NoShortcut -and $IsWin) {
-    $runBat = Join-Path $Root 'run.bat'
     $icon = Join-Path $Root 'assets\skyfall.ico'
     $targets = @(
         (Join-Path ([Environment]::GetFolderPath('Desktop')) "$AppName.lnk"),
@@ -503,7 +506,9 @@ if (-not $NoShortcut -and $IsWin) {
         if ($DryRun) { Write-Info "would create shortcut $t"; continue }
         $shell = New-Object -ComObject WScript.Shell
         $lnk = $shell.CreateShortcut($t)
-        $lnk.TargetPath = $runBat
+        # pythonw.exe: no console window. Output goes to logs\console.log.
+        $lnk.TargetPath = $VenvPythonW
+        $lnk.Arguments = '"' + $Launcher + '"'
         $lnk.WorkingDirectory = $Root
         $lnk.Description = 'Claude-Skyfall desktop agent'
         if (Test-Path $icon) { $lnk.IconLocation = $icon }
@@ -514,13 +519,13 @@ if (-not $NoShortcut -and $IsWin) {
 
 Write-Host ''
 Write-Host '   Claude-Skyfall is installed.' -ForegroundColor Green
-Write-Host '   Start it from the desktop shortcut or run.bat.' -ForegroundColor Gray
+Write-Host '   Start it from the desktop shortcut. It runs in the background: settings are in the tray icon (^ by the clock).' -ForegroundColor Gray
 Write-Host '   Hold Ctrl+Shift+Space to talk  -  Ctrl+Shift+Enter to type  -  Esc Esc to stop' -ForegroundColor Gray
 Write-Host ''
 
 if (-not $NoLaunch -and -not $DryRun -and $IsWin) {
     if (Ask-YesNo 'Launch Claude-Skyfall now?' $true) {
-        Start-Process -FilePath (Join-Path $Root 'run.bat') -WorkingDirectory $Root
+        Start-Process -FilePath $VenvPythonW -ArgumentList ('"' + $Launcher + '"') -WorkingDirectory $Root
     }
 }
 exit 0
