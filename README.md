@@ -17,13 +17,56 @@ returned action batch with exact, DPI-correct clicks.
 
 ---
 
-## Install (Windows 10 2004+ / Windows 11, Python 3.11+)
+## Install (Windows 10 2004+ / Windows 11)
+
+<p align="center">
+  <a href="https://github.com/piyush-v-patil/claude-skyfall/archive/refs/heads/main.zip">
+    <img alt="Download Claude-Skyfall for Windows" src="https://img.shields.io/badge/Download%20for%20Windows-Claude--Skyfall-FF8A4C?style=for-the-badge&logo=windows&logoColor=white&labelColor=1E2030">
+  </a>
+</p>
+
+1. Click **Download for Windows** above. You can also use **Code → Download ZIP**.
+2. Extract the ZIP. Right-click it, choose **Extract All**, and pick a folder you will keep, such as `C:\Apps\Claude-Skyfall`.
+3. Double-click **`install.bat`**.
+
+The installer does everything else and is safe to run again; every step is idempotent:
+
+| Step | What it does |
+|---|---|
+| Python | Finds Python 3.11+, or installs Python 3.12 per-user with `winget` (no admin needed). |
+| Virtual env | Creates an isolated `.venv` inside the folder. Nothing is installed system-wide. |
+| GPU | Detects your NVIDIA GPU and driver. On driver 570+ (needed for RTX 50-series / Blackwell sm_120) it installs PyTorch with CUDA 12.8; with no NVIDIA GPU it sets up the CPU pipeline and skips the 3 GB download. |
+| Dependencies | `pip install -r requirements.txt` |
+| Verify | Runs `tools/check_install.py`: imports every package, checks the GPU path, monitors and microphone, then downloads and warms up the Whisper speech model. |
+| Credentials | Keeps an existing `ANTHROPIC_API_KEY` or `ant auth login` sign-in. Otherwise you can paste an API key (input is hidden). It is saved only to your Windows user environment, never to a file in this folder. |
+| Shortcuts | Adds **Claude-Skyfall** to the Desktop and the Start menu, then offers to launch it. |
+
+After that, start Skyfall from the shortcut or with **`run.bat`**. `run.bat` passes extra arguments on to `main.py`.
+
+Installer options, if you run it from a terminal:
+
+```text
+install.bat -Cpu          # force the CPU pipeline even with an NVIDIA GPU
+install.bat -Yes          # no questions, accept the defaults
+install.bat -SkipModels   # don't pre-download the speech model
+install.bat -NoShortcut   # no Desktop / Start-menu shortcuts
+install.bat -DryRun       # show every step without changing anything
+install.bat -Uninstall    # remove .venv and the shortcuts (your logs stay)
+```
+
+> The repository is private, so the download button works only while you are signed in to GitHub with
+> access to it. The same applies to `git clone`.
+
+<details>
+<summary>Manual install</summary>
 
 ```powershell
+python -m venv .venv
+.venv\Scripts\activate
+
 # 1. PyTorch: GPU path (RTX 50-series Blackwell / sm_120 needs CUDA 12.8 wheels)
 pip install torch --index-url https://download.pytorch.org/whl/cu128
-#    ...or CPU only:
-# pip install torch --index-url https://download.pytorch.org/whl/cpu
+#    CPU only: skip torch entirely and run with --cpu
 
 # 2. Everything else
 pip install -r requirements.txt
@@ -31,9 +74,12 @@ pip install -r requirements.txt
 # 3. Claude credentials
 ant auth login          # browser sign-in (recommended); or: setx ANTHROPIC_API_KEY sk-ant-...
 
-# 4. Run
+# 4. Check, then run
+python tools\check_install.py
 python main.py
 ```
+
+</details>
 
 On first launch, faster-whisper downloads its speech model (`large-v3-turbo` on GPU, `small.en` on CPU). The
 terminal prints a banner with the resolved backend, the detected monitors and the DPI mode.
@@ -173,3 +219,6 @@ These tests run on any OS. They cover:
 | Clicks land in the wrong place | Run with `--debug-frames` and inspect the annotated frames. Check the banner's `dpi awareness` reads `per-monitor-v2`. |
 | `SendInput injected 0/…` | The target is elevated or a UAC prompt is up. Run Skyfall elevated, or handle the prompt yourself. |
 | `Not signed in` | Run `ant auth login` or set `ANTHROPIC_API_KEY`. |
+| Windows shows a security warning when you open `install.bat` | Files from a downloaded ZIP are marked as coming from the internet. Choose **Run**, or right-click the ZIP, choose **Properties**, tick **Unblock**, then extract it again. The installer unblocks the extracted files itself. |
+| Installer says Python is missing and `winget` is unavailable | Install Python 3.12 from python.org and tick **Add python.exe to PATH**, then run `install.bat` again. |
+| Installed on CPU, then got a GPU or a newer NVIDIA driver | Run `install.bat` again. It detects the GPU and switches the shortcut to the GPU pipeline. |
