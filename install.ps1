@@ -103,27 +103,67 @@ function Get-PyVersion([string]$Exe, [string[]]$PreArgs) {
     return $null
 }
 
-function Find-Python {
-    $candidates = @(
-        @{ Exe = 'py'; Args = @('-3.12') },
-        @{ Exe = 'py'; Args = @('-3.11') },
-        @{ Exe = 'py'; Args = @('-3.13') },
-        @{ Exe = 'py'; Args = @('-3') },
-        @{ Exe = 'python'; Args = @() },
-        @{ Exe = 'python3'; Args = @() }
-    )
-    if ($env:LOCALAPPDATA) {
-        $localPy = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\python.exe'
-        if (Test-Path $localPy) { $candidates += @{ Exe = $localPy; Args = @() } }
-    }
-    foreach ($c in $candidates) {
-        if (-not (Get-Command $c.Exe -ErrorAction SilentlyContinue)) { continue }
-        $v = Get-PyVersion $c.Exe $c.Args
-        if ($v -and $v -ge [version]'3.11.0') {
-            return @{ Exe = $c.Exe; Args = $c.Args; Version = $v }
+# Every python.exe we can find: py launcher, PATH, the PEP 514 registry entries
+# (python.org, winget, Store and the Python install manager all register there)
+# and the usual install folders. Picks 3.12, then 3.11, then 3.13, then the newest.
+function Get-PythonCandidates {
+    $list = New-Object System.Collections.ArrayList
+    foreach ($v in @('-3.12', '-3.11', '-3.13', '-3')) { [void]$list.Add(@{ Exe = 'py'; Args = @($v) }) }
+    foreach ($name in @('python', 'python3')) {
+        foreach ($cmd in @(Get-Command $name -All -CommandType Application -ErrorAction SilentlyContinue)) {
+            [void]$list.Add(@{ Exe = $cmd.Source; Args = @() })
         }
     }
-    return $null
+    if ($IsWin) {
+        $roots = @('HKCU:\Software\Python', 'HKLM:\Software\Python', 'HKLM:\Software\WOW6432Node\Python')
+        foreach ($root in $roots) {
+            if (-not (Test-Path $root)) { continue }
+            foreach ($key in @(Get-ChildItem $root -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -eq 'InstallPath' })) {
+                $exe = $null
+                try { $exe = $key.GetValue('ExecutablePath') } catch { }
+                if (-not $exe) {
+                    $dir = $null
+                    try { $dir = $key.GetValue('') } catch { }
+                    if ($dir) { $exe = Join-Path $dir 'python.exe' }
+                }
+                if ($exe -and (Test-Path $exe)) { [void]$list.Add(@{ Exe = $exe; Args = @() }) }
+            }
+        }
+        $globs = @()
+        if ($env:LOCALAPPDATA) {
+            $globs += Join-Path $env:LOCALAPPDATA 'Programs\Python\Python3*\python.exe'
+            $globs += Join-Path $env:LOCALAPPDATA 'Python\*\python.exe'
+        }
+        if ($env:ProgramFiles) { $globs += Join-Path $env:ProgramFiles 'Python3*\python.exe' }
+        $globs += 'C:\Python3*\python.exe'
+        foreach ($g in $globs) {
+            foreach ($f in @(Get-ChildItem -Path $g -ErrorAction SilentlyContinue)) {
+                [void]$list.Add(@{ Exe = $f.FullName; Args = @() })
+            }
+        }
+    }
+    return $list
+}
+
+function Find-Python([switch]$Report) {
+    $seen = @{}
+    $good = @()
+    foreach ($c in (Get-PythonCandidates)) {
+        $id = (@($c.Exe) + $c.Args) -join ' '
+        if ($seen.ContainsKey($id)) { continue }
+        $seen[$id] = $true
+        if (-not (Get-Command $c.Exe -ErrorAction SilentlyContinue)) { continue }
+        $v = Get-PyVersion $c.Exe $c.Args
+        if (-not $v) { continue }
+        if ($Report) { Write-Info ("found Python {0} at {1}" -f $v, $id) }
+        if ($v -ge [version]'3.11.0') { $good += @{ Exe = $c.Exe; Args = $c.Args; Version = $v } }
+    }
+    if (-not $good) { return $null }
+    foreach ($pref in @('3.12', '3.11', '3.13')) {
+        $hit = $good | Where-Object { ('{0}.{1}' -f $_.Version.Major, $_.Version.Minor) -eq $pref } | Select-Object -First 1
+        if ($hit) { return $hit }
+    }
+    return ($good | Sort-Object { $_.Version } -Descending | Select-Object -First 1)
 }
 
 function Update-SessionPath {
@@ -174,6 +214,11 @@ if ($IsWin) {
     $osName = 'Windows 10'
     if ($build -ge 22000) { $osName = 'Windows 11' }
     Write-Ok "$osName (build $build)"
+    if ($env:OneDrive -and $Root.StartsWith($env:OneDrive, [StringComparison]::OrdinalIgnoreCase)) {
+        Write-Warn 'This folder is inside OneDrive. OneDrive will try to sync the ~3 GB .venv and can lock its files.'
+        Write-Warn 'Better: install with the one-line command, which puts Skyfall in %LOCALAPPDATA%\Programs\Claude-Skyfall.'
+        if (-not (Ask-YesNo 'Continue installing here anyway?' $true)) { Fail 'Cancelled.' }
+    }
     # Files extracted from a downloaded ZIP carry Mark-of-the-Web; unblock them once.
     if (-not $DryRun) {
         Get-ChildItem -Path $Root -Recurse -File -ErrorAction SilentlyContinue |
@@ -197,11 +242,24 @@ if (-not $py) {
     if (-not (Ask-YesNo 'Install Python 3.12 now with winget (per-user, no admin)?' $true)) {
         Fail 'Python is required. Install it from https://www.python.org/downloads/ and re-run install.bat.'
     }
-    Invoke-Native 'winget' @('install', '-e', '--id', 'Python.Python.3.12', '--scope', 'user',
-        '--accept-package-agreements', '--accept-source-agreements', '--silent') 'winget install Python' | Out-Null
+    $wingetCode = Invoke-Native 'winget' @('install', '-e', '--id', 'Python.Python.3.12', '--scope', 'user',
+        '--accept-package-agreements', '--accept-source-agreements', '--silent') 'winget install Python' -AllowFail
+    # 0x8A15002B "no applicable update" / 0x8A150061 "already installed": winget has
+    # Python 3.12 on record, so look for it again rather than failing.
+    $alreadyInstalled = @(-1978335189, -1978335135)
+    if ($wingetCode -ne 0 -and $alreadyInstalled -notcontains $wingetCode) {
+        Fail "winget could not install Python (exit code $wingetCode). Install Python 3.12 from https://www.python.org/downloads/ (tick ""Add python.exe to PATH""), then run this again."
+    }
+    if ($wingetCode -ne 0) { Write-Info 'winget reports Python 3.12 is already installed - searching for it again' }
     Update-SessionPath
-    $py = Find-Python
-    if (-not $py -and -not $DryRun) { Fail 'Python was installed but cannot be found yet. Close this window and run install.bat again.' }
+    $py = Find-Python -Report
+    if (-not $py -and -not $DryRun) {
+        Write-Warn 'winget has Python 3.12 on record, but no working python.exe 3.11+ was found on this PC.'
+        Write-Warn 'That usually means an earlier install was removed or broken. To fix it, run:'
+        Write-Host '             winget uninstall -e --id Python.Python.3.12' -ForegroundColor White
+        Write-Host '             winget install -e --id Python.Python.3.12 --scope user' -ForegroundColor White
+        Fail 'Then open a new PowerShell window and run the installer again.'
+    }
 }
 if ($py) { Write-Ok ("Python {0}  ({1})" -f $py.Version, ((@($py.Exe) + $py.Args) -join ' ')) }
 
