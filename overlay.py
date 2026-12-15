@@ -66,11 +66,12 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QLineEdit, QMenu, QPushButton, QSystemTrayIcon, QWidget
 
+import fx
 import os_control as osc
 
 CANVAS_W = 620
 CANVAS_H = 440
-MARGIN = 16          # room for the soft shadow
+MARGIN = 26          # room for the soft shadow below the capsule
 PILL_H = 40
 CARD_RADIUS = 18.0
 STEP_ROW = 24
@@ -80,7 +81,7 @@ N_BARS = 15
 TOAST_MAX_W = 520.0  # long results wrap onto more lines at this width
 COPY_CHIP_W = 58.0
 
-BODY = QColor(14, 14, 17, 238)
+BODY = QColor(7, 7, 10, 246)          # OLED: as close to black as reads as a surface
 HAIRLINE = QColor(255, 255, 255, 24)
 TEXT = QColor(240, 240, 243)
 TEXT_DIM = QColor(138, 138, 150)
@@ -171,7 +172,7 @@ class OverlayWindow(QWidget):
         self.phase = 0.0
         self.suppressed = False   # game mode: no resting handle over a full-screen game
         self.caption = ""         # live caption while you talk
-        self._particles = _make_particles(28)
+        self._particles = _make_particles(40)
         self.edges: EdgeGlow | None = EdgeGlow() if self.style == "edge" else None
         self.hover = False
         self._t0 = time.perf_counter()
@@ -377,10 +378,10 @@ class OverlayWindow(QWidget):
     def _paint_margins(self) -> tuple[float, float, float, float]:
         """How far past the capsule a style paints (shadow, glow ring, particles)."""
         if self.style == "glow":
-            return -18.0, -16.0, 18.0, 20.0
+            return -30.0, -26.0, 30.0, 30.0
         if self.style == "swarm":
-            return -40.0, -46.0, 40.0, 14.0
-        return -6.0, -4.0, 6.0, 10.0
+            return -56.0, -60.0, 56.0, 24.0
+        return -24.0, -16.0, 24.0, 26.0
 
     def _update_mask(self) -> None:
         r = self._pill_rect()
@@ -687,9 +688,8 @@ class OverlayWindow(QWidget):
                 fm = QFontMetricsF(_font(10))
                 tw = min(fm.horizontalAdvance(self.caption), r.width() - 24) + 28
                 back = QRectF(r.center().x() - tw / 2, r.center().y() + 8 - 14, tw, 28)
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor(10, 10, 14, 150))
-                p.drawRoundedRect(back, 14, 14)
+                self._paint_shadow(p, back, 14, blur=10, dy=0, opacity=0.55, spread=4)
+                self._paint_surface(p, back, 14, QColor(6, 6, 9, 200))
                 self._paint_caption(p, back.adjusted(14, 0, -14, 0), self.caption, center=True)
             p.end()
             return
@@ -723,39 +723,46 @@ class OverlayWindow(QWidget):
         p.end()
 
     def _paint_handle(self, p: QPainter, r: QRectF) -> None:
-        p.setPen(QPen(QColor(255, 255, 255, 46), 1.0))
-        p.setBrush(QColor(20, 20, 24, 170))
-        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        self._paint_shadow(p, r, r.height() / 2, blur=8, dy=3, opacity=0.5)
+        p.setPen(QPen(QColor(255, 255, 255, 40), 1.0))
+        p.setBrush(QColor(8, 8, 11, 225))
+        p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), r.height() / 2, r.height() / 2)
+
+    def _paint_shadow(self, p: QPainter, r: QRectF, radius: float, blur: int = 18, dy: float = 8.0,
+                      opacity: float = 0.62, spread: float = 0.0) -> None:
+        """A real soft shadow (cached blurred image), not stacked outlines."""
+        img, m = fx.soft_rrect(int(round(r.width())), int(round(r.height())), round(radius, 1), blur,
+                               (0, 0, 0), opacity, spread)
+        p.drawImage(QPointF(r.left() - m, r.top() - m + dy), img)
+
+    def _paint_surface(self, p: QPainter, r: QRectF, radius: float, fill: QColor) -> None:
+        """OLED surface: near-black fill, a faint sheen on top and a hairline that catches light above."""
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(fill)
+        p.drawRoundedRect(r, radius, radius)
+        sheen = QLinearGradient(r.topLeft(), QPointF(r.left(), r.top() + min(r.height(), 30)))
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 13))
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.setBrush(QBrush(sheen))
+        p.drawRoundedRect(r, radius, radius)
+        rim = QLinearGradient(r.topLeft(), r.bottomLeft())
+        rim.setColorAt(0.0, QColor(255, 255, 255, 52))
+        rim.setColorAt(0.5, QColor(255, 255, 255, 18))
+        rim.setColorAt(1.0, QColor(255, 255, 255, 10))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QBrush(rim), 1.0))
+        p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), radius - 0.5, radius - 0.5)
 
     def _paint_body(self, p: QPainter, r: QRectF, radius: float) -> None:
         if self.style == "glow":
             self._paint_glow_ring(p, r, radius)
             return
         if self.style == "island":
-            p.setPen(Qt.PenStyle.NoPen)
-            for i in range(8, 0, -1):                       # a tight, dark shadow
-                p.setBrush(QColor(0, 0, 0, int(6 + (8 - i) * 2.2)))
-                p.drawRoundedRect(r.adjusted(-i * 0.7, -i * 0.3 + 2, i * 0.7, i * 0.9 + 2), radius + i, radius + i)
-            p.setBrush(QColor(0, 0, 0))
-            p.setPen(QPen(QColor(255, 255, 255, 16), 1.0))
-            p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+            self._paint_shadow(p, r, radius, blur=14, dy=6, opacity=0.7)
+            self._paint_surface(p, r, radius, QColor(0, 0, 0))
             return
-        # Soft, wide shadow: stacked translucent rounded rects, offset down.
-        p.setPen(Qt.PenStyle.NoPen)
-        for i in range(10, 0, -1):
-            sr = r.adjusted(-i * 0.9, -i * 0.5 + 3, i * 0.9, i * 1.0 + 3)
-            p.setBrush(QColor(0, 0, 0, int(4 + (10 - i) * 1.6)))
-            p.drawRoundedRect(sr, radius + i, radius + i)
-        p.setBrush(BODY)
-        p.setPen(QPen(HAIRLINE, 1.0))
-        p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
-        # A whisper of light along the top edge.
-        hl = QLinearGradient(r.topLeft(), QPointF(r.left(), r.top() + 14))
-        hl.setColorAt(0.0, QColor(255, 255, 255, 16))
-        hl.setColorAt(1.0, QColor(255, 255, 255, 0))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(hl))
-        p.drawRoundedRect(r.adjusted(1, 1, -1, -1), radius - 1, radius - 1)
+        self._paint_shadow(p, r, radius)
+        self._paint_surface(p, r, radius, BODY)
 
     def _paint_bars(self, p: QPainter, r: QRectF, right: float | None = None,
                     color: QColor | None = None, max_h: float = 22.0) -> None:
@@ -763,14 +770,20 @@ class OverlayWindow(QWidget):
         total = N_BARS * bar_w + (N_BARS - 1) * gap
         x0 = r.center().x() - total / 2 if right is None else right - total
         mid = r.top() + PILL_H / 2
-        alpha = 240 if self.state == "listening" else 150
+        alpha = 245 if self.state == "listening" else 150
+        top = QColor(color or QColor(255, 255, 255))
+        bottom = QColor(top) if color is None else QColor("#FF5C8A")    # accent bars run orange -> pink
+        top.setAlpha(alpha)
+        bottom.setAlpha(int(alpha * (0.72 if color is None else 1.0)))
         p.setPen(Qt.PenStyle.NoPen)
-        ink = QColor(color or QColor(255, 255, 255))
-        ink.setAlpha(alpha)
-        p.setBrush(ink)
         for i, v in enumerate(self.bars):
             h = max(bar_w, v * max_h)
-            p.drawRoundedRect(QRectF(x0 + i * (bar_w + gap), mid - h / 2, bar_w, h), bar_w / 2, bar_w / 2)
+            rect = QRectF(x0 + i * (bar_w + gap), mid - h / 2, bar_w, h)
+            g = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+            g.setColorAt(0.0, top)
+            g.setColorAt(1.0, bottom)
+            p.setBrush(QBrush(g))
+            p.drawRoundedRect(rect, bar_w / 2, bar_w / 2)
 
     def _paint_caption(self, p: QPainter, box: QRectF, text: str, bold: bool = False, center: bool = False,
                        color: QColor | None = None) -> None:
@@ -789,12 +802,18 @@ class OverlayWindow(QWidget):
             self.update()
 
     def _paint_spinner(self, p: QPainter, c: QPointF) -> None:
+        """A comet-tail spinner: the arc fades from white to nothing."""
+        rect = QRectF(c.x() - 6.5, c.y() - 6.5, 13, 13)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QColor(255, 255, 255, 46), 2.0))
-        p.drawEllipse(c, 6.5, 6.5)
-        p.setPen(QPen(QColor(255, 255, 255), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        start = int(-(self.phase * 400) % 360 * 16)
-        p.drawArc(QRectF(c.x() - 6.5, c.y() - 6.5, 13, 13), start, 100 * 16)
+        p.setPen(QPen(QColor(255, 255, 255, 30), 2.0))
+        p.drawEllipse(rect)
+        head = (-self.phase * 380) % 360
+        g = QConicalGradient(c, head)
+        g.setColorAt(0.0, QColor(255, 255, 255, 255))
+        g.setColorAt(0.75, QColor(255, 255, 255, 0))
+        g.setColorAt(1.0, QColor(255, 255, 255, 255))
+        p.setPen(QPen(QBrush(g), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawArc(rect, int(head * 16), int(-270 * 16))
 
     def _glow_angle(self) -> float:
         # Fast while you talk (faster when you're loud), slower while it works, slow on a result.
@@ -811,61 +830,97 @@ class OverlayWindow(QWidget):
         return self._glow_deg
 
     def _paint_glow_ring(self, p: QPainter, r: QRectF, radius: float) -> None:
-        """Glow ring: a dark capsule inside a turning rainbow ring with a soft halo."""
+        """Glow ring: an OLED capsule in a crisp, turning rainbow ring with a smooth blurred halo."""
         angle = self._glow_angle()
-        loud = _clamp01(self.level * 1.6) if self.state == "listening" else 0.0
-        halo = 0.55 + 0.45 * loud if self.state == "listening" else 0.38
+        listening = self.state == "listening"
+        loud = _clamp01(self.level * 1.6) if listening else 0.0
+        halo = (0.78 + 0.22 * loud) if listening else 0.6
 
-        def ring(alpha: int) -> QBrush:
+        def conic(alpha: float) -> QConicalGradient:
             g = QConicalGradient(r.center(), angle)
             for pos, col in GLOW_STOPS:
                 c = QColor(col)
-                c.setAlpha(max(0, min(255, alpha)))
+                c.setAlphaF(_clamp01(alpha))
                 g.setColorAt(pos, c)
-            return QBrush(g)
+            return g
 
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        for i in range(7, 0, -1):                           # halo: wide, faint strokes outside the ring
-            p.setPen(QPen(ring(int(halo * (34 - i * 4))), 2.0 + i * 2.2))
-            p.drawRoundedRect(r.adjusted(-i * 0.8, -i * 0.8, i * 0.8, i * 0.8), radius + i * 0.8, radius + i * 0.8)
+        self._paint_shadow(p, r, radius, blur=16, dy=8, opacity=0.55)
+        # Halo: a blurred capsule mask (cached), tinted by the turning gradient.
+        mask, m = fx.soft_rrect(int(round(r.width())), int(round(r.height())), round(radius, 1), 15,
+                                (255, 255, 255), 1.0, 4.0)
+        glow = mask.copy()
+        gp = QPainter(glow)
+        gp.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+        gp.translate(m - r.left(), m - r.top())
+        gp.fillRect(QRectF(r.left() - m, r.top() - m, glow.width(), glow.height()), QBrush(conic(1.0)))
+        gp.end()
+        p.save()
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)     # light adds up: a real bloom
+        p.setOpacity(halo)
+        p.drawImage(QPointF(r.left() - m, r.top() - m), glow)
+        p.restore()
+        # The ring itself: crisp, 1.5 px, then the black capsule inside it.
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(ring(255))
+        p.setBrush(QBrush(conic(1.0)))
         p.drawRoundedRect(r, radius, radius)
-        p.setBrush(QColor(15, 15, 20))
-        inset = 2.0 if self.state in ("listening", "transcribing") or self.state in BUSY_STATES else 1.4
-        p.drawRoundedRect(r.adjusted(inset, inset, -inset, -inset), radius - inset, radius - inset)
+        inset = 1.6 if listening or self.state in BUSY_STATES or self.state == "transcribing" else 1.2
+        inner = r.adjusted(inset, inset, -inset, -inset)
+        self._paint_surface(p, inner, radius - inset, QColor(6, 6, 9))
 
     def _paint_swarm(self, p: QPainter, area: QRectF, mode: str) -> None:
-        """Swarm: coloured particles. cloud = listening, tight = working, rest = settled round a result."""
+        """Swarm: points of light with trails.
+
+        cloud: listening, a murmuration that breathes with your voice.
+        tight: working, an orbiting loader around the status dot.
+        rest:  answering, a few lights travelling round the card's edge.
+        """
         t = self.phase
+        p.save()
         if mode == "cloud":
-            spread = 0.8 + 0.45 * _clamp01(self.level * 1.6)
-            c = QPointF(area.center().x(), area.center().y() - 14)
-            rx, ry, speed, alpha = 126 * spread, 34 * spread, 1.0, 255
-        elif mode == "tight":
-            c, rx, ry, speed, alpha = area.center(), area.width() / 2, area.height() / 2, 3.2, 255
-        else:
-            c, rx, ry, speed, alpha = area.center(), area.width() / 2 + 6, area.height() / 2 + 6, 0.3, 90
-        p.setPen(Qt.PenStyle.NoPen)
-        for pt in self._particles:
-            s = 0.5 - 0.5 * math.cos(2 * math.pi * t * speed / pt.period + pt.offset)
-            x = pt.x1 + (pt.x2 - pt.x1) * s
-            y = pt.y1 + (pt.y2 - pt.y1) * s
-            if mode == "rest":                               # keep them hugging the card's outline
-                norm = max(abs(x), abs(y), 1e-3)
-                x, y = x / norm, y / norm
-            pos = QPointF(c.x() + x * rx, c.y() + y * ry)
-            size = pt.size * (0.6 if mode == "tight" else 1.0)
-            col = QColor(pt.color)
-            glow = QRadialGradient(pos, size * 3)
-            col.setAlpha(int(alpha * 0.35))
-            glow.setColorAt(0.0, col)
-            glow.setColorAt(1.0, QColor(0, 0, 0, 0))
-            p.setBrush(QBrush(glow))
-            p.drawEllipse(pos, size * 3, size * 3)
-            col.setAlpha(alpha)
-            p.setBrush(col)
-            p.drawEllipse(pos, size, size)
+            c = QPointF(area.center().x(), area.center().y() - 16)
+            # A dark plate keeps the light readable over bright wallpapers.
+            plate, m = fx.soft_rrect(250, 56, 28.0, 30, (0, 0, 0), 0.34)
+            p.drawImage(QPointF(c.x() - 125 - m, c.y() - 28 - m), plate)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        loud = _clamp01(self.level * 1.6)
+        if mode == "cloud":
+            rx, ry = 118 * (0.82 + 0.3 * loud), 30 * (0.82 + 0.35 * loud)
+            speed = 0.55 + 0.9 * loud
+        trail = {"cloud": 7, "tight": 6, "rest": 7}[mode]
+        path = self._card_path(area) if mode == "rest" else None
+        parts = self._particles if mode == "cloud" else self._particles[: (6 if mode == "tight" else 7)]
+        for k, pt in enumerate(parts):
+            for j in range(trail, -1, -1):              # trail first, head last (brightest)
+                tt = t - j * {"cloud": 0.022, "tight": 0.02, "rest": 0.05}[mode]
+                if mode == "cloud":
+                    th = pt.offset + tt * speed * (0.6 + pt.period * 0.25)
+                    x = c.x() + rx * (0.68 * math.sin(th) + 0.32 * math.sin(2.3 * th + pt.x1 * 3))
+                    y = c.y() + ry * (0.62 * math.cos(1.3 * th + pt.y1 * 3) + 0.38 * math.sin(0.7 * th + pt.x2))
+                    size = (5.0 + 7.0 * pt.depth)
+                elif mode == "tight":                        # six lights on one clean orbit
+                    th = k * (2 * math.pi / 6) + tt * 3.4
+                    x = area.center().x() + 8.5 * math.cos(th)
+                    y = area.center().y() + 8.5 * math.sin(th)
+                    size = 4.2
+                else:
+                    f = (pt.offset / (2 * math.pi) + tt * 0.07 * (0.7 + 0.3 * pt.depth)) % 1.0
+                    pos = path.pointAtPercent(f)
+                    x, y = pos.x(), pos.y()
+                    size = 4.0 + 4.0 * pt.depth
+                fade = (1.0 - j / (trail + 1)) ** 1.6
+                depth = 1.0 if mode == "tight" else (0.35 + 0.65 * pt.depth)
+                alpha = fade * depth * (0.75 if mode == "rest" else 1.0)
+                s = size * (1.0 - 0.45 * j / (trail + 1)) * 2.4
+                p.setOpacity(_clamp01(alpha))
+                p.drawImage(QRectF(x - s / 2, y - s / 2, s, s), fx.bloom_sprite(pt.color))
+        p.restore()
+
+    def _card_path(self, r: QRectF) -> QPainterPath:
+        radius = r.height() / 2 if r.height() <= PILL_H + 4.5 else CARD_RADIUS
+        path = QPainterPath()
+        path.addRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+        return path
 
     def _paint_dot(self, p: QPainter, c: QPointF, color: QColor, pulse: bool) -> None:
         p.setPen(Qt.PenStyle.NoPen)
@@ -1064,7 +1119,7 @@ STYLES = ("refined", "glow", "edge", "island", "swarm")
 BARS_COMPACT_W = N_BARS * 2.5 + (N_BARS - 1) * 2.6      # the waveform beside a live caption
 GLOW_STOPS = ((0.0, "#FF5C8A"), (0.2, "#FF8A4C"), (0.4, "#FFD36B"), (0.6, "#4CD9FF"), (0.8, "#7A5CFF"),
               (1.0, "#FF5C8A"))
-SWARM_COLORS = ("#FF8A4C", "#FF5C8A", "#FFD36B", "#4CD9FF", "#7A5CFF", "#FFFFFF")
+SWARM_COLORS = ("#FF8A4C", "#FF5C8A", "#FFC86B", "#4CD9FF", "#8C6BFF", "#FF7AD9")
 
 
 @dataclass(frozen=True)
@@ -1077,6 +1132,7 @@ class _Particle:
     offset: float
     size: float
     color: str
+    depth: float = 1.0
 
 
 def _make_particles(n: int) -> list[_Particle]:
@@ -1084,8 +1140,8 @@ def _make_particles(n: int) -> list[_Particle]:
 
     rnd = random.Random(4)                                   # the same swarm every time
     return [_Particle(rnd.uniform(-1, 1), rnd.uniform(-1, 1), rnd.uniform(-1, 1), rnd.uniform(-1, 1),
-                      rnd.uniform(2.4, 4.2), rnd.uniform(0, 2 * math.pi), rnd.choice((2.0, 2.5, 3.0, 3.5)),
-                      SWARM_COLORS[i % len(SWARM_COLORS)]) for i in range(n)]
+                      rnd.uniform(0.6, 1.6), rnd.uniform(0, 2 * math.pi), 3.0,
+                      SWARM_COLORS[i % len(SWARM_COLORS)], rnd.uniform(0.25, 1.0) ** 0.8) for i in range(n)]
 
 
 def _palette_at(f: float) -> QColor:
@@ -1099,13 +1155,19 @@ def _palette_at(f: float) -> QColor:
 
 
 class _EdgeStrip(QWidget):
-    """One edge of the screen-edge glow: a thin, click-through window kept out of screenshots."""
+    """One edge of the screen-edge glow: a thin, click-through window kept out of screenshots.
+
+    Colour flows continuously round the whole screen (each strip knows where along the
+    perimeter it lies) and fades inward on a smooth exponential curve.
+    """
 
     def __init__(self, side: str) -> None:
         super().__init__(None)
         self.side = side
-        self.color = QColor("#FF5C8A")
+        self.flow = 0.0                 # palette offset, animated
         self.strength = 1.0
+        self.screen_w = 1920
+        self.screen_h = 1080
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
                             | Qt.WindowType.Tool | Qt.WindowType.NoDropShadowWindowHint
                             | Qt.WindowType.WindowTransparentForInput)
@@ -1121,24 +1183,41 @@ class _EdgeStrip(QWidget):
             osc.set_no_activate(hwnd, True)
             osc.set_exclude_from_capture(hwnd, True)     # never in Claude's screenshots
 
+    def _perimeter_span(self) -> tuple[float, float, bool]:
+        """(start, length) of this strip along the screen's perimeter, clockwise from top-left."""
+        w, h = float(self.screen_w), float(self.screen_h)
+        return {"top": (0.0, w, True), "right": (w, h, False), "bottom": (w + h, w, True),
+                "left": (2 * w + h, h, False)}[self.side]
+
     def paintEvent(self, _event) -> None:  # noqa: ANN001, N802 - Qt override
         p = QPainter(self)
         w, h = self.width(), self.height()
-        start, end = {"top": ((0, 0), (0, h)), "bottom": ((0, h), (0, 0)),
-                      "left": ((0, 0), (w, 0)), "right": ((w, 0), (0, 0))}[self.side]
-        g = QLinearGradient(QPointF(*start), QPointF(*end))
-        c = QColor(self.color)
-        for pos, a in ((0.0, 0.95), (0.12, 0.6), (0.45, 0.18), (1.0, 0.0)):
-            c.setAlphaF(a * self.strength)
-            g.setColorAt(pos, c)
-        p.fillRect(self.rect(), QBrush(g))
+        start, length, horizontal = self._perimeter_span()
+        per = 2.0 * (self.screen_w + self.screen_h)
+        reverse = self.side in ("bottom", "left")                  # clockwise runs right->left, bottom->top
+        # 1) colour flowing along the edge
+        along = QLinearGradient(QPointF(0, 0), QPointF(w, 0) if horizontal else QPointF(0, h))
+        for i in range(13):
+            f = i / 12
+            pos = start + (1 - f if reverse else f) * length
+            along.setColorAt(f, _palette_at(pos / per * 2 + self.flow))
+        p.fillRect(self.rect(), QBrush(along))
+        # 2) fade inward from the screen edge (exponential: bright line, long soft falloff)
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        a, b = {"top": ((0, 0), (0, h)), "bottom": ((0, h), (0, 0)),
+                "left": ((0, 0), (w, 0)), "right": ((w, 0), (0, 0))}[self.side]
+        fade = QLinearGradient(QPointF(*a), QPointF(*b))
+        for i in range(10):
+            x = i / 9
+            fade.setColorAt(x, QColor(0, 0, 0, int(255 * self.strength * math.exp(-4.2 * x) * (1 - x * 0.15))))
+        p.fillRect(self.rect(), QBrush(fade))
         p.end()
 
 
 class EdgeGlow:
     """Screen-edge glow: four strips along the active screen's edges, colours flowing round."""
 
-    THICK = 64
+    THICK = 72
 
     def __init__(self) -> None:
         self.strips = {side: _EdgeStrip(side) for side in ("top", "bottom", "left", "right")}
@@ -1150,6 +1229,7 @@ class EdgeGlow:
         geo = {"top": (g.left(), g.top(), g.width(), t), "bottom": (g.left(), g.bottom() - t + 1, g.width(), t),
                "left": (g.left(), g.top(), t, g.height()), "right": (g.right() - t + 1, g.top(), t, g.height())}
         for side, strip in self.strips.items():
+            strip.screen_w, strip.screen_h = g.width(), g.height()
             strip.setGeometry(*geo[side])
             strip.show()
         self.visible = True
@@ -1162,10 +1242,10 @@ class EdgeGlow:
     def animate(self, phase: float, level: float, listening: bool) -> None:
         if not self.visible:
             return
-        for i, strip in enumerate(self.strips.values()):
-            strip.color = _palette_at((phase * (0.12 if listening else 0.05) + i * 0.25) % 1.0)
-            strip.strength = (0.65 + 0.35 * _clamp01(level * 1.6)) if listening else (
-                0.5 + 0.15 * math.sin(phase * 3))
+        flow = phase * (0.16 if listening else 0.06)
+        strength = (0.62 + 0.38 * _clamp01(level * 1.6)) if listening else (0.42 + 0.12 * math.sin(phase * 2.6))
+        for strip in self.strips.values():
+            strip.flow, strip.strength = flow, strength
             strip.update()
 
 

@@ -83,6 +83,8 @@ arguments on to `main.py`.
 
 <p align="center"><img alt="The five styles: listening, thinking and answering" src="docs/styles.png" width="760"></p>
 
+<p align="center"><img alt="Screen-edge glow while listening, with a live caption" src="docs/style_edge.png" width="640"></p>
+
 | Setting | What it does |
 |---|---|
 | Claude account | Shows whether Skyfall is connected and lets you sign in again or switch to an API key. |
