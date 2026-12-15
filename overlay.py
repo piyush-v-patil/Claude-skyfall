@@ -54,6 +54,7 @@ from PySide6.QtGui import (
     QFontMetricsF,
     QGuiApplication,
     QIcon,
+    QImage,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -61,6 +62,7 @@ from PySide6.QtGui import (
     QPixmap,
     QRadialGradient,
     QRegion,
+    QTextCharFormat,
     QTextLayout,
     QTextOption,
 )
@@ -111,9 +113,15 @@ def _clamp01(v: float) -> float:
     return min(1.0, max(0.0, v))
 
 
-def _text_layout(text: str, font: QFont, width: float) -> tuple[QTextLayout, float, float]:
-    """Word-wrapped layout (long words/URLs break anywhere). Returns (layout, height, line height)."""
+def _text_layout(text: str, font: QFont, width: float,
+                 formats: list[QTextLayout.FormatRange] | None = None) -> tuple[QTextLayout, float, float]:
+    """Word-wrapped layout (long words/URLs break anywhere). Returns (layout, height, line height).
+
+    ``formats`` (colour ranges) must be given here: Qt discards a layout's lines if they are set later.
+    """
     layout = QTextLayout(text, font)
+    if formats:
+        layout.setFormats(formats)
     opt = QTextOption()
     opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
     layout.setTextOption(opt)
@@ -172,6 +180,8 @@ class OverlayWindow(QWidget):
         self.phase = 0.0
         self.suppressed = False   # game mode: no resting handle over a full-screen game
         self.caption = ""         # live caption while you talk
+        self._caption_stable = 0  # characters that have settled (drawn white; the rest is grey)
+        self._caption_lines = 1   # the box only grows while you talk, never jumps back
         self._particles = _make_particles(40)
         self.edges: EdgeGlow | None = EdgeGlow() if self.style == "edge" else None
         self.hover = False
@@ -290,13 +300,12 @@ class OverlayWindow(QWidget):
         if st == "command":
             return 540.0, 44.0
         if st in ("listening", "transcribing"):
-            cap = self._text_w(self.caption, 10, QFont.Weight.Normal) if self.caption else 0.0
-            if self.style == "island":
-                return max(300.0, min(TOAST_MAX_W, 34 + cap + 12 + BARS_COMPACT_W + 18 + 8)), float(PILL_H)
-            if self.style == "swarm":
-                return max(260.0, min(TOAST_MAX_W, cap + 40)), float(PILL_H)
             if self.caption:
-                return max(180.0, min(TOAST_MAX_W, 18 + BARS_COMPACT_W + 12 + cap + 24)), float(PILL_H)
+                return self._caption_size()
+            if self.style == "island":
+                return 300.0, float(PILL_H)
+            if self.style == "swarm":
+                return 260.0, float(PILL_H)
             return 128.0, float(PILL_H)
         if st == "confirm":
             return 440.0, 124.0
@@ -397,6 +406,8 @@ class OverlayWindow(QWidget):
         prev = self.state
         if state not in ("listening", "transcribing") or (state == "listening" and prev != "listening"):
             self.caption = ""
+            self._caption_stable = 0
+            self._caption_lines = 1
         self.state = state
         if self.edges is not None:
             if state in ("listening", "transcribing") or state in BUSY_STATES:
@@ -681,7 +692,7 @@ class OverlayWindow(QWidget):
             return
 
         st = self.state
-        if self.style == "swarm" and st in ("listening", "transcribing"):
+        if self.style == "swarm" and st in ("listening", "transcribing") and not self.caption:
             self._paint_swarm(p, r, "cloud")         # no capsule: the swarm is the listener
             if self.caption:
                 # A soft dark backing keeps the words readable over the particles and any wallpaper.
@@ -700,6 +711,8 @@ class OverlayWindow(QWidget):
             p.setFont(_font(9))
             p.setPen(TEXT_DIM)
             p.drawText(r, Qt.AlignmentFlag.AlignCenter, self.hint)
+        elif st in ("listening", "transcribing") and self.caption:
+            self._paint_caption_card(p, r)
         elif st in ("listening", "transcribing"):
             if self.style == "island":
                 self._paint_dot(p, QPointF(r.left() + 20, r.center().y()), self.accent, pulse=False)
@@ -765,11 +778,11 @@ class OverlayWindow(QWidget):
         self._paint_surface(p, r, radius, BODY)
 
     def _paint_bars(self, p: QPainter, r: QRectF, right: float | None = None,
-                    color: QColor | None = None, max_h: float = 22.0) -> None:
+                    color: QColor | None = None, max_h: float = 22.0, mid: float | None = None) -> None:
         bar_w, gap = (3.0, 3.6) if right is None else (2.5, 2.6)
         total = N_BARS * bar_w + (N_BARS - 1) * gap
         x0 = r.center().x() - total / 2 if right is None else right - total
-        mid = r.top() + PILL_H / 2
+        mid = r.top() + PILL_H / 2 if mid is None else mid
         alpha = 245 if self.state == "listening" else 150
         top = QColor(color or QColor(255, 255, 255))
         bottom = QColor(top) if color is None else QColor("#FF5C8A")    # accent bars run orange -> pink
@@ -796,10 +809,80 @@ class OverlayWindow(QWidget):
         p.drawText(box, align, shown)
 
     def set_caption(self, text: str) -> None:
-        if self.state in ("listening", "transcribing"):
-            self.caption = text.strip()
-            self._relayout()
-            self.update()
+        if self.state not in ("listening", "transcribing"):
+            return
+        old, new = self.caption.split(), text.split()
+        same = 0
+        while same < min(len(old), len(new)) and old[same] == new[same]:
+            same += 1
+        # Words that survived a re-read are settled; the last word is always still being heard.
+        settled = min(same, max(0, len(new) - 1))
+        self.caption = " ".join(new)
+        self._caption_stable = len(" ".join(new[:settled]))
+        _layout, full_h, line_h = _text_layout(self.caption, self._caption_font(), self._caption_text_w())
+        self._caption_lines = max(self._caption_lines, min(CAPTION_LINES, round(full_h / line_h)))
+        self._relayout()
+        self.update()
+
+    def _caption_font(self) -> QFont:
+        return _font(10.5)
+
+    def _caption_text_w(self) -> float:
+        return min(CAPTION_CARD_W, TOAST_MAX_W) - 2 * CAPTION_PAD
+
+    def _caption_size(self) -> tuple[float, float]:
+        line_h = QFontMetricsF(self._caption_font()).height()
+        return (min(CAPTION_CARD_W, TOAST_MAX_W),
+                CAPTION_PAD + CAPTION_ROW + 8 + self._caption_lines * line_h + CAPTION_PAD - 2)
+
+    def _paint_caption_card(self, p: QPainter, r: QRectF) -> None:
+        """Dictation box: waveform + 'Listening' on top, your words below (settled white, newest grey)."""
+        row_mid = r.top() + CAPTION_PAD + CAPTION_ROW / 2
+        left = r.left() + CAPTION_PAD
+        if self.style == "swarm":
+            self._paint_swarm(p, QRectF(left, row_mid - 13, 26, 26), "tight")
+            label_x = left + 36
+        else:
+            self._paint_bars(p, r, right=left + BARS_COMPACT_W, max_h=14.0, mid=row_mid,
+                             color=self.accent if self.style == "island" else None)
+            label_x = left + BARS_COMPACT_W + 10
+        p.setFont(_font(8.5, QFont.Weight.Medium))
+        p.setPen(TEXT_DIM)
+        p.drawText(QRectF(label_x, row_mid - 10, 160, 20), Qt.AlignmentFlag.AlignVCenter,
+                   "Listening" if self.state == "listening" else "Got it")
+        area = QRectF(left, r.top() + CAPTION_PAD + CAPTION_ROW + 8, r.width() - 2 * CAPTION_PAD,
+                      r.bottom() - CAPTION_PAD + 2 - (r.top() + CAPTION_PAD + CAPTION_ROW + 8))
+        if area.height() < 4:
+            return
+        settled = QTextCharFormat()
+        settled.setForeground(TEXT)
+        fresh = QTextCharFormat()
+        fresh.setForeground(QColor(158, 158, 172))
+        ranges = []
+        for start, length, fmt in ((0, self._caption_stable, settled),
+                                   (self._caption_stable, len(self.caption) - self._caption_stable, fresh)):
+            if length > 0:
+                fr = QTextLayout.FormatRange()
+                fr.start, fr.length, fr.format = start, length, fmt
+                ranges.append(fr)
+        layout, full_h, _line_h = _text_layout(self.caption, self._caption_font(), area.width(), ranges)
+        scroll = max(0.0, full_h - area.height())          # newest line stays in view
+        dpr = self.devicePixelRatioF()
+        img = QImage(int(area.width() * dpr) + 2, int(area.height() * dpr) + 2,
+                     QImage.Format.Format_ARGB32_Premultiplied)
+        img.setDevicePixelRatio(dpr)
+        img.fill(Qt.GlobalColor.transparent)
+        q = QPainter(img)
+        q.setRenderHints(p.renderHints())
+        layout.draw(q, QPointF(0, -scroll))
+        if scroll > 0.5:                                    # older lines fade out at the top
+            q.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+            fade = QLinearGradient(QPointF(0, 0), QPointF(0, min(18.0, area.height())))
+            fade.setColorAt(0.0, QColor(0, 0, 0, 0))
+            fade.setColorAt(1.0, QColor(0, 0, 0, 255))
+            q.fillRect(QRectF(0, 0, area.width() + 2, area.height() + 2), QBrush(fade))
+        q.end()
+        p.drawImage(area.topLeft(), img)
 
     def _paint_spinner(self, p: QPainter, c: QPointF) -> None:
         """A comet-tail spinner: the arc fades from white to nothing."""
@@ -1117,6 +1200,10 @@ class OverlayWindow(QWidget):
 
 STYLES = ("refined", "glow", "edge", "island", "swarm")
 BARS_COMPACT_W = N_BARS * 2.5 + (N_BARS - 1) * 2.6      # the waveform beside a live caption
+CAPTION_CARD_W = 460.0     # live captions: one steady width, like a chat app's dictation box
+CAPTION_LINES = 3          # ...growing a line at a time up to this many, newest at the bottom
+CAPTION_PAD = 16.0
+CAPTION_ROW = 18.0         # waveform + "Listening" row above the words
 GLOW_STOPS = ((0.0, "#FF5C8A"), (0.2, "#FF8A4C"), (0.4, "#FFD36B"), (0.6, "#4CD9FF"), (0.8, "#7A5CFF"),
               (1.0, "#FF5C8A"))
 SWARM_COLORS = ("#FF8A4C", "#FF5C8A", "#FFC86B", "#4CD9FF", "#8C6BFF", "#FF7AD9")

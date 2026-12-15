@@ -150,3 +150,27 @@ def test_live_caption_widens_the_capsule_and_clears(style: str) -> None:
     w.set_caption("late caption")                              # ignored outside listening
     assert w.caption == ""
     w.close()
+
+
+def test_dictation_box_is_steady_and_marks_settled_words() -> None:
+    _app = QApplication.instance() or QApplication([])
+    w = ov.OverlayWindow("#FF8A4C", "bottom_center", 4.0, idle_handle=False, style="refined")
+    w.show()
+    w.set_state("listening", {})
+    widths, heights = set(), []
+    for text in ("open", "open spotify", "open spotify and play some focus music and then turn the volume down",
+                 "open spotify and play some focus music and then turn the volume down to about thirty percent "
+                 "and remind me in an hour to take a break", "open spotify"):
+        w.set_caption(text)
+        wd, ht = w._desired_size()
+        widths.add(wd)
+        heights.append(ht)
+    assert len(widths) == 1                                   # never jumps sideways
+    assert heights == sorted(heights)                         # grows a line at a time, never shrinks back
+    w.set_caption("open spotify and play")
+    w.set_caption("open spotify and pay music")               # a re-read changed the tail
+    assert w.caption[: w._caption_stable] == "open spotify and"   # settled words stay white
+    w._tick()
+    img = w.grab().toImage()
+    assert not img.isNull()
+    w.close()

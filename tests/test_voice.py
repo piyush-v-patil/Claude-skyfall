@@ -21,6 +21,7 @@ from voice_input import (
     VoiceCommandListener,
     is_hallucination,
     normalise_level,
+    quietest_point,
     still_speaking,
     vocabulary_prompt,
 )
@@ -225,3 +226,42 @@ def test_still_speaking_at_release() -> None:
     assert still_speaking(voice, sr)                                   # let go mid-word: wait for it
     assert not still_speaking(np.concatenate([voice, hiss]), sr)       # stopped first: no wait
     assert still_speaking(voice[:1000], sr)                            # too short to judge: wait
+
+
+def test_quietest_point_finds_the_gap_between_words() -> None:
+    sr = 16000
+    talk = (0.3 * np.sin(np.arange(sr * 5) / 5)).astype(np.float32)
+    talk[int(3.2 * sr):int(3.4 * sr)] = 0.0                       # a pause at 3.2-3.4 s
+    cut = quietest_point(talk, 2 * sr, 4 * sr, sr)
+    assert 3.2 * sr <= cut <= 3.4 * sr
+
+
+def test_captions_lock_in_settled_speech(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(voice_input, "CAPTION_EVERY_S", 0.02)
+    monkeypatch.setattr(voice_input, "CAPTION_COMMIT_S", 2.0)
+    cfg = dataclasses.replace(SkyfallConfig(), ECHO_CANCEL=False, AUDIO_DUCK_MODE="off")
+    captions: list[str] = []
+    listener = VoiceCommandListener(cfg, speculative_capture=lambda: None, on_command=lambda *_: None,
+                                    on_state=lambda *_: None, on_level=lambda _v: None, on_caption=captions.append)
+    lengths: list[float] = []
+    clock = {"n": 0}
+
+    def snapshot() -> np.ndarray:                                  # the recording keeps growing, 0.25 s per look
+        clock["n"] += 1
+        return np.full(int(16000 * (0.5 + 0.25 * clock["n"])), 0.1, np.float32)
+
+    def fake(audio: np.ndarray, partial: bool = False) -> str:
+        lengths.append(audio.size / 16000)
+        return f"w{len(lengths)}"
+
+    monkeypatch.setattr(listener.transcriber, "transcribe", fake)
+    monkeypatch.setattr(listener.recorder, "_stream", object())
+    monkeypatch.setattr(listener.recorder, "snapshot", snapshot)
+    monkeypatch.setattr(listener.recorder, "start", lambda: None)
+    listener.on_press()
+    time.sleep(0.6)
+    listener._active = False
+    time.sleep(0.1)
+    listener.stop()
+    assert max(lengths) < 2.0 + 1.0                                 # no pass re-reads the whole recording
+    assert any(len(c.split()) >= 2 for c in captions)               # locked-in words stay in front

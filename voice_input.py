@@ -62,6 +62,16 @@ def is_hallucination(text: str) -> bool:
     return _normalise(text) in HALLUCINATIONS
 
 
+def quietest_point(audio: np.ndarray, lo: int, hi: int, sr: int = 16000) -> int:
+    """Sample index of the quietest 50 ms between ``lo`` and ``hi`` (a gap between words)."""
+    hop = sr // 20
+    lo, hi = max(0, lo), min(audio.size, hi)
+    if hi - lo < hop * 2:
+        return max(lo, min(hi, (lo + hi) // 2))
+    energies = [float(np.mean(audio[i:i + hop] ** 2)) for i in range(lo, hi - hop + 1, hop)]
+    return lo + int(np.argmin(energies)) * hop + hop // 2
+
+
 def still_speaking(audio: np.ndarray, sr: int = 16000, tail_ms: int = 240) -> bool:
     """Was the user still talking when they let go? Compares the last ~quarter second with the
     loudness of their speech in this recording (relative, so it works in quiet and noisy rooms)."""
@@ -132,8 +142,9 @@ def _resolve_input_device(name: str) -> int | None:
     return None
 
 
-CAPTION_EVERY_S = 0.45        # live captions: how often to re-read what has been said so far
-CAPTION_WINDOW_S = 15.0       # ...and only the last this-many seconds of it
+CAPTION_EVERY_S = 0.5         # live captions: at most this often...
+CAPTION_DUTY = 2.0            # ...and idle at least this many times as long as each pass took (<= ~1/3 CPU)
+CAPTION_COMMIT_S = 4.5        # once the unsettled part is this long, lock in its older part
 SWITCH_SILENCE_FLOOR = 4e-5   # about -88 dBFS: below any real mic's noise, above digital mute
 SWITCH_ARMED_S = 0.4          # this much digital silence first (a muted mic), so open mics never trigger
 SWITCH_RELEASE_S = 0.35       # silence this long after talking = the switch was released
@@ -568,19 +579,31 @@ class VoiceCommandListener:
         self._pool.submit(self._finish, spec, held_ms, postroll)
 
     def _caption_loop(self, gen: int) -> None:
-        """Live captions: re-transcribe what has been said so far, about twice a second, while held."""
-        shown = ""
+        """Live captions, like dictation in a chat app: what has settled is locked in, only the newest
+        few seconds are re-read, and passes are spaced by how long the last one took."""
+        sr = self.cfg.AUDIO_SAMPLE_RATE
+        committed, chunk_start, shown = "", 0, ""
+        pause = CAPTION_EVERY_S
         while self._active and gen == self._caption_gen:
-            time.sleep(CAPTION_EVERY_S)
+            time.sleep(pause)
             audio = self.recorder.snapshot()
-            if audio.size < self.cfg.AUDIO_SAMPLE_RATE * 0.6 or not (self._active and gen == self._caption_gen):
+            if audio.size - chunk_start < sr * 0.6 or not (self._active and gen == self._caption_gen):
                 continue
-            audio = audio[-int(CAPTION_WINDOW_S * self.cfg.AUDIO_SAMPLE_RATE):]   # cost stays bounded
+            t0 = time.perf_counter()
             try:
-                text = self.transcriber.transcribe(audio, partial=True)
+                if audio.size - chunk_start > CAPTION_COMMIT_S * sr:
+                    # Lock in the older part at its quietest moment (between words), once.
+                    cut = quietest_point(audio, chunk_start + 2 * sr, audio.size - sr, sr)
+                    piece = self.transcriber.transcribe(audio[chunk_start:cut], partial=True)
+                    committed = f"{committed} {piece}".strip()
+                    chunk_start = cut
+                live = self.transcriber.transcribe(audio[chunk_start:], partial=True)
             except Exception as exc:  # noqa: BLE001 - captions are a nicety: never break listening
                 log.debug("live caption failed: %s", exc)
                 return
+            # Keep the CPU free most of the time: wait at least as long as the pass took.
+            pause = max(CAPTION_EVERY_S, CAPTION_DUTY * (time.perf_counter() - t0))
+            text = f"{committed} {live}".strip()
             if text and text != shown and self._active and gen == self._caption_gen:
                 shown = text
                 self._on_caption(text)
