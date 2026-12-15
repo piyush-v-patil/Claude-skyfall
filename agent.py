@@ -1,4 +1,4 @@
-"""The Claude-Skydive agent loop.
+"""The Claude-Skyfall agent loop.
 
 * Persistent HTTP/2 connection (httpx2, TCP_NODELAY, keep-alive) warmed at startup.
 * Static prefix (tool definitions + system prompt) cached with a 1h TTL and
@@ -35,11 +35,11 @@ import httpx2
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 import os_control as osc
-from config import SkydiveConfig
+from config import SkyfallConfig
 from perception import Observation, Perception
 from telemetry import SessionLogger, Stopwatch, TurnMetrics, now_ms, print_event, print_task_summary, print_turn
 
-log = logging.getLogger("skydive.agent")
+log = logging.getLogger("skyfall.agent")
 
 THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
@@ -184,7 +184,7 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
-SYSTEM_PROMPT = """You are Claude-Skydive, a fast desktop agent operating the user's Windows 11 PC through the execute_actions tool. The user speaks or types a command; you carry it out by looking at the screen and acting.
+SYSTEM_PROMPT = """You are Claude-Skyfall, a fast desktop agent operating the user's Windows 11 PC through the execute_actions tool. The user speaks or types a command; you carry it out by looking at the screen and acting.
 
 ## What you receive each turn
 1. A screenshot (WebP) of the monitor that shows the foreground window.
@@ -258,7 +258,7 @@ class NullUI:
 # Routing
 # =============================================================================
 class ModelRouter:
-    def __init__(self, cfg: SkydiveConfig) -> None:
+    def __init__(self, cfg: SkyfallConfig) -> None:
         self.cfg = cfg
         self._no_change_streak = 0
         self._escalate_next: str | None = None
@@ -375,7 +375,7 @@ def step_label(step: ActionStep, obs: Observation | None) -> str:
 
 
 class ActionExecutor:
-    def __init__(self, cfg: SkydiveConfig, perception: Perception, ui: AgentUI) -> None:
+    def __init__(self, cfg: SkyfallConfig, perception: Perception, ui: AgentUI) -> None:
         self.cfg = cfg
         self.perception = perception
         self.ui = ui
@@ -615,8 +615,8 @@ def _build_http_client(log_http2: bool = True) -> anthropic.DefaultHttpxClient:
     )
 
 
-class SkydiveAgent:
-    def __init__(self, cfg: SkydiveConfig, perception: Perception, ui: AgentUI, session: SessionLogger) -> None:
+class SkyfallAgent:
+    def __init__(self, cfg: SkyfallConfig, perception: Perception, ui: AgentUI, session: SessionLogger) -> None:
         self.cfg = cfg
         self.perception = perception
         self.ui = ui

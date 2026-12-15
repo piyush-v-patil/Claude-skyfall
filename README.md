@@ -1,8 +1,8 @@
-# Claude-Skydive
+# Claude-Skyfall
 
 A low-latency, voice-or-text desktop agent for Windows 11, powered by Claude.
 Hold **Ctrl+Shift+Space** and say *"open Edge and check the weather in Pune"*.
-Skydive captures the screen while you are still talking, transcribes your speech on your GPU, and sends Claude
+Skyfall captures the screen while you are still talking, transcribes your speech on your GPU, and sends Claude
 the screenshot, the Windows UI Automation element table and your command in one request. It then executes the
 returned action batch with exact, DPI-correct clicks.
 
@@ -45,11 +45,11 @@ python main.py --no-voice            # command bar only
 python main.py --run "open notepad and type hello"   # one-shot
 ```
 
-Any config field can be overridden with an environment variable such as `set SKYDIVE_MAX_TURNS=40` or
-`set SKYDIVE_USE_GPU=0`.
+Any config field can be overridden with an environment variable such as `set SKYFALL_MAX_TURNS=40` or
+`set SKYFALL_USE_GPU=0`.
 
-To control **elevated** windows (Task Manager, installers, admin terminals), run Skydive from an elevated
-terminal. Windows blocks input from a non-elevated process into elevated windows (UIPI). Skydive detects this
+To control **elevated** windows (Task Manager, installers, admin terminals), run Skyfall from an elevated
+terminal. Windows blocks input from a non-elevated process into elevated windows (UIPI). Skyfall detects this
 and reports it instead of failing silently.
 
 ---
@@ -63,7 +63,7 @@ and reports it instead of failing silently.
                                      │    faster-whisper (CUDA FP16 / CPU INT8)
                                      ▼          │ transcript
  FrameGrabber (dxcam 30 FPS ─► mss fallback)    ▼
-      │ ring buffer            SkydiveAgent.run_task ─── HTTP/2 stream ──► Claude
+      │ ring buffer            SkyfallAgent.run_task ─── HTTP/2 stream ──► Claude
       ▼                               │  ▲                (Haiku 5.5 / Sonnet 5.5)
  settle (MAE on strided frames)       │  │ tool_use: execute_actions{actions[], stop_condition}
  resize (CUDA / Pillow) + WebP        ▼  │
@@ -72,7 +72,7 @@ and reports it instead of failing silently.
 
 | File | Responsibility |
 |---|---|
-| `config.py` | Frozen, validated `SkydiveConfig`; GPU auto-detection including the sm_120 wheel check; `SKYDIVE_*` env overrides. |
+| `config.py` | Frozen, validated `SkyfallConfig`; GPU auto-detection including the sm_120 wheel check; `SKYFALL_*` env overrides. |
 | `os_control.py` | Per-Monitor-V2 DPI awareness at import; 64-bit `SendInput` structs; virtual-desktop absolute coordinates (negative-coordinate monitors); window and focus helpers; the low-level keyboard hook for hotkeys and the Esc-Esc kill switch. |
 | `perception.py` | dxcam capture thread (30 FPS while active, 2 FPS idle) with mss fallback during UAC / Ctrl+Alt+Del; motion settlement; CUDA (`F.interpolate`, pinned memory) or NumPy / Pillow resize; WebP encode; bounded UI Automation walk. |
 | `voice_input.py` | Always-open 16 kHz mic stream with pre-roll; hold-to-talk; speculative capture at t=0; faster-whisper with automatic GPU-to-CPU fallback. |
@@ -95,7 +95,7 @@ and reports it instead of failing silently.
 4. **No hidden resize.** Screenshots are sized (`fit_image_size`) so the API never rescales them. A 4K monitor
    becomes exactly 1568×882, so one scale factor per axis is the whole coordinate transform.
 5. **Speculative capture.** The screen and UIA tree are captured the moment the hotkey goes down, while you
-   speak or type. If the screen changes before you finish, Skydive detects it and re-captures.
+   speak or type. If the screen changes before you finish, Skyfall detects it and re-captures.
 6. **Batching.** One `execute_actions` call carries `[click, type, enter]` up to the next point where Claude
    needs to look.
 7. **Transport and caching.** HTTP/2 with TCP_NODELAY, the connection pre-opened at startup, tools and system
@@ -126,7 +126,7 @@ raise `MAX_HISTORY_IMAGES`.
   Delete / Remove / Uninstall / Format / Discard / Don't save / Reset, and Close on an unsaved window all pause
   for **Allow (Enter) / Deny (Esc)** in the overlay. A denial is never retried. With no answer, the action is
   denied after 30 s.
-- Each command is limited to 25 turns and 3 minutes. Then Skydive pauses and asks; saying "continue" resumes
+- Each command is limited to 25 turns and 3 minutes. Then Skyfall pauses and asks; saying "continue" resumes
   the same conversation.
 - Injection is held back while you still physically hold Ctrl/Shift/Alt/Win.
 - Text typed into password fields is redacted in `trace.jsonl`.
@@ -169,7 +169,7 @@ These tests run on any OS. They cover:
 | Symptom | Fix |
 |---|---|
 | Banner says `backend CPU` on an RTX 50-series GPU | Install torch from the `cu128` index (see above). Check that `torch.cuda.get_arch_list()` contains `sm_120`. |
-| `faster-whisper ... on cuda failed` | CTranslate2 could not load CUDA 12 / cuDNN 9 or lacks Blackwell kernels. Skydive falls back to CPU INT8 automatically. Upgrade `ctranslate2` for GPU speech. |
+| `faster-whisper ... on cuda failed` | CTranslate2 could not load CUDA 12 / cuDNN 9 or lacks Blackwell kernels. Skyfall falls back to CPU INT8 automatically. Upgrade `ctranslate2` for GPU speech. |
 | Clicks land in the wrong place | Run with `--debug-frames` and inspect the annotated frames. Check the banner's `dpi awareness` reads `per-monitor-v2`. |
-| `SendInput injected 0/…` | The target is elevated or a UAC prompt is up. Run Skydive elevated, or handle the prompt yourself. |
+| `SendInput injected 0/…` | The target is elevated or a UAC prompt is up. Run Skyfall elevated, or handle the prompt yourself. |
 | `Not signed in` | Run `ant auth login` or set `ANTHROPIC_API_KEY`. |

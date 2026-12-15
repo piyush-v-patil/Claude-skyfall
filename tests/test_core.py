@@ -27,18 +27,18 @@ from agent import (
     step_label,
     tool_result,
 )
-from config import SkydiveConfig, load_config
+from config import SkyfallConfig, load_config
 from perception import CpuOps, Observation, UIElement, api_resized_size, encode_webp, fit_image_size
 
 
 # ----------------------------------------------------------------- config
 def test_default_config_is_valid() -> None:
-    SkydiveConfig().validate()
+    SkyfallConfig().validate()
 
 
 def test_env_override_and_cpu_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("SKYDIVE_USE_GPU", "0")
-    monkeypatch.setenv("SKYDIVE_MAX_TURNS", "7")
+    monkeypatch.setenv("SKYFALL_USE_GPU", "0")
+    monkeypatch.setenv("SKYFALL_MAX_TURNS", "7")
     cfg = load_config()
     assert cfg.USE_GPU is False
     assert cfg.MAX_TURNS == 7
@@ -46,7 +46,7 @@ def test_env_override_and_cpu_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_invalid_config_rejected() -> None:
     with pytest.raises(ValueError):
-        dataclasses.replace(SkydiveConfig(), FAST_EFFORT="minimal").validate()
+        dataclasses.replace(SkyfallConfig(), FAST_EFFORT="minimal").validate()
 
 
 # ------------------------------------------------------------ image sizing
@@ -163,7 +163,7 @@ def test_risk_gate() -> None:
 
 # ---------------------------------------------------------------- routing
 def test_router_keywords_and_escalation() -> None:
-    cfg = SkydiveConfig()
+    cfg = SkyfallConfig()
     r = ModelRouter(cfg)
     assert r.pick(0, "open notepad")[0] == cfg.FAST_MODEL
     assert r.pick(0, "copy the table from excel then paste it into word")[0] == cfg.REASONING_MODEL

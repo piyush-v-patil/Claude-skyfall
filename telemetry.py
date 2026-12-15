@@ -28,7 +28,7 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-log = logging.getLogger("skydive.telemetry")
+log = logging.getLogger("skyfall.telemetry")
 
 CONSOLE = Console(highlight=False, soft_wrap=False)
 _PRINT_LOCK = threading.Lock()
@@ -184,7 +184,7 @@ def print_banner(summary: dict[str, Any]) -> None:
     for key, value in summary.items():
         table.add_row(key, str(value))
     with _PRINT_LOCK:
-        CONSOLE.rule("[bold #FF8A4C]◉ Claude-Skydive[/]")
+        CONSOLE.rule("[bold #FF8A4C]◉ Claude-Skyfall[/]")
         CONSOLE.print(table)
         CONSOLE.rule(style="dim")
 

@@ -1,9 +1,9 @@
-"""Claude-Skydive configuration.
+"""Claude-Skyfall configuration.
 
-A single frozen, validated :class:`SkydiveConfig` instance (``CONFIG``) is the
+A single frozen, validated :class:`SkyfallConfig` instance (``CONFIG``) is the
 source of truth for every subsystem. Any field can be overridden without
-editing this file through an environment variable named ``SKYDIVE_<FIELD>``
-(for example ``set SKYDIVE_USE_GPU=0`` or ``set SKYDIVE_DEBUG_SAVE_FRAMES=1``).
+editing this file through an environment variable named ``SKYFALL_<FIELD>``
+(for example ``set SKYFALL_USE_GPU=0`` or ``set SKYFALL_DEBUG_SAVE_FRAMES=1``).
 
 GPU resolution happens once, at load time: if ``USE_GPU`` is requested but
 PyTorch is missing, CUDA is unavailable, or the installed wheel has no kernels
@@ -19,13 +19,13 @@ import os
 from dataclasses import dataclass, field
 from typing import Any
 
-log = logging.getLogger("skydive.config")
+log = logging.getLogger("skyfall.config")
 
 _EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
 @dataclass(frozen=True)
-class SkydiveConfig:
+class SkyfallConfig:
     # ------------------------------------------------------------------ hardware
     USE_GPU: bool = True
     CUDA_DEVICE: str = "cuda:0"
@@ -162,7 +162,7 @@ class SkydiveConfig:
             parts = [p.strip() for p in getattr(self, name).lower().split("+") if p.strip()]
             need(len(parts) >= 2, f"{name} needs at least one modifier and one key")
         if problems:
-            raise ValueError("Invalid Claude-Skydive configuration:\n  - " + "\n  - ".join(problems))
+            raise ValueError("Invalid Claude-Skyfall configuration:\n  - " + "\n  - ".join(problems))
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -189,20 +189,20 @@ def _coerce(raw: str, current: Any) -> Any:
     return raw
 
 
-def _env_overrides(base: SkydiveConfig) -> dict[str, Any]:
+def _env_overrides(base: SkyfallConfig) -> dict[str, Any]:
     overrides: dict[str, Any] = {}
     for f in dataclasses.fields(base):
-        raw = os.environ.get(f"SKYDIVE_{f.name}")
+        raw = os.environ.get(f"SKYFALL_{f.name}")
         if raw is None:
             continue
         try:
             overrides[f.name] = _coerce(raw, getattr(base, f.name))
         except ValueError as exc:
-            raise ValueError(f"SKYDIVE_{f.name}={raw!r} is not a valid {type(getattr(base, f.name)).__name__}") from exc
+            raise ValueError(f"SKYFALL_{f.name}={raw!r} is not a valid {type(getattr(base, f.name)).__name__}") from exc
     return overrides
 
 
-def resolve_hardware(cfg: SkydiveConfig) -> SkydiveConfig:
+def resolve_hardware(cfg: SkyfallConfig) -> SkyfallConfig:
     """Downgrade to the CPU path (with a loud warning) if CUDA cannot be used."""
     if not cfg.USE_GPU:
         return cfg
@@ -243,8 +243,8 @@ def resolve_hardware(cfg: SkydiveConfig) -> SkydiveConfig:
     return dataclasses.replace(cfg, GPU_NAME=f"{name} {arch}")
 
 
-def load_config(**overrides: Any) -> SkydiveConfig:
-    base = SkydiveConfig()
+def load_config(**overrides: Any) -> SkyfallConfig:
+    base = SkyfallConfig()
     merged = {**_env_overrides(base), **overrides}
     cfg = dataclasses.replace(base, **merged) if merged else base
     cfg.validate()

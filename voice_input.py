@@ -25,10 +25,10 @@ from concurrent.futures import Future, ThreadPoolExecutor
 
 import numpy as np
 
-from config import SkydiveConfig
+from config import SkyfallConfig
 from telemetry import Stopwatch
 
-log = logging.getLogger("skydive.voice")
+log = logging.getLogger("skyfall.voice")
 
 
 def _register_nvidia_dll_dirs() -> None:
@@ -47,7 +47,7 @@ def _register_nvidia_dll_dirs() -> None:
 class AudioRecorder:
     """16 kHz mono float32 capture into a preallocated buffer + pre-roll ring."""
 
-    def __init__(self, cfg: SkydiveConfig, on_level: Callable[[float], None] | None = None) -> None:
+    def __init__(self, cfg: SkyfallConfig, on_level: Callable[[float], None] | None = None) -> None:
         self.sr = cfg.AUDIO_SAMPLE_RATE
         self._max = cfg.AUDIO_MAX_SECONDS * self.sr
         self._buf = np.zeros(self._max, dtype=np.float32)
@@ -132,7 +132,7 @@ class AudioRecorder:
 class Transcriber:
     """faster-whisper wrapper: CUDA FP16 large-v3-turbo, or CPU INT8 small.en."""
 
-    def __init__(self, cfg: SkydiveConfig) -> None:
+    def __init__(self, cfg: SkyfallConfig) -> None:
         self.cfg = cfg
         self._model = None
         self.device = "unloaded"
@@ -191,7 +191,7 @@ class VoiceCommandListener:
 
     def __init__(
         self,
-        cfg: SkydiveConfig,
+        cfg: SkyfallConfig,
         speculative_capture: SpeculativeCapture,
         on_command: Callable[[str, Future, dict], None],
         on_state: Callable[[str, dict], None],

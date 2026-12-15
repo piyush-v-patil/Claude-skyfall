@@ -1,5 +1,5 @@
 # =============================================================================
-# Claude-Skydive - dependency specification (Windows 11, Python 3.11+)
+# Claude-Skyfall - dependency specification (Windows 11, Python 3.11+)
 # =============================================================================
 #
 # STEP 1 - PyTorch (only needed for the GPU vision path, USE_GPU = True)

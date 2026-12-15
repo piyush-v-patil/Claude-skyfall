@@ -1,4 +1,4 @@
-"""Claude-Skydive entry point.
+"""Claude-Skyfall entry point.
 
     python main.py                      # overlay + hotkeys + voice (GPU if available)
     python main.py --cpu                # force the CPU pipeline
@@ -26,7 +26,7 @@ import os_control as osc
 
 
 def _parse_args() -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Claude-Skydive desktop agent")
+    ap = argparse.ArgumentParser(description="Claude-Skyfall desktop agent")
     ap.add_argument("--cpu", action="store_true", help="force USE_GPU=False")
     ap.add_argument("--debug-frames", action="store_true", help="save annotated frames (DEBUG_SAVE_FRAMES)")
     ap.add_argument("--no-voice", action="store_true", help="disable the microphone / Whisper")
@@ -48,9 +48,9 @@ def _setup_logging(level: str) -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
-class SkydiveApp:
+class SkyfallApp:
     def __init__(self, cfg, app, args: argparse.Namespace) -> None:  # noqa: ANN001
-        from agent import SkydiveAgent  # noqa: PLC0415
+        from agent import SkyfallAgent  # noqa: PLC0415
         from overlay import OverlayController  # noqa: PLC0415
         from perception import Perception  # noqa: PLC0415
         from telemetry import SessionLogger  # noqa: PLC0415
@@ -59,9 +59,9 @@ class SkydiveApp:
         self.cfg = cfg
         self.app = app
         self.args = args
-        self.log = logging.getLogger("skydive.main")
+        self.log = logging.getLogger("skyfall.main")
         self.session = SessionLogger(cfg.LOG_DIR, cfg.KEEP_SESSIONS, cfg.DEBUG_SAVE_FRAMES)
-        file_handler = logging.FileHandler(self.session.dir / "skydive.log", encoding="utf-8")
+        file_handler = logging.FileHandler(self.session.dir / "skyfall.log", encoding="utf-8")
         file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
         logging.getLogger().addHandler(file_handler)
 
@@ -83,7 +83,7 @@ class SkydiveApp:
             confirm_flag=self.hotkeys.confirm_pending)
         self.perception.ignore_hwnds.add(self.ui.window.hwnd)
 
-        self.agent = SkydiveAgent(cfg, self.perception, self.ui, self.session)
+        self.agent = SkyfallAgent(cfg, self.perception, self.ui, self.session)
         self.agent.warm_up()
 
         self.voice: VoiceCommandListener | None = None
@@ -198,7 +198,7 @@ class SkydiveApp:
 def main() -> int:
     args = _parse_args()
     if not osc.IS_WINDOWS:
-        print("Claude-Skydive drives the Windows desktop and only runs on Windows 10 2004+ / Windows 11.")
+        print("Claude-Skyfall drives the Windows desktop and only runs on Windows 10 2004+ / Windows 11.")
         return 2
 
     from config import load_config  # noqa: PLC0415
@@ -208,7 +208,7 @@ def main() -> int:
         overrides["USE_GPU"] = False
     if args.debug_frames:
         overrides["DEBUG_SAVE_FRAMES"] = True
-    _setup_logging(args.log_level or os.environ.get("SKYDIVE_LOG_LEVEL", "INFO"))
+    _setup_logging(args.log_level or os.environ.get("SKYFALL_LOG_LEVEL", "INFO"))
     cfg = load_config(**overrides)
 
     from PySide6.QtCore import QTimer  # noqa: PLC0415
@@ -217,18 +217,18 @@ def main() -> int:
     from telemetry import print_banner, print_event  # noqa: PLC0415
 
     app = QApplication(sys.argv)
-    app.setApplicationName("Claude-Skydive")
+    app.setApplicationName("Claude-Skyfall")
     app.setQuitOnLastWindowClosed(False)
 
-    skydive = SkydiveApp(cfg, app, args)
-    app.aboutToQuit.connect(skydive.shutdown)
+    skyfall = SkyfallApp(cfg, app, args)
+    app.aboutToQuit.connect(skyfall.shutdown)
 
     banner = cfg.summary()
     banner["dpi awareness"] = osc.DPI_MODE
     banner["monitors"] = " ".join(f"{m.rect.width}x{m.rect.height}@({m.rect.left},{m.rect.top})"
                                   + ("*" if m.primary else "") for m in osc.list_monitors())
-    banner["vision ops"] = skydive.perception.ops.name
-    banner["logs"] = str(skydive.session.dir)
+    banner["vision ops"] = skyfall.perception.ops.name
+    banner["logs"] = str(skyfall.session.dir)
     print_banner(banner)
     print_event("Hold Ctrl+Shift+Space and speak · Ctrl+Shift+Enter to type · Esc Esc to stop", style="bold")
 
@@ -239,9 +239,9 @@ def main() -> int:
     wake.start(200)
 
     if args.run:
-        QTimer.singleShot(1200, lambda: skydive.start_task(args.run, None, {"source": "cli"}))
+        QTimer.singleShot(1200, lambda: skyfall.start_task(args.run, None, {"source": "cli"}))
     else:
-        skydive.ui.state("ready", {"message": "Skydive ready · hold Ctrl+Shift+Space"})
+        skyfall.ui.state("ready", {"message": "Skyfall ready · hold Ctrl+Shift+Space"})
 
     return app.exec()
 

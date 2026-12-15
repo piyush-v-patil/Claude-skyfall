@@ -1,7 +1,7 @@
 """Win32 input injection, DPI awareness, multi-monitor geometry and global hotkeys.
 
 Importing this module (on Windows) immediately makes the process
-Per-Monitor-V2 DPI aware, so every coordinate the rest of Claude-Skydive sees
+Per-Monitor-V2 DPI aware, so every coordinate the rest of Claude-Skyfall sees
 is a *physical* pixel in virtual-desktop space - the same space ``SendInput``,
 DXGI desktop duplication and UI Automation bounding rectangles use. That one
 call is what keeps clicks from landing 200px off target at 125-175% scaling.
@@ -10,7 +10,7 @@ Coordinate contract (shared with perception.py and agent.py):
     native = physical virtual-desktop pixels. The primary monitor's top-left is
     (0, 0); monitors left of / above it have negative coordinates.
 
-Everything injected by this module carries ``SKYDIVE_EXTRA_INFO`` in
+Everything injected by this module carries ``SKYFALL_EXTRA_INFO`` in
 ``dwExtraInfo`` so the global keyboard hook can tell our synthetic Esc / Enter
 presses apart from the user's (otherwise the agent pressing Esc twice would
 trip its own kill switch).
@@ -29,7 +29,7 @@ from collections.abc import Callable, Iterable, Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
 
-log = logging.getLogger("skydive.os")
+log = logging.getLogger("skyfall.os")
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -37,8 +37,8 @@ IS_WINDOWS = sys.platform == "win32"
 #: primitive checks it, and the agent loop polls it between stages.
 ABORT_EVENT = threading.Event()
 
-#: Magic value stamped into dwExtraInfo of every event we inject ("SKYD").
-SKYDIVE_EXTRA_INFO = 0x534B5944
+#: Magic value stamped into dwExtraInfo of every event we inject ("SKYF").
+SKYFALL_EXTRA_INFO = 0x534B5946
 
 
 class AbortedError(RuntimeError):
@@ -545,7 +545,7 @@ def _key_input(vk: int, up: bool, unicode_char: int | None = None) -> INPUT:
         inp.ki.wScan = scan & 0xFF
         inp.ki.dwFlags = flags
     inp.ki.time = 0
-    inp.ki.dwExtraInfo = SKYDIVE_EXTRA_INFO
+    inp.ki.dwExtraInfo = SKYFALL_EXTRA_INFO
     return inp
 
 
@@ -557,7 +557,7 @@ def _mouse_input(flags: int, dx: int = 0, dy: int = 0, data: int = 0) -> INPUT:
     inp.mi.mouseData = data & 0xFFFFFFFF  # wheel deltas are signed; DWORD wants two's complement
     inp.mi.dwFlags = flags
     inp.mi.time = 0
-    inp.mi.dwExtraInfo = SKYDIVE_EXTRA_INFO
+    inp.mi.dwExtraInfo = SKYFALL_EXTRA_INFO
     return inp
 
 
@@ -572,7 +572,7 @@ def _send(inputs: Sequence[INPUT]) -> None:
         raise InputBlockedError(
             err, f"SendInput injected {sent}/{len(inputs)} events (error {err}). The target window is "
                  "probably elevated (UIPI) or the secure desktop (UAC / Ctrl+Alt+Del) is active. "
-                 "Run Claude-Skydive as administrator to control elevated apps.")
+                 "Run Claude-Skyfall as administrator to control elevated apps.")
 
 
 _BUTTONS = {
@@ -853,7 +853,7 @@ class GlobalHotkeys:
 
     # The filter must never raise anything except pynput's SuppressException.
     def _filter(self, msg: int, data) -> bool:  # noqa: ANN001 - KBDLLHOOKSTRUCT
-        if data.dwExtraInfo == SKYDIVE_EXTRA_INFO:
+        if data.dwExtraInfo == SKYFALL_EXTRA_INFO:
             return False  # our own synthetic input: invisible to hotkeys
         vk = int(data.vkCode)
         is_down = msg in (WM_KEYDOWN, WM_SYSKEYDOWN)

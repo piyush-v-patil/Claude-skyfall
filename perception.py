@@ -37,10 +37,10 @@ import numpy as np
 from PIL import Image
 
 import os_control as osc
-from config import SkydiveConfig
+from config import SkyfallConfig
 from telemetry import Stopwatch, now_ms
 
-log = logging.getLogger("skydive.perception")
+log = logging.getLogger("skyfall.perception")
 
 # Claude 4.7-and-later models (Haiku 5.5 / Sonnet 5.5 included) use the high-res
 # vision tier: 2576 px long edge, 4784 visual tokens of 28x28 px.
@@ -167,7 +167,7 @@ class TorchOps:
             return out.cpu().numpy()
 
 
-def make_ops(cfg: SkydiveConfig) -> CpuOps | TorchOps:
+def make_ops(cfg: SkyfallConfig) -> CpuOps | TorchOps:
     if cfg.USE_GPU:
         try:
             return TorchOps(cfg.CUDA_DEVICE, cfg.GPU_DIFF_STRIDE)
@@ -203,7 +203,7 @@ class FrameGrabber:
     second, keeping the last good frame available the whole time.
     """
 
-    def __init__(self, cfg: SkydiveConfig) -> None:
+    def __init__(self, cfg: SkyfallConfig) -> None:
         self.cfg = cfg
         self._buf: collections.deque[CapturedFrame] = collections.deque(maxlen=8)
         self._cond = threading.Condition()
@@ -440,7 +440,7 @@ class HitInfo:
 class UiaWalker:
     """All COM work happens on one dedicated MTA thread (COM objects are thread-bound)."""
 
-    def __init__(self, cfg: SkydiveConfig) -> None:
+    def __init__(self, cfg: SkyfallConfig) -> None:
         self.cfg = cfg
         self._uia = None
         self._mod = None
@@ -671,7 +671,7 @@ class Observation:
 
 
 class Perception:
-    def __init__(self, cfg: SkydiveConfig) -> None:
+    def __init__(self, cfg: SkyfallConfig) -> None:
         self.cfg = cfg
         self.ops = make_ops(cfg)
         self.grabber = FrameGrabber(cfg)

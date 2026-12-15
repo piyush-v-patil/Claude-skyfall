@@ -106,7 +106,7 @@ class OverlayWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setFixedSize(CANVAS_W, CANVAS_H)
-        self.setWindowTitle("Claude-Skydive")
+        self.setWindowTitle("Claude-Skyfall")
 
         self.state = "idle"
         self.headline = ""
@@ -145,7 +145,7 @@ class OverlayWindow(QWidget):
         self._hide_timer.timeout.connect(lambda: self.set_state("idle", {}))
 
         self.input = QLineEdit(self)
-        self.input.setPlaceholderText("Ask Skydive to do anything…")
+        self.input.setPlaceholderText("Ask Skyfall to do anything…")
         self.input.setFont(_font(11.5))
         self.input.setFrame(False)
         self.input.setStyleSheet(
@@ -655,7 +655,7 @@ class OverlayController(QObject):
         self.window.confirm_resolved.connect(self.resolve_confirm)
 
         self.tray = QSystemTrayIcon(QIcon(make_tray_icon_pixmap()))
-        self.tray.setToolTip("Claude-Skydive")
+        self.tray.setToolTip("Claude-Skyfall")
         menu = QMenu()
         act_cmd = QAction("Type a command…   Ctrl+Shift+Enter", menu)
         act_cmd.triggered.connect(lambda: self.open_command_bar(osc.foreground_window()))
@@ -663,7 +663,7 @@ class OverlayController(QObject):
         act_stop.triggered.connect(on_stop)
         act_logs = QAction("Open logs folder", menu)
         act_logs.triggered.connect(on_open_logs)
-        act_quit = QAction("Quit Claude-Skydive", menu)
+        act_quit = QAction("Quit Claude-Skyfall", menu)
         act_quit.triggered.connect(on_quit)
         for a in (act_cmd, act_stop):
             menu.addAction(a)

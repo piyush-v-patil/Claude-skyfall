@@ -1,4 +1,4 @@
-"""Offline end-to-end test of SkydiveAgent.run_task.
+"""Offline end-to-end test of SkyfallAgent.run_task.
 
 A mock HTTP transport replays real Messages-API SSE streams, so the whole loop
 runs (request building, streaming parse, batch validation, execution hand-off,
@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import agent as agent_mod
 import os_control as osc
-from config import SkydiveConfig
+from config import SkyfallConfig
 from perception import Observation, UIElement, encode_webp
 
 
@@ -113,7 +113,7 @@ class FakeSession:
 
 
 def test_run_task_end_to_end(monkeypatch: Any) -> None:
-    cfg = SkydiveConfig(USE_GPU=False, PREWARM_CACHE=False, MAX_HISTORY_IMAGES=2)
+    cfg = SkyfallConfig(USE_GPU=False, PREWARM_CACHE=False, MAX_HISTORY_IMAGES=2)
     requests: list[dict[str, Any]] = []
     headers: list[dict[str, str]] = []
     turn1 = _message(cfg.FAST_MODEL, [
@@ -136,7 +136,7 @@ def test_run_task_end_to_end(monkeypatch: Any) -> None:
     session = FakeSession()
     ui = RecordingUI()
     perception = FakePerception()
-    ag = agent_mod.SkydiveAgent(cfg, perception, ui, session)  # type: ignore[arg-type]
+    ag = agent_mod.SkyfallAgent(cfg, perception, ui, session)  # type: ignore[arg-type]
     ag.client = anthropic.Anthropic(api_key="test", http_client=httpx2.Client(transport=httpx2.MockTransport(handler)),
                                     max_retries=0)
     fake_exec = FakeExecutor()
@@ -178,7 +178,7 @@ def test_run_task_end_to_end(monkeypatch: Any) -> None:
 
 
 def test_reasoning_route_sends_fallbacks(monkeypatch: Any) -> None:
-    cfg = SkydiveConfig(USE_GPU=False, PREWARM_CACHE=False)
+    cfg = SkyfallConfig(USE_GPU=False, PREWARM_CACHE=False)
     seen: list[dict[str, Any]] = []
     hdrs: list[str] = []
 
@@ -188,7 +188,7 @@ def test_reasoning_route_sends_fallbacks(monkeypatch: Any) -> None:
         body = _message(cfg.REASONING_MODEL, [{"type": "text", "text": "Which file should I use?"}], "end_turn")
         return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=body)
 
-    ag = agent_mod.SkydiveAgent(cfg, FakePerception(), RecordingUI(), FakeSession())  # type: ignore[arg-type]
+    ag = agent_mod.SkyfallAgent(cfg, FakePerception(), RecordingUI(), FakeSession())  # type: ignore[arg-type]
     ag.client = anthropic.Anthropic(api_key="test", http_client=httpx2.Client(transport=httpx2.MockTransport(handler)),
                                     max_retries=0)
     out = ag.run_task("copy the totals from excel then paste them into the report")
