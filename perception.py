@@ -1,0 +1,828 @@
+"""Perception: DXGI ring-buffer capture, motion settlement, GPU/CPU resize + WebP,
+and a bounded Windows UI Automation tree walk.
+
+Pipeline for one observation (all in native, physical virtual-desktop pixels)::
+
+    FrameGrabber (thread, dxcam -> mss fallback, 30 FPS active / 2 FPS idle)
+        │  ring buffer of CapturedFrame(seq, t_ms, rgb, monitor)
+        ▼
+    wait_for_settle()   MAE on strided frames every 20 ms (CUDA or NumPy int16)
+        ▼
+    downscale + WebP    F.interpolate(antialias) on CUDA, or Pillow reduce+bilinear
+        ║ (in parallel)
+    UiaWalker           one COM thread, FindAllBuildCache per BFS level,
+                        depth <= 7, <= 75 interactive elements, ~30 ms budget
+
+The screenshot size is chosen so that Claude never resizes it server-side
+(see :func:`fit_image_size`), so image pixel (x, y) maps back to native space
+with a single scale factor per axis and no hidden rounding.
+"""
+
+from __future__ import annotations
+
+import base64
+import collections
+import io
+import logging
+import math
+import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+import os_control as osc
+from config import SkydiveConfig
+from telemetry import Stopwatch, now_ms
+
+log = logging.getLogger("skydive.perception")
+
+# Claude 4.7-and-later models (Haiku 5.5 / Sonnet 5.5 included) use the high-res
+# vision tier: 2576 px long edge, 4784 visual tokens of 28x28 px.
+VISION_MAX_EDGE = 2576
+VISION_MAX_TOKENS = 4784
+VISION_PATCH = 28
+
+
+# =============================================================================
+# Image sizing
+# =============================================================================
+def _fits(w: int, h: int, max_edge: int, max_tokens: int) -> bool:
+    return (math.ceil(w / VISION_PATCH) * VISION_PATCH <= max_edge
+            and math.ceil(h / VISION_PATCH) * VISION_PATCH <= max_edge
+            and math.ceil(w / VISION_PATCH) * math.ceil(h / VISION_PATCH) <= max_tokens)
+
+
+def api_resized_size(width: int, height: int, max_edge: int = VISION_MAX_EDGE,
+                     max_tokens: int = VISION_MAX_TOKENS) -> tuple[int, int]:
+    """The size the API would resize an image to (mirrors the documented algorithm)."""
+    if _fits(width, height, max_edge, max_tokens):
+        return width, height
+    if height > width:
+        h, w = api_resized_size(height, width, max_edge, max_tokens)
+        return w, h
+    aspect = width / height
+    lo, hi = 1, width
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if _fits(mid, max(round(mid / aspect), 1), max_edge, max_tokens):
+            lo = mid
+        else:
+            hi = mid
+    return lo, max(round(lo / aspect), 1)
+
+
+def fit_image_size(width: int, height: int, target_long_edge: int) -> tuple[int, int]:
+    """Downscale to ``target_long_edge`` (never upscale), then make sure the result
+    is something the API passes through untouched."""
+    scale = min(1.0, target_long_edge / max(width, height))
+    w = max(1, round(width * scale))
+    h = max(1, round(height * scale))
+    return api_resized_size(w, h)
+
+
+# =============================================================================
+# Compute backends (identical contracts)
+# =============================================================================
+class CpuOps:
+    name = "cpu"
+
+    def __init__(self, stride: int) -> None:
+        self.stride = stride
+
+    def diff(self, a: np.ndarray, b: np.ndarray) -> float:
+        """Mean absolute error on a strided view; int16 avoids uint8 wrap-around."""
+        if a.shape != b.shape:
+            return 255.0
+        s = self.stride
+        return float(np.abs(a[::s, ::s].astype(np.int16) - b[::s, ::s].astype(np.int16)).mean())
+
+    def downscale(self, frame: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+        w, h = size
+        if frame.shape[1] == w and frame.shape[0] == h:
+            return frame
+        img = Image.fromarray(frame)
+        # reducing_gap: integer box-reduce first (cheap, anti-aliased), then bilinear.
+        return np.asarray(img.resize((w, h), Image.Resampling.BILINEAR, reducing_gap=2.0))
+
+
+class TorchOps:
+    """CUDA path: pinned-memory async upload, strided MAE and antialiased resize on GPU."""
+
+    name = "cuda"
+
+    def __init__(self, device: str, stride: int) -> None:
+        import torch  # noqa: PLC0415 - optional dependency
+        import torch.nn.functional as F  # noqa: N812, PLC0415
+
+        self.torch = torch
+        self.F = F
+        self.device = torch.device(device)
+        self.stride = stride
+        self._pinned: dict[tuple[int, ...], Any] = {}
+        self._lock = threading.Lock()
+        # Warm up kernels so the first real frame doesn't pay JIT / cuDNN setup.
+        dummy = np.zeros((216, 384, 3), dtype=np.uint8)
+        self.diff(dummy, dummy)
+        self.downscale(dummy, (192, 108))
+
+    def _upload(self, arr: np.ndarray):  # noqa: ANN202 - torch.Tensor
+        torch = self.torch
+        arr = np.ascontiguousarray(arr)
+        key = arr.shape
+        pinned = self._pinned.get(key)
+        if pinned is None:
+            if len(self._pinned) > 6:
+                self._pinned.clear()
+            pinned = torch.empty(key, dtype=torch.uint8, pin_memory=True)
+            self._pinned[key] = pinned
+        pinned.numpy()[...] = arr
+        gpu = torch.empty(key, dtype=torch.uint8, device=self.device)
+        gpu.copy_(pinned, non_blocking=True)
+        return gpu
+
+    def diff(self, a: np.ndarray, b: np.ndarray) -> float:
+        if a.shape != b.shape:
+            return 255.0
+        s = self.stride
+        with self._lock, self.torch.inference_mode():
+            ga = self._upload(a[::s, ::s])
+            gb = self._upload(b[::s, ::s])
+            return float((ga.float() - gb.float()).abs_().mean().item())
+
+    def downscale(self, frame: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+        w, h = size
+        if frame.shape[1] == w and frame.shape[0] == h:
+            return frame
+        with self._lock, self.torch.inference_mode():
+            g = self._upload(frame)
+            x = g.permute(2, 0, 1).unsqueeze(0).float()
+            y = self.F.interpolate(x, size=(h, w), mode="bilinear", antialias=True, align_corners=False)
+            out = y.clamp_(0, 255).round_().to(self.torch.uint8).squeeze(0).permute(1, 2, 0).contiguous()
+            return out.cpu().numpy()
+
+
+def make_ops(cfg: SkydiveConfig) -> CpuOps | TorchOps:
+    if cfg.USE_GPU:
+        try:
+            return TorchOps(cfg.CUDA_DEVICE, cfg.GPU_DIFF_STRIDE)
+        except Exception as exc:  # noqa: BLE001 - fall back with identical API
+            log.warning("CUDA vision ops unavailable (%s) - using NumPy/Pillow.", exc)
+    return CpuOps(cfg.CPU_DIFF_STRIDE)
+
+
+def encode_webp(rgb: np.ndarray, quality: int, method: int) -> bytes:
+    buf = io.BytesIO()
+    Image.fromarray(rgb).save(buf, "WEBP", quality=quality, method=method)
+    return buf.getvalue()
+
+
+# =============================================================================
+# Frame capture
+# =============================================================================
+@dataclass
+class CapturedFrame:
+    seq: int
+    t_ms: float
+    rgb: np.ndarray
+    monitor: osc.Monitor
+    backend: str
+
+
+class FrameGrabber:
+    """Background capture thread with a small ring buffer.
+
+    dxcam (DXGI Desktop Duplication) is primary. DXGI throws ACCESS_LOST /
+    INVALID_CALL while the secure desktop (UAC, Ctrl+Alt+Del) is up or after a
+    mode change; on any failure we drop to mss (GDI BitBlt) and retry DXGI every
+    second, keeping the last good frame available the whole time.
+    """
+
+    def __init__(self, cfg: SkydiveConfig) -> None:
+        self.cfg = cfg
+        self._buf: collections.deque[CapturedFrame] = collections.deque(maxlen=8)
+        self._cond = threading.Condition()
+        self._seq = 0
+        self._monitor: osc.Monitor | None = None
+        self._monitor_lock = threading.Lock()
+        self._active_refs = 0
+        self._active_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._cameras: dict[str, Any] = {}       # monitor device name -> DXCamera
+        self._dx_failed_until = 0.0
+        self._dx_available = True
+        self.backend = "none"
+
+    # ---------------------------------------------------------------- control
+    def start(self) -> None:
+        mons = osc.list_monitors()
+        primary = next((m for m in mons if m.primary), mons[0])
+        self.set_monitor(primary)
+        self._thread = threading.Thread(target=self._run, name="frame-grabber", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+        for cam in self._cameras.values():
+            try:
+                cam.release()
+            except Exception:  # noqa: BLE001
+                pass
+        self._cameras.clear()
+
+    def set_monitor(self, monitor: osc.Monitor) -> None:
+        with self._monitor_lock:
+            self._monitor = monitor
+
+    def acquire_active(self) -> None:
+        with self._active_lock:
+            self._active_refs += 1
+
+    def release_active(self) -> None:
+        with self._active_lock:
+            self._active_refs = max(0, self._active_refs - 1)
+
+    @property
+    def active(self) -> bool:
+        return self._active_refs > 0
+
+    # ------------------------------------------------------------- buffer API
+    def latest(self) -> CapturedFrame | None:
+        with self._cond:
+            return self._buf[-1] if self._buf else None
+
+    def latest_for(self, monitor: osc.Monitor, timeout_s: float = 0.4) -> CapturedFrame | None:
+        """Newest frame of ``monitor``; waits briefly right after a monitor switch."""
+        deadline = time.monotonic() + timeout_s
+        with self._cond:
+            while True:
+                for f in reversed(self._buf):
+                    if f.monitor.rect == monitor.rect:
+                        return f
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._cond.wait(remaining)
+
+    # ------------------------------------------------------------------ loop
+    def _push(self, rgb: np.ndarray, monitor: osc.Monitor, backend: str) -> None:
+        with self._cond:
+            self._seq += 1
+            self._buf.append(CapturedFrame(self._seq, now_ms(), rgb, monitor, backend))
+            self._cond.notify_all()
+
+    def _camera_for(self, monitor: osc.Monitor):  # noqa: ANN202 - dxcam.DXCamera
+        cam = self._cameras.get(monitor.device)
+        if cam is not None and not getattr(cam, "is_released", False):
+            return cam
+        import dxcam  # noqa: PLC0415 - Windows-only
+
+        for device_idx in range(4):
+            for output_idx in range(8):
+                try:
+                    candidate = dxcam.create(device_idx=device_idx, output_idx=output_idx,
+                                             output_color="RGB", processor_backend="numpy")
+                except (IndexError, RuntimeError):
+                    break
+                except Exception:  # noqa: BLE001 - unknown dxcam failure for this output
+                    continue
+                name = getattr(getattr(candidate, "_output", None), "devicename", "")
+                if name:
+                    self._cameras[name] = candidate
+                if name == monitor.device or (
+                        not name and (candidate.width, candidate.height) == (monitor.rect.width,
+                                                                              monitor.rect.height)):
+                    self._cameras[monitor.device] = candidate
+                    return candidate
+            else:
+                continue
+        raise RuntimeError(f"no DXGI output matches monitor {monitor.device}")
+
+    def _release_camera(self, monitor: osc.Monitor) -> None:
+        cam = self._cameras.pop(monitor.device, None)
+        if cam is not None:
+            try:
+                cam.release()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _run(self) -> None:
+        mss_inst = None
+        last_frame_for: dict[str, np.ndarray] = {}
+        while not self._stop.is_set():
+            tick = time.perf_counter()
+            with self._monitor_lock:
+                monitor = self._monitor
+            fps = self.cfg.CAPTURE_FPS if self.active else self.cfg.CAPTURE_IDLE_FPS
+            period = 1.0 / fps
+            if monitor is None:
+                time.sleep(period)
+                continue
+
+            frame: np.ndarray | None = None
+            backend = "dxgi"
+            use_dx = self._dx_available and time.monotonic() >= self._dx_failed_until
+            if use_dx:
+                try:
+                    cam = self._camera_for(monitor)
+                    frame = cam.grab(copy=True, new_frame_only=True)
+                    if frame is None and monitor.device not in last_frame_for:
+                        frame = cam.grab(copy=True, new_frame_only=False)
+                except ImportError:
+                    log.warning("dxcam not installed - using mss capture")
+                    self._dx_available = False
+                except Exception as exc:  # noqa: BLE001 - DXGI transient (UAC, mode change)
+                    log.debug("DXGI capture failed (%s); falling back to mss for 1s", exc)
+                    self._release_camera(monitor)
+                    self._dx_failed_until = time.monotonic() + 1.0
+                    use_dx = False
+            if not use_dx:
+                backend = "mss"
+                try:
+                    if mss_inst is None:
+                        import mss  # noqa: PLC0415
+
+                        mss_inst = mss.mss()
+                    r = monitor.rect
+                    shot = mss_inst.grab({"left": r.left, "top": r.top, "width": r.width, "height": r.height})
+                    bgra = np.frombuffer(shot.raw, dtype=np.uint8).reshape(shot.height, shot.width, 4)
+                    frame = np.ascontiguousarray(bgra[:, :, 2::-1])
+                    prev = last_frame_for.get(monitor.device)
+                    if prev is not None and prev.shape == frame.shape and np.array_equal(
+                            prev[::16, ::16], frame[::16, ::16]):
+                        frame = None  # unchanged - behave like DXGI (no new frame)
+                except Exception as exc:  # noqa: BLE001 - secure desktop blocks GDI too
+                    log.debug("mss capture failed: %s", exc)
+                    mss_inst = None
+                    frame = None
+
+            if frame is not None:
+                last_frame_for[monitor.device] = frame
+                self.backend = backend
+                self._push(frame, monitor, backend)
+
+            elapsed = time.perf_counter() - tick
+            if period > elapsed:
+                self._stop.wait(period - elapsed)
+
+
+# =============================================================================
+# UI Automation
+# =============================================================================
+UIA_BoundingRectanglePropertyId = 30001
+UIA_ControlTypePropertyId = 30003
+UIA_NamePropertyId = 30005
+UIA_HasKeyboardFocusPropertyId = 30008
+UIA_IsEnabledPropertyId = 30010
+UIA_AutomationIdPropertyId = 30011
+UIA_IsPasswordPropertyId = 30019
+UIA_IsOffscreenPropertyId = 30022
+TreeScope_Element = 1
+TreeScope_Children = 2
+CLSCTX_INPROC_SERVER = 1
+
+CONTROL_TYPES = {
+    50000: "Button", 50001: "Calendar", 50002: "CheckBox", 50003: "ComboBox", 50004: "Edit",
+    50005: "Hyperlink", 50006: "Image", 50007: "ListItem", 50008: "List", 50009: "Menu",
+    50010: "MenuBar", 50011: "MenuItem", 50012: "ProgressBar", 50013: "RadioButton",
+    50014: "ScrollBar", 50015: "Slider", 50016: "Spinner", 50017: "StatusBar", 50018: "Tab",
+    50019: "TabItem", 50020: "Text", 50021: "ToolBar", 50022: "ToolTip", 50023: "Tree",
+    50024: "TreeItem", 50025: "Custom", 50026: "Group", 50027: "Thumb", 50028: "DataGrid",
+    50029: "DataItem", 50030: "Document", 50031: "SplitButton", 50032: "Window", 50033: "Pane",
+    50034: "Header", 50035: "HeaderItem", 50036: "Table", 50037: "TitleBar", 50038: "Separator",
+    50039: "SemanticZoom", 50040: "AppBar",
+}
+INTERACTIVE_TYPES = {50000, 50002, 50003, 50004, 50005, 50007, 50011, 50013, 50015, 50019,
+                     50024, 50031, 50035}
+# Leaves we never descend into (their children are rarely separately actionable).
+NO_DESCEND_TYPES = {50000, 50002, 50004, 50005, 50013, 50015, 50020, 50006, 50012, 50014,
+                    50022, 50027, 50031, 50038}
+
+
+@dataclass
+class UIElement:
+    id: str
+    type: str
+    name: str
+    rect: osc.Rect
+    is_password: bool = False
+    focused: bool = False
+    automation_id: str = ""
+
+    @property
+    def center(self) -> tuple[int, int]:
+        return self.rect.center
+
+    def compact(self) -> dict[str, Any]:
+        d: dict[str, Any] = {"id": self.id, "t": self.type, "n": self.name, "c": list(self.center)}
+        if self.is_password:
+            d["pw"] = True
+        if self.focused:
+            d["focus"] = True
+        return d
+
+
+@dataclass
+class HitInfo:
+    type: str = ""
+    name: str = ""
+    is_password: bool = False
+
+
+class UiaWalker:
+    """All COM work happens on one dedicated MTA thread (COM objects are thread-bound)."""
+
+    def __init__(self, cfg: SkydiveConfig) -> None:
+        self.cfg = cfg
+        self._uia = None
+        self._mod = None
+        self._cache = None
+        self._cond_children = None
+        self._init_error: str | None = None
+        self._busy = threading.Event()
+        self._exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="uia",
+                                        initializer=self._init_com)
+
+    def _init_com(self) -> None:
+        try:
+            import comtypes  # noqa: PLC0415
+            import comtypes.client  # noqa: PLC0415
+
+            comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+            comtypes.client.GetModule("UIAutomationCore.dll")
+            from comtypes.gen import UIAutomationClient as UIA  # noqa: N814, PLC0415  # noqa: PLC0415
+
+            self._mod = UIA
+            try:
+                uia = comtypes.client.CreateObject(UIA.CUIAutomation8, interface=UIA.IUIAutomation2,
+                                                   clsctx=CLSCTX_INPROC_SERVER)
+                # Bound how long a hung target app can stall a call.
+                uia.ConnectionTimeout = 1000
+                uia.TransactionTimeout = max(100, self.cfg.UIA_HARD_TIMEOUT_MS)
+            except Exception:  # noqa: BLE001 - Windows < 8 has no CUIAutomation8
+                uia = comtypes.client.CreateObject(UIA.CUIAutomation, interface=UIA.IUIAutomation,
+                                                   clsctx=CLSCTX_INPROC_SERVER)
+            cache = uia.CreateCacheRequest()
+            for pid in (UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_BoundingRectanglePropertyId,
+                        UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_HasKeyboardFocusPropertyId,
+                        UIA_AutomationIdPropertyId, UIA_IsOffscreenPropertyId):
+                cache.AddProperty(pid)
+            cache.TreeScope = TreeScope_Element
+            self._cond_children = uia.CreateAndCondition(
+                uia.ControlViewCondition,
+                uia.CreatePropertyCondition(UIA_IsOffscreenPropertyId, False))
+            self._cache = cache
+            self._uia = uia
+        except Exception as exc:  # noqa: BLE001 - UIA is optional; vision still works
+            self._init_error = str(exc)
+            log.warning("UI Automation unavailable (%s) - vision-only grounding.", exc)
+
+    # ---------------------------------------------------------- public API
+    def walk_async(self, hwnd: int, monitor: osc.Monitor) -> Future | None:
+        if self._busy.is_set():
+            return None  # a previous walk is stuck on a hung app; don't queue behind it
+        return self._exec.submit(self._walk, hwnd, monitor)
+
+    def element_at(self, x: int, y: int, timeout_s: float = 0.15) -> HitInfo | None:
+        try:
+            return self._exec.submit(self._hit_test, x, y).result(timeout=timeout_s)
+        except (FutureTimeout, RuntimeError):
+            return None
+
+    def focused(self, timeout_s: float = 0.15) -> HitInfo | None:
+        try:
+            return self._exec.submit(self._focused).result(timeout=timeout_s)
+        except (FutureTimeout, RuntimeError):
+            return None
+
+    def shutdown(self) -> None:
+        self._exec.shutdown(wait=False, cancel_futures=True)
+
+    # -------------------------------------------------------- COM-thread code
+    def _info(self, el) -> HitInfo:  # noqa: ANN001 - IUIAutomationElement
+        return HitInfo(type=CONTROL_TYPES.get(int(el.CachedControlType), "Unknown"),
+                       name=(el.CachedName or "")[: self.cfg.UIA_NAME_MAX_CHARS],
+                       is_password=bool(el.CachedIsPassword))
+
+    def _hit_test(self, x: int, y: int) -> HitInfo | None:
+        if self._uia is None:
+            return None
+        try:
+            el = self._uia.ElementFromPointBuildCache(self._mod.tagPOINT(int(x), int(y)), self._cache)
+            return self._info(el) if el else None
+        except Exception:  # noqa: BLE001 - element vanished / app hung
+            return None
+
+    def _focused(self) -> HitInfo | None:
+        if self._uia is None:
+            return None
+        try:
+            el = self._uia.GetFocusedElementBuildCache(self._cache)
+            return self._info(el) if el else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _walk(self, hwnd: int, monitor: osc.Monitor) -> tuple[list[UIElement], float, str]:
+        self._busy.set()
+        sw = Stopwatch()
+        try:
+            if self._uia is None:
+                return [], sw.ms, f"uia unavailable: {self._init_error}"
+            budget_ms = float(self.cfg.UIA_BUDGET_MS)
+            max_elems = self.cfg.UIA_MAX_ELEMENTS
+            max_depth = self.cfg.UIA_MAX_DEPTH
+            name_max = self.cfg.UIA_NAME_MAX_CHARS
+            try:
+                root = self._uia.ElementFromHandleBuildCache(hwnd, self._cache)
+            except Exception as exc:  # noqa: BLE001
+                return [], sw.ms, f"root failed: {exc}"
+            try:
+                win_rect = osc.window_rect(hwnd)
+            except Exception:  # noqa: BLE001
+                win_rect = monitor.rect
+            visible = win_rect if win_rect.width > 0 and win_rect.height > 0 else monitor.rect
+
+            out: list[UIElement] = []
+            queue: collections.deque[tuple[Any, int]] = collections.deque([(root, 0)])
+            note = ""
+            while queue:
+                if len(out) >= max_elems:
+                    note = "element cap"
+                    break
+                if sw.ms > budget_ms:
+                    note = "time budget"
+                    break
+                node, depth = queue.popleft()
+                if depth >= max_depth:
+                    continue
+                try:
+                    kids = node.FindAllBuildCache(TreeScope_Children, self._cond_children, self._cache)
+                    n = kids.Length if kids else 0
+                except Exception:  # noqa: BLE001 - subtree vanished mid-walk
+                    continue
+                for i in range(n):
+                    try:
+                        el = kids.GetElement(i)
+                        ctype = int(el.CachedControlType)
+                        r = el.CachedBoundingRectangle
+                        rect = osc.Rect(int(r.left), int(r.top), int(r.right), int(r.bottom))
+                    except Exception:  # noqa: BLE001
+                        continue
+                    has_area = rect.width > 1 and rect.height > 1
+                    if ctype in INTERACTIVE_TYPES and has_area and rect.intersects(visible):
+                        try:
+                            enabled = bool(el.CachedIsEnabled)
+                            name = (el.CachedName or "").strip().replace("\n", " ")
+                        except Exception:  # noqa: BLE001
+                            continue
+                        if enabled and (name or ctype in (50004, 50003)):
+                            try:
+                                is_pw = bool(el.CachedIsPassword)
+                                focused = bool(el.CachedHasKeyboardFocus)
+                                auto_id = el.CachedAutomationId or ""
+                            except Exception:  # noqa: BLE001
+                                is_pw, focused, auto_id = False, False, ""
+                            out.append(UIElement(
+                                id=f"e{len(out) + 1}", type=CONTROL_TYPES.get(ctype, "Unknown"),
+                                name=name[:name_max], rect=rect, is_password=is_pw, focused=focused,
+                                automation_id=auto_id[:40]))
+                            if len(out) >= max_elems:
+                                break
+                    if ctype not in NO_DESCEND_TYPES and (has_area or ctype in (50033, 50026, 50025)):
+                        queue.append((el, depth + 1))
+            return out, sw.ms, note
+        finally:
+            self._busy.clear()
+
+
+# =============================================================================
+# Observation
+# =============================================================================
+@dataclass
+class Observation:
+    seq: int
+    captured_ms: float
+    monitor: osc.Monitor
+    frame: np.ndarray = field(repr=False)
+    image: bytes = field(repr=False)
+    img_w: int
+    img_h: int
+    fg_hwnd: int
+    window_title: str
+    process: str
+    elements: list[UIElement]
+    settle_ms: float = 0.0
+    settled: bool = True
+    encode_ms: float = 0.0
+    uia_ms: float = 0.0
+    uia_note: str = ""
+    changed: bool | None = None
+    change_mae: float | None = None
+    capture_backend: str = ""
+
+    @property
+    def scale_x(self) -> float:
+        return self.img_w / self.monitor.rect.width
+
+    @property
+    def scale_y(self) -> float:
+        return self.img_h / self.monitor.rect.height
+
+    def image_to_native(self, x: float, y: float) -> tuple[int, int]:
+        """Vision coordinate (screenshot pixels) -> native virtual-desktop pixel."""
+        x = min(max(x, 0.0), self.img_w - 1)
+        y = min(max(y, 0.0), self.img_h - 1)
+        r = self.monitor.rect
+        return round(r.left + (x + 0.5) / self.scale_x - 0.5), round(r.top + (y + 0.5) / self.scale_y - 0.5)
+
+    def native_to_image(self, x: float, y: float) -> tuple[float, float]:
+        r = self.monitor.rect
+        return (x - r.left) * self.scale_x, (y - r.top) * self.scale_y
+
+    def element(self, element_id: str) -> UIElement | None:
+        for el in self.elements:
+            if el.id == element_id:
+                return el
+        return None
+
+    def image_b64(self) -> str:
+        return base64.standard_b64encode(self.image).decode("ascii")
+
+    def context(self) -> dict[str, Any]:
+        r = self.monitor.rect
+        return {
+            "window": {"title": self.window_title[:120], "process": self.process},
+            "screenshot": {
+                "size": [self.img_w, self.img_h],
+                "monitor_native_rect": [r.left, r.top, r.right, r.bottom],
+                "native_px_per_image_px": round(1 / self.scale_x, 4),
+                "settled": self.settled,
+            },
+            "uia_elements": [el.compact() for el in self.elements],
+        }
+
+
+class Perception:
+    def __init__(self, cfg: SkydiveConfig) -> None:
+        self.cfg = cfg
+        self.ops = make_ops(cfg)
+        self.grabber = FrameGrabber(cfg)
+        self.uia = UiaWalker(cfg)
+        self.ignore_hwnds: set[int] = set()
+        self._last_target_hwnd = 0
+
+    def start(self) -> None:
+        self.grabber.start()
+        log.info("perception online: ops=%s", self.ops.name)
+
+    def stop(self) -> None:
+        self.grabber.stop()
+        self.uia.shutdown()
+
+    # ------------------------------------------------------------- helpers
+    def target_window(self) -> int:
+        """Foreground window, skipping our own overlay (and remembering the last real one)."""
+        hwnd = osc.foreground_window()
+        if hwnd and hwnd not in self.ignore_hwnds:
+            self._last_target_hwnd = hwnd
+            return hwnd
+        if osc.is_window(self._last_target_hwnd):
+            return self._last_target_hwnd
+        return hwnd
+
+    def is_stale(self, obs: Observation) -> bool:
+        """True if the screen (or foreground window) changed since ``obs`` was captured."""
+        try:
+            if self.target_window() != obs.fg_hwnd:
+                return True
+        except Exception:  # noqa: BLE001
+            return True
+        latest = self.grabber.latest_for(obs.monitor, 0.05)
+        if latest is None or latest.seq == obs.seq:
+            return False
+        return self.ops.diff(obs.frame, latest.rgb) > self.cfg.CHANGE_THRESHOLD
+
+    def wait_for_settle(self, monitor: osc.Monitor, start_ms: float,
+                        baseline: CapturedFrame | None,
+                        should_abort: Callable[[], bool]) -> tuple[CapturedFrame | None, bool]:
+        """Return the first frame after the screen stops moving (or the newest at timeout).
+
+        DXGI only produces a frame when something on screen changed, so "no new
+        frame" is itself evidence of stillness. Two regimes:
+          * motion was seen  -> settled after SETTLE_STABLE_POLLS quiet polls,
+          * no motion at all -> wait a slightly longer quiet window, because the
+            app may simply not have started reacting yet.
+        """
+        cfg = self.cfg
+        poll = cfg.SETTLE_POLL_MS / 1000.0
+        quiet_ms_no_motion = max(cfg.SETTLE_MIN_MS, 120)
+        timeout_ms = cfg.SETTLE_TIMEOUT_SEC * 1000.0
+        prev = baseline
+        stable = 0
+        motion_seen = False
+        last_change_ms = start_ms
+        while True:
+            if should_abort():
+                return self.grabber.latest_for(monitor, 0.05), False
+            time.sleep(poll)
+            t = now_ms()
+            cur = self.grabber.latest_for(monitor, 0.05)
+            if cur is None:
+                if t - start_ms > timeout_ms:
+                    return None, False
+                continue
+            if prev is None or cur.seq != prev.seq:
+                mae = self.ops.diff(prev.rgb, cur.rgb) if prev is not None else 255.0
+                if mae >= cfg.SETTLE_DIFF_THRESHOLD:
+                    motion_seen = True
+                    stable = 0
+                    last_change_ms = t
+                else:
+                    stable += 1
+                prev = cur
+            else:
+                stable += 1
+            elapsed = t - start_ms
+            if motion_seen:
+                if stable >= cfg.SETTLE_STABLE_POLLS and elapsed >= cfg.SETTLE_MIN_MS:
+                    return cur, True
+            elif t - last_change_ms >= quiet_ms_no_motion and stable >= cfg.SETTLE_STABLE_POLLS:
+                return cur, True
+            if elapsed >= timeout_ms:
+                return cur, False
+
+    def observe(self, *, hwnd: int | None = None, settle_from_ms: float | None = None,
+                baseline: Observation | None = None,
+                should_abort: Callable[[], bool] = osc.ABORT_EVENT.is_set) -> Observation:
+        hwnd = hwnd or self.target_window()
+        try:
+            monitor = osc.monitor_for_window(hwnd)
+        except Exception:  # noqa: BLE001
+            monitor = next(m for m in osc.list_monitors() if m.primary)
+        self.grabber.set_monitor(monitor)
+        self.grabber.acquire_active()
+        try:
+            uia_future = self.uia.walk_async(hwnd, monitor)
+            try:
+                title = osc.window_title(hwnd)
+                process = osc.window_process_name(hwnd)
+            except Exception:  # noqa: BLE001
+                title, process = "", ""
+
+            sw_settle = Stopwatch()
+            settled = True
+            if settle_from_ms is not None:
+                base_frame = None
+                if baseline is not None and baseline.monitor.rect == monitor.rect:
+                    base_frame = CapturedFrame(baseline.seq, baseline.captured_ms, baseline.frame,
+                                               baseline.monitor, baseline.capture_backend)
+                frame, settled = self.wait_for_settle(monitor, settle_from_ms, base_frame, should_abort)
+            else:
+                frame = self.grabber.latest_for(monitor, 0.6)
+            settle_ms = sw_settle.ms
+            if frame is None:
+                raise RuntimeError("no screen frame available (capture backend down?)")
+
+            with Stopwatch() as sw_enc:
+                h, w = frame.rgb.shape[:2]
+                size = fit_image_size(w, h, self.cfg.TARGET_LONG_EDGE)
+                small = self.ops.downscale(frame.rgb, size)
+                image = encode_webp(small, self.cfg.WEBP_QUALITY, self.cfg.WEBP_METHOD)
+
+            changed: bool | None = None
+            mae: float | None = None
+            if baseline is not None:
+                if baseline.monitor.rect != monitor.rect or baseline.fg_hwnd != hwnd:
+                    changed = True
+                elif baseline.seq == frame.seq:
+                    changed, mae = False, 0.0
+                else:
+                    mae = self.ops.diff(baseline.frame, frame.rgb)
+                    changed = mae > self.cfg.CHANGE_THRESHOLD
+
+            elements: list[UIElement] = []
+            uia_ms, uia_note = 0.0, "skipped (previous walk still running)"
+            if uia_future is not None:
+                try:
+                    elements, uia_ms, uia_note = uia_future.result(timeout=self.cfg.UIA_HARD_TIMEOUT_MS / 1000)
+                except FutureTimeout:
+                    uia_ms, uia_note = float(self.cfg.UIA_HARD_TIMEOUT_MS), "timeout (app not responding)"
+                except Exception as exc:  # noqa: BLE001
+                    uia_note = f"error: {exc}"
+
+            return Observation(
+                seq=frame.seq, captured_ms=frame.t_ms, monitor=monitor, frame=frame.rgb, image=image,
+                img_w=size[0], img_h=size[1], fg_hwnd=hwnd, window_title=title, process=process,
+                elements=elements, settle_ms=settle_ms if settle_from_ms is not None else 0.0,
+                settled=settled, encode_ms=sw_enc.ms, uia_ms=uia_ms, uia_note=uia_note,
+                changed=changed, change_mae=mae, capture_backend=frame.backend)
+        finally:
+            self.grabber.release_active()

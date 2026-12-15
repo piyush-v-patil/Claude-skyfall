@@ -1,0 +1,251 @@
+"""Claude-Skydive configuration.
+
+A single frozen, validated :class:`SkydiveConfig` instance (``CONFIG``) is the
+source of truth for every subsystem. Any field can be overridden without
+editing this file through an environment variable named ``SKYDIVE_<FIELD>``
+(for example ``set SKYDIVE_USE_GPU=0`` or ``set SKYDIVE_DEBUG_SAVE_FRAMES=1``).
+
+GPU resolution happens once, at load time: if ``USE_GPU`` is requested but
+PyTorch is missing, CUDA is unavailable, or the installed wheel has no kernels
+for the detected GPU architecture (the classic RTX 50-series / sm_120 trap),
+a clear warning is logged and the whole system falls back to the CPU path.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import logging
+import os
+from dataclasses import dataclass, field
+from typing import Any
+
+log = logging.getLogger("skydive.config")
+
+_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+@dataclass(frozen=True)
+class SkydiveConfig:
+    # ------------------------------------------------------------------ hardware
+    USE_GPU: bool = True
+    CUDA_DEVICE: str = "cuda:0"
+
+    # -------------------------------------------------------------------- models
+    FAST_MODEL: str = "claude-haiku-5-5"
+    REASONING_MODEL: str = "claude-sonnet-5-5"
+    FAST_EFFORT: str = "low"
+    REASONING_EFFORT: str = "medium"
+    MAX_OUTPUT_TOKENS: int = 8000
+    # Server-side refusal fallback for the reasoning model (Sonnet 5.5).
+    ENABLE_REFUSAL_FALLBACK: bool = True
+    # Cache the static system prompt + tool definitions for 1h (2x write, tiny prefix).
+    STATIC_CACHE_TTL: str = "1h"
+    # Send a max_tokens=0 request at startup so the first command hits a warm cache.
+    PREWARM_CACHE: bool = True
+
+    # ------------------------------------------------------------------- whisper
+    WHISPER_MODEL_GPU: str = "large-v3-turbo"
+    WHISPER_COMPUTE_GPU: str = "float16"
+    WHISPER_MODEL_CPU: str = "small.en"
+    WHISPER_COMPUTE_CPU: str = "int8"
+    WHISPER_LANGUAGE: str = "en"
+    AUDIO_SAMPLE_RATE: int = 16000
+    AUDIO_MAX_SECONDS: int = 30
+    AUDIO_PREROLL_MS: int = 300
+    AUDIO_MIN_MS: int = 250
+
+    # -------------------------------------------------------------------- vision
+    TARGET_LONG_EDGE: int = 1568
+    WEBP_QUALITY: int = 75
+    WEBP_METHOD: int = 0
+    CAPTURE_FPS: int = 30
+    CAPTURE_IDLE_FPS: int = 2
+    # Mean absolute error (0..255 scale) under which two frames count as identical.
+    SETTLE_DIFF_THRESHOLD: float = 1.5
+    SETTLE_POLL_MS: int = 20
+    SETTLE_STABLE_POLLS: int = 2
+    SETTLE_MIN_MS: int = 40
+    SETTLE_TIMEOUT_SEC: float = 1.2
+    # MAE between pre-action and settled frame above which the screen "changed".
+    CHANGE_THRESHOLD: float = 0.35
+    GPU_DIFF_STRIDE: int = 4
+    CPU_DIFF_STRIDE: int = 8
+
+    # ------------------------------------------------------------ UI Automation
+    UIA_MAX_DEPTH: int = 7
+    UIA_MAX_ELEMENTS: int = 75
+    UIA_BUDGET_MS: int = 30
+    UIA_HARD_TIMEOUT_MS: int = 250
+    UIA_NAME_MAX_CHARS: int = 48
+
+    # ------------------------------------------------------------------- history
+    MAX_HISTORY_IMAGES: int = 2
+    RECENT_COMMAND_MEMORY: int = 3
+
+    # ------------------------------------------------------------------- actions
+    ACTION_STEP_DELAY_MS: int = 35
+    TYPE_CHUNK_CHARS: int = 24
+    DRAG_STEPS: int = 18
+    CONFIRM_DESTRUCTIVE: bool = True
+    CONFIRM_TIMEOUT_SEC: float = 30.0
+
+    # ------------------------------------------------------------------- routing
+    ESCALATE_AFTER_NO_CHANGE: int = 2
+    REASONING_WORD_THRESHOLD: int = 22
+    REASONING_KEYWORDS: tuple[str, ...] = (
+        "then", "after that", "afterwards", "next,", "for each", "for every",
+        "each of", "all of", "copy", "paste", "move it to", "compare", "between",
+        "across", "from one", "into the", "summarize", "summarise", "research",
+        "organize", "organise", "plan", "step by step", "workflow", "multiple",
+        "both", "every ", "until", "and also", "think:",
+    )
+
+    # -------------------------------------------------------------- task limits
+    MAX_TURNS: int = 25
+    MAX_TASK_SECONDS: int = 180
+
+    # ------------------------------------------------------------------ hotkeys
+    HOTKEY_VOICE: str = "ctrl+shift+space"
+    HOTKEY_TEXT: str = "ctrl+shift+enter"
+    HOTKEY_KILL: str = "esc+esc"
+    KILL_WINDOW_MS: int = 400
+
+    # ------------------------------------------------------------------ overlay
+    OVERLAY_POSITION: str = "top_center"
+    OVERLAY_ACCENT: str = "#FF8A4C"
+    OVERLAY_AUTOHIDE_SEC: float = 4.0
+
+    # -------------------------------------------------------------- logging
+    LOG_DIR: str = "logs"
+    KEEP_SESSIONS: int = 5
+    DEBUG_SAVE_FRAMES: bool = False
+    LOG_LEVEL: str = "INFO"
+
+    # Populated by resolve_hardware(); not meant to be set by hand.
+    GPU_NAME: str = field(default="", compare=False)
+
+    # ------------------------------------------------------------------ helpers
+    def validate(self) -> None:
+        problems: list[str] = []
+
+        def need(cond: bool, msg: str) -> None:
+            if not cond:
+                problems.append(msg)
+
+        need(self.FAST_EFFORT in _EFFORTS, f"FAST_EFFORT must be one of {_EFFORTS}")
+        need(self.REASONING_EFFORT in _EFFORTS, f"REASONING_EFFORT must be one of {_EFFORTS}")
+        need(self.STATIC_CACHE_TTL in ("5m", "1h"), "STATIC_CACHE_TTL must be '5m' or '1h'")
+        need(1024 <= self.MAX_OUTPUT_TOKENS <= 128000, "MAX_OUTPUT_TOKENS out of range")
+        need(256 <= self.TARGET_LONG_EDGE <= 2576, "TARGET_LONG_EDGE must be 256..2576")
+        need(0 <= self.WEBP_QUALITY <= 100, "WEBP_QUALITY must be 0..100")
+        need(0 <= self.WEBP_METHOD <= 6, "WEBP_METHOD must be 0..6")
+        need(1 <= self.CAPTURE_FPS <= 240, "CAPTURE_FPS must be 1..240")
+        need(1 <= self.CAPTURE_IDLE_FPS <= self.CAPTURE_FPS, "CAPTURE_IDLE_FPS must be 1..CAPTURE_FPS")
+        need(self.SETTLE_DIFF_THRESHOLD > 0, "SETTLE_DIFF_THRESHOLD must be > 0")
+        need(5 <= self.SETTLE_POLL_MS <= 500, "SETTLE_POLL_MS must be 5..500")
+        need(self.SETTLE_STABLE_POLLS >= 1, "SETTLE_STABLE_POLLS must be >= 1")
+        need(0.1 <= self.SETTLE_TIMEOUT_SEC <= 10, "SETTLE_TIMEOUT_SEC must be 0.1..10")
+        need(self.GPU_DIFF_STRIDE >= 1 and self.CPU_DIFF_STRIDE >= 1, "diff strides must be >= 1")
+        need(1 <= self.UIA_MAX_DEPTH <= 20, "UIA_MAX_DEPTH must be 1..20")
+        need(1 <= self.UIA_MAX_ELEMENTS <= 400, "UIA_MAX_ELEMENTS must be 1..400")
+        need(self.UIA_BUDGET_MS <= self.UIA_HARD_TIMEOUT_MS, "UIA_BUDGET_MS must be <= UIA_HARD_TIMEOUT_MS")
+        need(self.MAX_HISTORY_IMAGES >= 1, "MAX_HISTORY_IMAGES must be >= 1")
+        need(0 <= self.ACTION_STEP_DELAY_MS <= 2000, "ACTION_STEP_DELAY_MS must be 0..2000")
+        need(self.TYPE_CHUNK_CHARS >= 1, "TYPE_CHUNK_CHARS must be >= 1")
+        need(self.MAX_TURNS >= 1 and self.MAX_TASK_SECONDS >= 5, "task limits too small")
+        need(self.AUDIO_SAMPLE_RATE == 16000, "faster-whisper expects AUDIO_SAMPLE_RATE = 16000")
+        need(self.KEEP_SESSIONS >= 1, "KEEP_SESSIONS must be >= 1")
+        need(self.OVERLAY_POSITION in ("top_center", "bottom_center", "bottom_right"),
+             "OVERLAY_POSITION must be top_center, bottom_center or bottom_right")
+        need(self.HOTKEY_KILL.lower() in ("esc+esc", "escape+escape"), "HOTKEY_KILL only supports 'esc+esc'")
+        for name in ("HOTKEY_VOICE", "HOTKEY_TEXT"):
+            parts = [p.strip() for p in getattr(self, name).lower().split("+") if p.strip()]
+            need(len(parts) >= 2, f"{name} needs at least one modifier and one key")
+        if problems:
+            raise ValueError("Invalid Claude-Skydive configuration:\n  - " + "\n  - ".join(problems))
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "backend": f"GPU ({self.GPU_NAME})" if self.USE_GPU else "CPU",
+            "fast_model": f"{self.FAST_MODEL} (effort {self.FAST_EFFORT})",
+            "reasoning_model": f"{self.REASONING_MODEL} (effort {self.REASONING_EFFORT})",
+            "whisper": (f"{self.WHISPER_MODEL_GPU} / {self.WHISPER_COMPUTE_GPU}" if self.USE_GPU
+                        else f"{self.WHISPER_MODEL_CPU} / {self.WHISPER_COMPUTE_CPU}"),
+            "image": f"{self.TARGET_LONG_EDGE}px WebP q{self.WEBP_QUALITY} m{self.WEBP_METHOD}",
+            "limits": f"{self.MAX_TURNS} turns / {self.MAX_TASK_SECONDS}s",
+            "hotkeys": f"voice {self.HOTKEY_VOICE} | text {self.HOTKEY_TEXT} | stop {self.HOTKEY_KILL}",
+        }
+
+
+def _coerce(raw: str, current: Any) -> Any:
+    if isinstance(current, bool):
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    if isinstance(current, int):
+        return int(raw)
+    if isinstance(current, float):
+        return float(raw)
+    if isinstance(current, tuple):
+        return tuple(p.strip() for p in raw.split(",") if p.strip())
+    return raw
+
+
+def _env_overrides(base: SkydiveConfig) -> dict[str, Any]:
+    overrides: dict[str, Any] = {}
+    for f in dataclasses.fields(base):
+        raw = os.environ.get(f"SKYDIVE_{f.name}")
+        if raw is None:
+            continue
+        try:
+            overrides[f.name] = _coerce(raw, getattr(base, f.name))
+        except ValueError as exc:
+            raise ValueError(f"SKYDIVE_{f.name}={raw!r} is not a valid {type(getattr(base, f.name)).__name__}") from exc
+    return overrides
+
+
+def resolve_hardware(cfg: SkydiveConfig) -> SkydiveConfig:
+    """Downgrade to the CPU path (with a loud warning) if CUDA cannot be used."""
+    if not cfg.USE_GPU:
+        return cfg
+    try:
+        import torch  # noqa: PLC0415 - optional heavy import, only on the GPU path
+    except ImportError:
+        log.warning("USE_GPU=True but PyTorch is not installed - falling back to the CPU pipeline. "
+                    "Install the CUDA 12.8 wheel (see requirements.txt).")
+        return dataclasses.replace(cfg, USE_GPU=False)
+
+    if not torch.cuda.is_available():
+        log.warning("USE_GPU=True but torch.cuda.is_available() is False (torch %s, built for CUDA %s) - "
+                    "falling back to the CPU pipeline.", torch.__version__, torch.version.cuda)
+        return dataclasses.replace(cfg, USE_GPU=False)
+
+    try:
+        device = torch.device(cfg.CUDA_DEVICE)
+        index = device.index if device.index is not None else 0
+        major, minor = torch.cuda.get_device_capability(index)
+        name = torch.cuda.get_device_name(index)
+        arch = f"sm_{major}{minor}"
+        built_for = torch.cuda.get_arch_list()
+        if built_for and arch not in built_for and f"compute_{major}{minor}" not in built_for:
+            log.warning("GPU %s is %s but this PyTorch build only has kernels for %s. "
+                        "Install torch from https://download.pytorch.org/whl/cu128 - falling back to CPU.",
+                        name, arch, ", ".join(built_for))
+            return dataclasses.replace(cfg, USE_GPU=False)
+        # A tiny kernel launch catches broken drivers before the capture loop does.
+        probe = torch.ones(8, device=device, dtype=torch.float16) * 2
+        torch.cuda.synchronize(device)
+        if float(probe.sum().item()) != 16.0:
+            raise RuntimeError("CUDA probe kernel returned a wrong result")
+    except Exception as exc:  # noqa: BLE001 - any CUDA failure means "use CPU"
+        log.warning("CUDA initialisation failed (%s) - falling back to the CPU pipeline.", exc)
+        return dataclasses.replace(cfg, USE_GPU=False)
+
+    log.info("GPU pipeline enabled on %s (%s, CUDA %s).", name, arch, torch.version.cuda)
+    return dataclasses.replace(cfg, GPU_NAME=f"{name} {arch}")
+
+
+def load_config(**overrides: Any) -> SkydiveConfig:
+    base = SkydiveConfig()
+    merged = {**_env_overrides(base), **overrides}
+    cfg = dataclasses.replace(base, **merged) if merged else base
+    cfg.validate()
+    return resolve_hardware(cfg)

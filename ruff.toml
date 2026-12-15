@@ -1,0 +1,14 @@
+line-length = 120
+target-version = "py311"
+
+[lint]
+select = ["E", "F", "W", "B", "I", "UP", "SIM", "PL", "RUF", "BLE", "N", "SLF", "S", "C90", "ANN"]
+ignore = ["PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR2004", "PLW0603", "RUF001", "RUF002", "RUF003",
+          "SIM105", "B008", "S112", "PLR0917", "RUF046", "S101", "S311", "S110", "ANN401"]
+
+[lint.per-file-ignores]
+"tests/*" = ["E402", "PLR2004", "SLF001", "S101"]
+"agent.py" = ["E501"]  # the system prompt keeps one paragraph per line
+
+[lint.mccabe]
+max-complexity = 40

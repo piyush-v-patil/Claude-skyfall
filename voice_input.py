@@ -1,0 +1,263 @@
+"""Hold-to-talk voice input with speculative screen capture.
+
+Timeline of one voice command::
+
+    t=0      hotkey down  -> recording flag on (300 ms pre-roll already buffered)
+                          -> speculative observe() starts on a worker thread
+    t=hold   hotkey up    -> recording off, audio handed to faster-whisper
+    t+~40ms  transcript   -> on_command(text, speculative_observation_future)
+
+The microphone stream is opened once at startup and never closed, so pressing
+the hotkey costs nothing; while idle, the callback only maintains the pre-roll
+ring (so the first syllable spoken *as* the key goes down is not lost).
+"""
+
+from __future__ import annotations
+
+import glob
+import logging
+import os
+import sys
+import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+
+import numpy as np
+
+from config import SkydiveConfig
+from telemetry import Stopwatch
+
+log = logging.getLogger("skydive.voice")
+
+
+def _register_nvidia_dll_dirs() -> None:
+    """Make pip-installed CUDA/cuDNN DLLs (nvidia-* wheels) visible to CTranslate2."""
+    if sys.platform != "win32":
+        return
+    for site in sys.path:
+        for bin_dir in glob.glob(os.path.join(site, "nvidia", "*", "bin")):
+            try:
+                os.add_dll_directory(bin_dir)
+                os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
+            except (OSError, FileNotFoundError):
+                continue
+
+
+class AudioRecorder:
+    """16 kHz mono float32 capture into a preallocated buffer + pre-roll ring."""
+
+    def __init__(self, cfg: SkydiveConfig, on_level: Callable[[float], None] | None = None) -> None:
+        self.sr = cfg.AUDIO_SAMPLE_RATE
+        self._max = cfg.AUDIO_MAX_SECONDS * self.sr
+        self._buf = np.zeros(self._max, dtype=np.float32)
+        self._n = 0
+        self._preroll_len = int(cfg.AUDIO_PREROLL_MS * self.sr / 1000)
+        self._preroll = np.zeros(self._preroll_len, dtype=np.float32)
+        self._preroll_pos = 0
+        self._recording = False
+        self._lock = threading.Lock()
+        self._stream = None
+        self._on_level = on_level
+        self.error: str | None = None
+
+    def _callback(self, indata, frames, _time_info, status) -> None:  # noqa: ANN001 - sounddevice API
+        if status and status.input_overflow:
+            log.debug("audio input overflow")
+        mono = indata[:, 0] if indata.ndim > 1 else indata
+        with self._lock:
+            if self._recording:
+                take = min(frames, self._max - self._n)
+                if take > 0:
+                    self._buf[self._n:self._n + take] = mono[:take]
+                    self._n += take
+            else:
+                # Maintain the circular pre-roll buffer.
+                n = min(frames, self._preroll_len)
+                chunk = mono[-n:]
+                end = self._preroll_pos + n
+                if end <= self._preroll_len:
+                    self._preroll[self._preroll_pos:end] = chunk
+                else:
+                    first = self._preroll_len - self._preroll_pos
+                    self._preroll[self._preroll_pos:] = chunk[:first]
+                    self._preroll[:n - first] = chunk[first:]
+                self._preroll_pos = end % self._preroll_len
+        if self._recording and self._on_level is not None:
+            rms = float(np.sqrt(np.mean(np.square(mono)))) if frames else 0.0
+            self._on_level(min(1.0, rms * 12.0))
+
+    def open(self) -> None:
+        import sounddevice as sd  # noqa: PLC0415 - optional dependency
+
+        try:
+            self._stream = sd.InputStream(samplerate=self.sr, channels=1, dtype="float32",
+                                          blocksize=int(self.sr * 0.02), latency="low",
+                                          callback=self._callback)
+            self._stream.start()
+        except Exception as exc:  # noqa: BLE001 - no mic / exclusive mode
+            self.error = str(exc)
+            self._stream = None
+            log.warning("microphone unavailable: %s", exc)
+
+    def close(self) -> None:
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._stream = None
+
+    @property
+    def available(self) -> bool:
+        return self._stream is not None
+
+    def start(self) -> None:
+        with self._lock:
+            # Seed the buffer with the pre-roll, oldest sample first.
+            pre = np.concatenate((self._preroll[self._preroll_pos:], self._preroll[:self._preroll_pos]))
+            self._buf[:len(pre)] = pre
+            self._n = len(pre)
+            self._recording = True
+
+    def stop(self) -> np.ndarray:
+        with self._lock:
+            self._recording = False
+            audio = self._buf[:self._n].copy()
+            self._n = 0
+        return audio
+
+
+class Transcriber:
+    """faster-whisper wrapper: CUDA FP16 large-v3-turbo, or CPU INT8 small.en."""
+
+    def __init__(self, cfg: SkydiveConfig) -> None:
+        self.cfg = cfg
+        self._model = None
+        self.device = "unloaded"
+        self.ready = threading.Event()
+        self.error: str | None = None
+
+    def load(self) -> None:
+        _register_nvidia_dll_dirs()
+        from faster_whisper import WhisperModel  # noqa: PLC0415 - heavy import
+
+        cfg = self.cfg
+        attempts = []
+        if cfg.USE_GPU:
+            attempts.append(("cuda", cfg.WHISPER_MODEL_GPU, cfg.WHISPER_COMPUTE_GPU))
+        attempts.append(("cpu", cfg.WHISPER_MODEL_CPU, cfg.WHISPER_COMPUTE_CPU))
+        for device, model_name, compute in attempts:
+            try:
+                kwargs = {"device": device, "compute_type": compute}
+                if device == "cpu":
+                    kwargs["cpu_threads"] = max(2, (os.cpu_count() or 4) // 2)
+                model = WhisperModel(model_name, **kwargs)
+                # Warm-up: the first decode allocates buffers / picks kernels.
+                segments, _ = model.transcribe(np.zeros(self.cfg.AUDIO_SAMPLE_RATE // 2, dtype=np.float32),
+                                               beam_size=1, language=self._language(model_name))
+                list(segments)
+                self._model = model
+                self.device = f"{device}:{model_name}/{compute}"
+                log.info("speech model ready: %s", self.device)
+                self.ready.set()
+                return
+            except Exception as exc:  # noqa: BLE001 - CUDA/cuDNN missing, no sm_120 kernels, ...
+                log.warning("faster-whisper %s/%s on %s failed: %s", model_name, compute, device, exc)
+                self.error = str(exc)
+        self.ready.set()
+
+    def _language(self, model_name: str) -> str | None:
+        if model_name.endswith(".en"):
+            return "en"
+        return self.cfg.WHISPER_LANGUAGE or None
+
+    def transcribe(self, audio: np.ndarray) -> str:
+        if not self.ready.wait(timeout=60) or self._model is None:
+            raise RuntimeError(f"speech model not available: {self.error}")
+        name = self.device.split(":", 1)[1].split("/", 1)[0]
+        segments, _info = self._model.transcribe(
+            audio, beam_size=1, best_of=1, language=self._language(name), vad_filter=False,
+            condition_on_previous_text=False, without_timestamps=True, temperature=0.0)
+        return " ".join(s.text.strip() for s in segments).strip()
+
+
+SpeculativeCapture = Callable[[], object]
+
+
+class VoiceCommandListener:
+    """Glue between the hotkey hook, the recorder, Whisper and the agent."""
+
+    def __init__(
+        self,
+        cfg: SkydiveConfig,
+        speculative_capture: SpeculativeCapture,
+        on_command: Callable[[str, Future, dict], None],
+        on_state: Callable[[str, dict], None],
+        on_level: Callable[[float], None],
+    ) -> None:
+        self.cfg = cfg
+        self.recorder = AudioRecorder(cfg, on_level=on_level)
+        self.transcriber = Transcriber(cfg)
+        self._capture = speculative_capture
+        self._on_command = on_command
+        self._on_state = on_state
+        self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="voice")
+        self._pressed_at = 0.0
+        self._spec_future: Future | None = None
+        self._active = False
+        self.enabled = True
+
+    def start(self) -> None:
+        self.recorder.open()
+        threading.Thread(target=self.transcriber.load, name="whisper-load", daemon=True).start()
+
+    def stop(self) -> None:
+        self.recorder.close()
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
+    # ------------------------------------------------------------ hotkey side
+    def on_press(self) -> None:
+        if not self.enabled or self._active:
+            return
+        if not self.recorder.available:
+            self._on_state("error", {"message": f"Microphone unavailable: {self.recorder.error}"})
+            return
+        self._active = True
+        self._pressed_at = time.perf_counter()
+        self.recorder.start()
+        # t = 0 ms: grab the screen + UIA tree while the user is still talking.
+        self._spec_future = self._pool.submit(self._capture)
+        self._on_state("listening", {})
+
+    def on_release(self) -> None:
+        if not self._active:
+            return
+        self._active = False
+        audio = self.recorder.stop()
+        held_ms = (time.perf_counter() - self._pressed_at) * 1000
+        spec = self._spec_future
+        self._spec_future = None
+        if held_ms < self.cfg.AUDIO_MIN_MS or audio.size < self.cfg.AUDIO_SAMPLE_RATE * 0.2:
+            self._on_state("idle", {"message": "Hold the key while you speak"})
+            return
+        self._on_state("transcribing", {})
+        self._pool.submit(self._finish, audio, spec, held_ms)
+
+    def _finish(self, audio: np.ndarray, spec: Future | None, held_ms: float) -> None:
+        try:
+            with Stopwatch() as sw:
+                text = self.transcriber.transcribe(audio)
+        except Exception as exc:
+            log.exception("transcription failed")
+            self._on_state("error", {"message": f"Transcription failed: {exc}"})
+            return
+        if not text or not any(ch.isalnum() for ch in text):
+            self._on_state("idle", {"message": "Didn't catch that"})
+            return
+        if spec is None:
+            spec = Future()
+            spec.set_result(None)
+        meta = {"stt_ms": sw.ms, "speech_ms": held_ms, "stt_device": self.transcriber.device}
+        self._on_command(text, spec, meta)

@@ -1,0 +1,67 @@
+# =============================================================================
+# Claude-Skydive - dependency specification (Windows 11, Python 3.11+)
+# =============================================================================
+#
+# STEP 1 - PyTorch (only needed for the GPU vision path, USE_GPU = True)
+# -----------------------------------------------------------------------------
+#   NVIDIA RTX 5060 (Blackwell, sm_120) needs a CUDA 12.8+ build of PyTorch
+#   (torch 2.7 or newer). Older cu121/cu124 wheels do NOT contain sm_120
+#   kernels and will fail with "no kernel image is available".
+#
+#   GPU (RTX 50-series Blackwell, also works on Ada/Ampere):
+#       pip install torch --index-url https://download.pytorch.org/whl/cu128
+#
+#   CPU-only (USE_GPU = False; torch is optional on this path):
+#       pip install torch --index-url https://download.pytorch.org/whl/cpu
+#
+#   Verify:
+#       python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_arch_list())"
+#       -> True [..., 'sm_120']
+#
+# STEP 2 - everything else
+# -----------------------------------------------------------------------------
+#       pip install -r requirements.txt
+#
+# STEP 3 - Anthropic credentials (pick one)
+# -----------------------------------------------------------------------------
+#       ant auth login            # browser sign-in, no key to manage (recommended)
+#       setx ANTHROPIC_API_KEY sk-ant-...   # or a Console API key
+#
+# Notes
+# -----------------------------------------------------------------------------
+# * faster-whisper runs on CTranslate2, not PyTorch. Its GPU path needs the
+#   CUDA 12 + cuDNN 9 runtime DLLs on PATH (the "nvidia-cublas-cu12" and
+#   "nvidia-cudnn-cu12" wheels below provide them). If CTranslate2 cannot use
+#   the GPU, voice_input.py falls back to CPU INT8 automatically.
+# * anthropic >= 2.x is built on httpx2; HTTP/2 needs the h2 package.
+# =============================================================================
+
+# --- Claude API + transport ---------------------------------------------------
+anthropic>=2.21.0
+httpx2>=2.18.0
+h2>=4.1.0
+
+# --- Screen capture -------------------------------------------------------------
+dxcam>=0.3.0
+mss>=9.0.1
+
+# --- Vision / numerics ----------------------------------------------------------
+numpy>=1.26.0
+pillow>=10.3.0
+
+# --- Windows UI Automation (raw IUIAutomation via COM) --------------------------
+comtypes>=1.4.0
+
+# --- Input hooks ----------------------------------------------------------------
+pynput>=1.8.0
+
+# --- Voice ----------------------------------------------------------------------
+sounddevice>=0.4.7
+faster-whisper>=1.1.0
+nvidia-cublas-cu12>=12.8.0 ; platform_system == "Windows"
+nvidia-cudnn-cu12>=9.1.0 ; platform_system == "Windows"
+
+# --- Validation, terminal HUD, overlay ------------------------------------------
+pydantic>=2.7.0
+rich>=13.7.0
+PySide6>=6.7.0
