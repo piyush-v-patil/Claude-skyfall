@@ -49,13 +49,15 @@ from PySide6.QtGui import (
     QPixmap,
     QRadialGradient,
     QRegion,
+    QTextLayout,
+    QTextOption,
 )
 from PySide6.QtWidgets import QLineEdit, QMenu, QPushButton, QSystemTrayIcon, QWidget
 
 import os_control as osc
 
 CANVAS_W = 620
-CANVAS_H = 330
+CANVAS_H = 440
 MARGIN = 16          # room for the soft shadow
 PILL_H = 40
 CARD_RADIUS = 18.0
@@ -63,6 +65,8 @@ STEP_ROW = 24
 MAX_STEPS_SHOWN = 6
 HANDLE_W, HANDLE_H = 44.0, 7.0
 N_BARS = 15
+TOAST_MAX_W = 520.0  # long results wrap onto more lines at this width
+COPY_CHIP_W = 58.0
 
 BODY = QColor(14, 14, 17, 238)
 HAIRLINE = QColor(255, 255, 255, 24)
@@ -92,6 +96,26 @@ def _font(size: float, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
 
 def _clamp01(v: float) -> float:
     return min(1.0, max(0.0, v))
+
+
+def _text_layout(text: str, font: QFont, width: float) -> tuple[QTextLayout, float, float]:
+    """Word-wrapped layout (long words/URLs break anywhere). Returns (layout, height, line height)."""
+    layout = QTextLayout(text, font)
+    opt = QTextOption()
+    opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+    layout.setTextOption(opt)
+    layout.beginLayout()
+    y = 0.0
+    line_h = QFontMetricsF(font).height()
+    while True:
+        line = layout.createLine()
+        if not line.isValid():
+            break
+        line.setLineWidth(max(10.0, width))
+        line.setPosition(QPointF(0, y))
+        y += line.height()
+    layout.endLayout()
+    return layout, max(y, line_h), line_h
 
 
 @dataclass
@@ -135,6 +159,9 @@ class OverlayWindow(QWidget):
         self._prev_fg = 0
         self._hwnd = 0
         self._saved_text = ("", "")
+        self._scroll = 0.0
+        self._copied_at = 0.0
+        self.last_result: tuple[str, str] | None = None
 
         self._pill_w, self._pill_h = HANDLE_W, HANDLE_H
         self._target = (HANDLE_W, HANDLE_H)
@@ -249,11 +276,39 @@ class OverlayWindow(QWidget):
         if st in ("acting", "observing") and self.steps:
             n = min(len(self.steps), MAX_STEPS_SHOWN)
             return 440.0, PILL_H + n * STEP_ROW + 12.0
+        w, _text_w, text_h, line_h = self._text_box()
+        pad = (PILL_H - line_h) / 2
+        h = PILL_H if text_h <= line_h + 1 else min(text_h + 2 * pad, CANVAS_H - 2 * MARGIN - 12)
+        return w, float(h)
+
+    def _is_toast(self) -> bool:
+        return self.state in TERMINAL_STATES and self.state != "ready"
+
+    def _text_font(self) -> QFont:
+        return _font(10, QFont.Weight.Medium if self.headline else QFont.Weight.Normal)
+
+    def _chip_w(self) -> float:
+        if self.state == "thinking" and self.model_chip:
+            return self._text_w(self.model_chip, 7.5, QFont.Weight.DemiBold) + 26
+        if self._is_toast() and self.hover:
+            return COPY_CHIP_W
+        return 0.0
+
+    def _text_box(self) -> tuple[float, float, float, float]:
+        """(capsule width, text width, full text height, line height) for the status text."""
         text = self.headline or self.subline
-        chip = self._text_w(self.model_chip, 7.5, QFont.Weight.DemiBold) + 26 if (
-            self.model_chip and st == "thinking") else 0
-        w = 44 + self._text_w(text) + 22 + chip
-        return float(max(150, min(CANVAS_W - 2 * MARGIN, w))), float(PILL_H)
+        font = self._text_font()
+        fm = QFontMetricsF(font)
+        chip = self._chip_w()
+        one_line = fm.horizontalAdvance(text)
+        w = 44 + one_line + 22 + chip
+        if w <= TOAST_MAX_W or (self.state in ("acting", "observing") and self.steps):
+            return float(max(150.0, min(TOAST_MAX_W, w))), one_line + 2, fm.height(), fm.height()
+        text_w = TOAST_MAX_W - 40 - 18 - chip
+        _, text_h, line_h = _text_layout(text, font, text_w)
+        if self.state in BUSY_STATES:
+            text_h = min(text_h, 2 * line_h)       # live intent: at most two lines
+        return TOAST_MAX_W, text_w, text_h, line_h
 
     def _relayout(self) -> None:
         target = self._desired_size()
@@ -336,6 +391,7 @@ class OverlayWindow(QWidget):
             self._ticker.start()
 
         msg = info.get("message", "")
+        self._scroll = 0.0
         if state == "ready":
             self.headline, self.subline = msg or "Ready", ""
         elif state == "listening":
@@ -361,10 +417,9 @@ class OverlayWindow(QWidget):
             self.subline = ""
             self.steps = []
             self._hide_confirm()
-            delay = self.autohide_ms * (2.5 if state == "question" else 1.0)
-            if state == "ready":
-                delay = 2600
-            self._hide_timer.start(int(delay))
+            if state != "ready":
+                self.last_result = (state, self.headline)
+            self._hide_timer.start(self._reading_ms())
 
         if state != "command":
             self.input.hide()
@@ -372,6 +427,21 @@ class OverlayWindow(QWidget):
             self._hide_confirm()
         self._relayout()
         self.update()
+
+    def _reading_ms(self) -> int:
+        """Long answers stay up long enough to read (about 4 words a second)."""
+        if self.state == "ready":
+            return 2600
+        words = len(self.headline.split())
+        ms = max(float(self.autohide_ms), 1800.0 + 260.0 * words)
+        if self.state == "question":
+            ms *= 1.6
+        return int(min(ms, 60_000.0))
+
+    def show_last_result(self) -> None:
+        if self.last_result is not None:
+            state, text = self.last_result
+            self.set_state(state, {"message": text})
 
     def _after_fade(self) -> None:
         if self.state == "idle" and not self.idle_handle and self.windowOpacity() <= 0.02:
@@ -393,17 +463,47 @@ class OverlayWindow(QWidget):
 
     def leaveEvent(self, event) -> None:  # noqa: ANN001, N802 - Qt override
         super().leaveEvent(event)
-        if self.hover:
+        if self.hover and self.state == "idle":
             self.hover = False
-            if self.state == "idle":
-                self._relayout()
+            self._relayout()
             self.update()
+
+    def _set_toast_hover(self, on: bool) -> None:
+        """Hovering a result keeps it on screen (and offers Copy); leaving lets it go."""
+        self.hover = on
+        if on:
+            self._hide_timer.stop()
+        else:
+            self._hide_timer.start(1500)
+        self._relayout()
+        self.update()
 
     def mousePressEvent(self, event) -> None:  # noqa: ANN001, N802 - Qt override
         if self.state == "idle" and event.button() == Qt.MouseButton.LeftButton:
             self.open_command_bar(osc.foreground_window())
             return
+        if self._is_toast():
+            if event.button() == Qt.MouseButton.LeftButton:
+                QGuiApplication.clipboard().setText(self.headline)
+                self._copied_at = time.perf_counter()
+                self.update()
+            elif event.button() == Qt.MouseButton.RightButton:
+                self.set_state("idle", {})
+            return
         super().mousePressEvent(event)
+
+    def wheelEvent(self, event) -> None:  # noqa: ANN001, N802 - Qt override
+        if self._is_toast():
+            self._scroll = max(0.0, min(self._max_scroll(), self._scroll - event.angleDelta().y() / 120 * 40))
+            self.update()
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def _max_scroll(self) -> float:
+        _w, _tw, text_h, line_h = self._text_box()
+        visible = self._pill_h - (PILL_H - line_h)
+        return max(0.0, text_h - visible)
 
     # -------------------------------------------------------- command bar
     def open_command_bar(self, prev_fg: int) -> None:
@@ -478,6 +578,11 @@ class OverlayWindow(QWidget):
     # ------------------------------------------------------------ animation
     def _tick(self) -> None:
         self.phase = time.perf_counter() - self._t0
+        if self._is_toast():
+            local = QPointF(self.mapFromGlobal(QCursor.pos()))
+            inside = self._pill_rect().adjusted(-4, -4, 4, 4).contains(local)
+            if inside != self.hover:
+                self._set_toast_hover(inside)
         self._step_bars()
         if self.state != "listening":
             self.level *= 0.85
@@ -618,17 +723,20 @@ class OverlayWindow(QWidget):
         mid = r.top() + PILL_H / 2
         self._paint_icon(p, QPointF(r.left() + 22, mid), self.state)
         text_left = r.left() + 40
-        text_right = r.right() - 18
         chip_w = 0.0
         if self.state == "thinking" and self.model_chip:
             chip_w = self._paint_chip(p, r, self.model_chip)
+        elif self._is_toast() and self.hover:
+            copied = time.perf_counter() - self._copied_at < 1.5
+            self._paint_chip(p, r, "COPIED" if copied else "COPY")
+            chip_w = COPY_CHIP_W
         main = self.headline or self.subline
         is_dim = not self.headline
-        p.setFont(_font(10, QFont.Weight.Normal if is_dim else QFont.Weight.Medium))
-        fm = QFontMetricsF(p.font())
-        avail = text_right - text_left - chip_w
+        font = self._text_font()
+        p.setFont(font)
         if is_dim:
             # Shimmer sweeping across "Thinking..." / "Looking...".
+            avail = r.right() - 18 - text_left - chip_w
             grad = QLinearGradient(QPointF(text_left, 0), QPointF(text_left + max(avail, 1.0), 0))
             pos = (self.phase * 0.6) % 1.4 - 0.2
             grad.setColorAt(_clamp01(pos - 0.22), TEXT_DIM)
@@ -637,10 +745,43 @@ class OverlayWindow(QWidget):
             p.setPen(QPen(QBrush(grad), 1))
         else:
             p.setPen(TEXT)
-        p.drawText(QRectF(text_left, r.top(), avail, PILL_H), Qt.AlignmentFlag.AlignVCenter,
-                   fm.elidedText(main, Qt.TextElideMode.ElideRight, avail))
+
         if self.state in ("acting", "observing") and self.steps:
+            fm = QFontMetricsF(font)
+            avail = r.right() - 18 - text_left
+            p.drawText(QRectF(text_left, r.top(), avail, PILL_H), Qt.AlignmentFlag.AlignVCenter,
+                       fm.elidedText(main, Qt.TextElideMode.ElideRight, avail))
             self._paint_steps(p, r)
+            return
+
+        _w, text_w, _text_h, line_h = self._text_box()
+        pad = (PILL_H - line_h) / 2
+        visible = QRectF(text_left, r.top() + pad, text_w + 2, max(line_h, r.height() - 2 * pad))
+        layout, full_h, _ = _text_layout(main, font, text_w)
+        scroll = self._scroll
+        if self.state in BUSY_STATES:
+            scroll = max(0.0, full_h - visible.height())   # streaming text: keep the newest line in view
+        p.save()
+        p.setClipRect(visible.adjusted(-2, -1, 2, 1))
+        layout.draw(p, QPointF(visible.left(), visible.top() - scroll))
+        p.restore()
+        if self._is_toast():
+            # Fade the clipped edges so it reads as "scroll for more".
+            body = QColor(BODY)
+            clear = QColor(BODY.red(), BODY.green(), BODY.blue(), 0)
+            p.setPen(Qt.PenStyle.NoPen)
+            if full_h - scroll > visible.height() + 1:
+                fade = QLinearGradient(QPointF(0, visible.bottom() - 18), QPointF(0, visible.bottom() + 1))
+                fade.setColorAt(0.0, clear)
+                fade.setColorAt(1.0, body)
+                p.setBrush(QBrush(fade))
+                p.drawRect(QRectF(visible.left() - 2, visible.bottom() - 18, visible.width() + 4, 19))
+            if scroll > 0.5:
+                fade = QLinearGradient(QPointF(0, visible.top() - 1), QPointF(0, visible.top() + 16))
+                fade.setColorAt(0.0, body)
+                fade.setColorAt(1.0, clear)
+                p.setBrush(QBrush(fade))
+                p.drawRect(QRectF(visible.left() - 2, visible.top() - 1, visible.width() + 4, 17))
 
     def _paint_chip(self, p: QPainter, r: QRectF, text: str) -> float:
         p.setFont(_font(7.5, QFont.Weight.DemiBold))
@@ -780,11 +921,13 @@ class OverlayController(QObject):
         act_cmd.triggered.connect(lambda: self.open_command_bar(osc.foreground_window()))
         act_stop = QAction("Stop current task   Esc Esc", menu)
         act_stop.triggered.connect(on_stop)
+        act_last = QAction("Show last result", menu)
+        act_last.triggered.connect(self.window.show_last_result)
         act_logs = QAction("Open logs folder", menu)
         act_logs.triggered.connect(on_open_logs)
         act_quit = QAction("Quit Claude-Skyfall", menu)
         act_quit.triggered.connect(on_quit)
-        for a in (act_cmd, act_stop):
+        for a in (act_cmd, act_stop, act_last):
             menu.addAction(a)
         menu.addSeparator()
         if on_settings is not None:

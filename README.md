@@ -24,6 +24,10 @@ For other ways to install, see [Install](#install-windows-10-2004--windows-11).
 | **Esc Esc** (within 400 ms) | Kill switch: stops the task immediately and releases any held keys or buttons. |
 | **Enter / Esc** | Allow / deny while a confirmation card is showing. |
 
+**Results** show in full and wrap onto as many lines as they need. Long ones scroll with the mouse wheel. Hover over
+a result to keep it on screen. Click it to copy the text, or right-click it to dismiss it. Missed one? Use
+**Show last result** in the tray menu.
+
 ---
 
 ## Install (Windows 10 2004+ / Windows 11)
