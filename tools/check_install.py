@@ -43,7 +43,7 @@ PACKAGES: list[tuple[str, str, bool]] = [
 
 PROJECT_MODULES = ["config", "telemetry", "os_control", "perception", "voice_input", "agent", "overlay",
                    "user_settings", "settings_window", "audio_duck",
-                   "echo_cancel", "updater"]
+                   "echo_cancel", "updater", "speech_output"]
 
 
 class Report:
@@ -119,6 +119,19 @@ def check_microphone() -> str:
     return str(dev["name"])
 
 
+def download_voice() -> str:
+    import speech_output  # noqa: PLC0415
+
+    t0 = time.perf_counter()
+    speech_output.ensure_models(lambda msg: print(f"              {msg}", flush=True))
+    from kokoro_onnx import Kokoro  # noqa: PLC0415
+
+    folder = speech_output.MODEL_DIR
+    Kokoro(str(folder / "kokoro-v1.0.int8.onnx"), str(folder / "voices-v1.0.bin")).create(
+        "Ready.", voice="af_heart", lang="en-us")
+    return f"Kokoro ready in {time.perf_counter() - t0:.0f}s"
+
+
 def check_echo_cancel() -> str:
     import numpy as np  # noqa: PLC0415
 
@@ -141,8 +154,9 @@ def download_models(cpu: bool) -> Callable[[], str]:
         from voice_input import Transcriber  # noqa: PLC0415
 
         cfg = load_config(USE_GPU=False) if cpu else load_config()
-        print(f"              downloading/warming the speech model "
-              f"({cfg.WHISPER_MODEL_GPU if cfg.USE_GPU else cfg.WHISPER_MODEL_CPU}) - first time can take minutes...",
+        name = ("Parakeet TDT 0.6B v2" if cfg.STT_ENGINE.startswith("parakeet") else
+                cfg.WHISPER_MODEL_GPU if cfg.USE_GPU else cfg.WHISPER_MODEL_CPU)
+        print(f"              downloading/warming the speech model ({name}) - first time can take minutes...",
               flush=True)
         t0 = time.perf_counter()
         tr = Transcriber(cfg)
@@ -176,6 +190,7 @@ def main() -> int:
         r.run("echo cancellation", check_echo_cancel, required=False)
         if args.download_models:
             r.run("speech model", download_models(args.cpu), required=False)
+            r.run("voice", download_voice, required=False)
 
     print()
     if r.failed_required:

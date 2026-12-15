@@ -218,12 +218,37 @@ class AudioRecorder:
         return audio
 
 
+PARAKEET_MODEL = "nemo-parakeet-tdt-0.6b-v2"   # English; measured more accurate than Whisper turbo
+PARAKEET_MAX_S = 20.0                          # the ONNX export handles ~20-30 s per call
+
+
+def split_long(audio: np.ndarray, sr: int = 16000, max_s: float = PARAKEET_MAX_S) -> list[np.ndarray]:
+    """Cut audio longer than ``max_s`` at the quietest 50 ms near each boundary (never mid-word if avoidable)."""
+    limit = int(max_s * sr)
+    chunks: list[np.ndarray] = []
+    start = 0
+    while len(audio) - start > limit:
+        window = audio[start + limit - 3 * sr:start + limit]
+        hop = sr // 20
+        energies = [float(np.mean(window[i:i + hop] ** 2)) for i in range(0, len(window) - hop + 1, hop)]
+        cut = start + limit - 3 * sr + int(np.argmin(energies)) * hop + hop // 2
+        chunks.append(audio[start:cut])
+        start = cut
+    chunks.append(audio[start:])
+    return chunks
+
+
 class Transcriber:
-    """faster-whisper wrapper: CUDA FP16 large-v3-turbo, or CPU INT8 small.en."""
+    """Speech to text: NVIDIA Parakeet TDT (ONNX, CPU) by default, faster-whisper as the alternative.
+
+    Whisper runs CUDA FP16 large-v3-turbo, or CPU INT8 small.en. If Parakeet can't load,
+    Whisper is used instead.
+    """
 
     def __init__(self, cfg: SkyfallConfig) -> None:
         self.cfg = cfg
         self._model = None
+        self._parakeet = None
         self.device = "unloaded"
         self.ready = threading.Event()
         self.error: str | None = None
@@ -231,6 +256,27 @@ class Transcriber:
         self._offloaded = False
 
     def load(self) -> None:
+        engine = self.cfg.STT_ENGINE
+        if engine.startswith("parakeet"):
+            quant = "int8" if engine == "parakeet-int8" else None
+            try:
+                import onnx_asr  # noqa: PLC0415 - heavy import
+
+                # First run downloads the model from Hugging Face (2.4 GB full, 630 MB int8).
+                model = onnx_asr.load_model(PARAKEET_MODEL, quantization=quant)
+                model.recognize(np.zeros(self.cfg.AUDIO_SAMPLE_RATE // 2, dtype=np.float32),
+                                sample_rate=self.cfg.AUDIO_SAMPLE_RATE)        # warm-up
+                self._parakeet = model
+                self.device = f"cpu:parakeet-tdt-0.6b-v2/{quant or 'fp32'}"
+                log.info("speech model ready: %s", self.device)
+                self.ready.set()
+                return
+            except Exception as exc:  # noqa: BLE001 - missing package, download failed
+                log.warning("Parakeet failed to load (%s) - using Whisper instead", exc)
+                self.error = str(exc)
+        self._load_whisper()
+
+    def _load_whisper(self) -> None:
         _register_nvidia_dll_dirs()
         from faster_whisper import WhisperModel  # noqa: PLC0415 - heavy import
 
@@ -294,9 +340,11 @@ class Transcriber:
         return self.cfg.WHISPER_LANGUAGE or None
 
     def transcribe(self, audio: np.ndarray) -> str:
-        if not self.ready.wait(timeout=60) or self._model is None:
+        if not self.ready.wait(timeout=60) or (self._model is None and self._parakeet is None):
             raise RuntimeError(f"speech model not available: {self.error}")
         audio = normalise_level(audio)
+        if self._parakeet is not None:
+            return self._transcribe_parakeet(audio)
         prompt = vocabulary_prompt(self.cfg.SPEECH_VOCAB)
         with self._gpu_lock:
             self.restore_gpu()      # no-op unless game mode moved it off the GPU
@@ -313,6 +361,27 @@ class Transcriber:
                     if not (getattr(s, "no_speech_prob", 0.0) > 0.6 and getattr(s, "avg_logprob", 0.0) < -0.8)]
         text = " ".join(kept).strip()
         return "" if is_hallucination(text) else text
+
+    def _transcribe_parakeet(self, audio: np.ndarray) -> str:
+        if self.cfg.WHISPER_VAD and not has_speech(audio):
+            return ""               # only music or noise: don't let it turn into words
+        with self._gpu_lock:
+            parts = [str(self._parakeet.recognize(chunk, sample_rate=self.cfg.AUDIO_SAMPLE_RATE)).strip()
+                     for chunk in split_long(audio, self.cfg.AUDIO_SAMPLE_RATE) if chunk.size]
+        text = " ".join(p for p in parts if p).strip()
+        return "" if is_hallucination(text) else text
+
+
+def has_speech(audio: np.ndarray) -> bool:
+    """Silero VAD (bundled with faster-whisper) as a yes/no gate. Trimming hurt accuracy, gating doesn't."""
+    try:
+        from faster_whisper.vad import VadOptions, get_speech_timestamps  # noqa: PLC0415
+
+        return bool(get_speech_timestamps(audio, VadOptions(threshold=0.35, min_silence_duration_ms=1000,
+                                                            speech_pad_ms=400)))
+    except Exception as exc:  # noqa: BLE001 - VAD unavailable: don't block the command
+        log.debug("VAD unavailable: %s", exc)
+        return True
 
 
 SpeculativeCapture = Callable[[], object]

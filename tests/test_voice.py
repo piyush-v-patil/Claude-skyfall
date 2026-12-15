@@ -142,6 +142,8 @@ def test_mic_test_verdicts() -> None:
     weak = describe_mic_test({"text": "", "level": 0.002, "dropped": 3, "device": "cpu:small.en"})
     assert "Heard nothing" in weak and "Almost no sound" in weak
     assert "dropped 3" in weak and "CPU speech model" in weak
+    parakeet = describe_mic_test({"text": "hi", "level": 0.3, "dropped": 0, "device": "cpu:parakeet-tdt-0.6b-v2/fp32"})
+    assert "GPU" not in parakeet
 
 
 def test_recording_continues_briefly_after_release(monkeypatch: pytest.MonkeyPatch) -> None:

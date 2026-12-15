@@ -745,7 +745,9 @@ class SkyfallAgent:
         prev = self._conversation
         label = "User command" if not spoken else (
             "User command (spoken - speech recognition can swap similar-sounding words, so read it by "
-            "sound and by what is on screen, e.g. 'open crow' -> Chrome)")
+            "sound and by what is on screen, e.g. 'open crow' -> Chrome"
+            + (f"; words this user often says: {self.cfg.SPEECH_VOCAB}" if self.cfg.SPEECH_VOCAB.strip() else "")
+            + ")")
         resume = (prev is not None and prev.ended_status in ("needs_user", "limit")
                   and time.monotonic() - prev.ended_at < 300)
         if resume:

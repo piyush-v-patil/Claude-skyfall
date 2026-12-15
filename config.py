@@ -48,6 +48,9 @@ class SkyfallConfig:
     PREWARM_CACHE: bool = True
 
     # ------------------------------------------------------------------- whisper
+    # Speech to text: "parakeet" (NVIDIA Parakeet TDT 0.6B v2, CPU, most accurate), "parakeet-int8"
+    # (smaller download, slightly less accurate) or "whisper" (faster-whisper, below).
+    STT_ENGINE: str = "parakeet"
     WHISPER_MODEL_GPU: str = "large-v3-turbo"
     WHISPER_COMPUTE_GPU: str = "float16"
     WHISPER_MODEL_CPU: str = "small.en"
@@ -64,6 +67,10 @@ class SkyfallConfig:
     AUDIO_MIN_MS: int = 250
     # Microphone name as Windows lists it ("" = the Windows default input device).
     AUDIO_INPUT_DEVICE: str = ""
+    # Speaking: read results aloud with a local Kokoro voice.
+    SPEAK_RESULTS: bool = True
+    TTS_VOICE: str = "af_heart"
+    TTS_SPEED: float = 1.05
     # Echo cancellation: subtract what the PC is playing (speaker loopback) from the microphone.
     ECHO_CANCEL: bool = True
     # While the talk key is held: "auto" mutes the speakers only if echo cancellation isn't
@@ -174,6 +181,9 @@ class SkyfallConfig:
         need(self.MAX_TURNS >= 1 and self.MAX_TASK_SECONDS >= 5, "task limits too small")
         need(self.AUDIO_SAMPLE_RATE == 16000, "faster-whisper expects AUDIO_SAMPLE_RATE = 16000")
         need(self.KEEP_SESSIONS >= 1, "KEEP_SESSIONS must be >= 1")
+        need(self.STT_ENGINE in ("parakeet", "parakeet-int8", "whisper"),
+             "STT_ENGINE must be parakeet, parakeet-int8 or whisper")
+        need(0.5 <= self.TTS_SPEED <= 2.0, "TTS_SPEED must be between 0.5 and 2.0")
         need(self.AUDIO_DUCK_MODE in ("auto", "mute", "lower", "off"),
              "AUDIO_DUCK_MODE must be auto, mute, lower or off")
         need(self.OVERLAY_POSITION in ("top_center", "bottom_center", "bottom_right"),
@@ -190,8 +200,11 @@ class SkyfallConfig:
             "backend": f"GPU ({self.GPU_NAME})" if self.USE_GPU else "CPU",
             "fast_model": f"{self.FAST_MODEL} (effort {self.FAST_EFFORT})",
             "reasoning_model": f"{self.REASONING_MODEL} (effort {self.REASONING_EFFORT})",
-            "whisper": (f"{self.WHISPER_MODEL_GPU} / {self.WHISPER_COMPUTE_GPU}" if self.USE_GPU
-                        else f"{self.WHISPER_MODEL_CPU} / {self.WHISPER_COMPUTE_CPU}"),
+            "speech": ("Parakeet TDT 0.6B v2" + (" int8" if self.STT_ENGINE == "parakeet-int8" else "") + " (CPU)"
+                       if self.STT_ENGINE.startswith("parakeet") else
+                       f"Whisper {self.WHISPER_MODEL_GPU} / {self.WHISPER_COMPUTE_GPU}" if self.USE_GPU
+                       else f"Whisper {self.WHISPER_MODEL_CPU} / {self.WHISPER_COMPUTE_CPU}"),
+            "voice": f"Kokoro {self.TTS_VOICE} x{self.TTS_SPEED}" if self.SPEAK_RESULTS else "off",
             "image": f"{self.TARGET_LONG_EDGE}px WebP q{self.WEBP_QUALITY} m{self.WEBP_METHOD}",
             "limits": f"{self.MAX_TURNS} turns / {self.MAX_TASK_SECONDS}s",
             "hotkeys": f"voice {self.HOTKEY_VOICE} | text {self.HOTKEY_TEXT} | stop {self.HOTKEY_KILL}",

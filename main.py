@@ -79,7 +79,8 @@ def _setup_logging(level: str) -> None:
                         datefmt="%H:%M:%S",
                         handlers=[RichHandler(console=CONSOLE, show_path=False, rich_tracebacks=True,
                                               markup=False)])
-    for noisy in ("httpx", "httpx2", "httpcore", "httpcore2", "comtypes", "faster_whisper", "PIL"):
+    for noisy in ("httpx", "httpx2", "httpcore", "httpcore2", "comtypes", "faster_whisper", "PIL",
+                  "onnx_asr", "huggingface_hub", "phonemizer", "kokoro_onnx"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
@@ -119,6 +120,12 @@ class SkyfallApp:
             hint=f"Hold {_key_label(cfg.HOTKEY_VOICE)} to talk  \u00b7  {_key_label(cfg.HOTKEY_TEXT)} to type",
             on_settings=self.open_settings, on_update=lambda: self.check_for_updates(interactive=True))
         self._settings_window: Any = None
+
+        from speech_output import Speaker  # noqa: PLC0415
+
+        self.speaker = Speaker(cfg.SPEAK_RESULTS, cfg.TTS_VOICE, cfg.TTS_SPEED)
+        self.speaker.preload()
+        self.ui.on_result = lambda _state, message: self.speaker.say(message)
         self.perception.ignore_hwnds.add(self.ui.window.hwnd)
 
         self.agent = SkyfallAgent(cfg, self.perception, self.ui, self.session)
@@ -164,6 +171,7 @@ class SkyfallApp:
 
     # ------------------------------------------------------------ hotkeys
     def _on_voice_press(self) -> None:
+        self.speaker.stop()                 # the user is talking: Skyfall stops talking
         if self._busy.locked() or self.voice is None:
             return
         self.voice.on_press()
@@ -173,6 +181,7 @@ class SkyfallApp:
             self.voice.on_release()
 
     def _on_text_hotkey(self) -> None:
+        self.speaker.stop()
         if self._busy.locked():
             return
         prev_fg = self.perception.target_window()
@@ -187,6 +196,7 @@ class SkyfallApp:
         self.ui.open_command_bar(prev_fg)
 
     def _on_kill(self) -> None:
+        self.speaker.stop()
         busy = self._busy.locked()
         self.agent.abort()
         if not busy:
@@ -211,6 +221,7 @@ class SkyfallApp:
         self.start_task(text, spec, {"source": "voice", **meta})
 
     def start_task(self, command: str, spec: Future | None, meta: dict) -> bool:
+        self.speaker.stop()
         if not self._busy.acquire(blocking=False):
             self.ui.state("error", {"message": "Busy - press Esc twice to stop the current task"})
             return False
@@ -342,7 +353,8 @@ class SkyfallApp:
             self._settings_window = SettingsWindow(
                 self.cfg, on_restart=self.restart, on_open_logs=self.open_logs,
                 icon=self.ui.tray.icon(),
-                on_mic_test=self.voice.test_microphone if self.voice is not None else None)
+                on_mic_test=self.voice.test_microphone if self.voice is not None else None,
+                speaker=self.speaker)
         win = self._settings_window
         win.show()
         win.raise_()
@@ -363,6 +375,7 @@ class SkyfallApp:
 
     def shutdown(self) -> None:
         self.log.info("shutting down")
+        self.speaker.close()
         self.agent.abort()
         self.hotkeys.stop()
         if self.voice is not None:

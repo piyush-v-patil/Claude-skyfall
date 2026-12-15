@@ -62,6 +62,10 @@ nvidia-cublas-cu12>=12.8.0 ; platform_system == "Windows"
 nvidia-cudnn-cu12>=9.1.0 ; platform_system == "Windows"
 # Echo cancellation: WebRTC AEC3 (livekit) + Windows speaker loopback capture (soundcard)
 livekit>=1.0.0
+# Speech recognition: NVIDIA Parakeet TDT via ONNX Runtime (CPU), downloaded from Hugging Face
+onnx-asr[cpu,hub]>=0.13.0
+# Speaking: Kokoro voice (ONNX, CPU); espeak-ng phonemizer comes with it
+kokoro-onnx>=0.4.9
 soundcard>=0.4.3 ; platform_system == "Windows"
 
 # --- Validation, terminal HUD, overlay ------------------------------------------

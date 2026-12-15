@@ -925,6 +925,7 @@ class OverlayController(QObject):
                  on_settings: Callable[[], None] | None = None,
                  on_update: Callable[[], None] | None = None) -> None:
         super().__init__()
+        self.on_result: Callable[[str, str], None] | None = None   # e.g. read the result aloud
         self._sig_call.connect(lambda fn: fn())
         self.window = OverlayWindow(accent, position, autohide_s, idle_handle=idle_handle, hint=hint)
         self._on_command = on_command
@@ -988,8 +989,12 @@ class OverlayController(QObject):
             self.act_update.setText("Update available - install..." if available else "Check for updates...")
 
     # ------------------------------------------------------- AgentUI protocol
+    SPOKEN_STATES = ("done", "question", "impossible", "refusal", "error")
+
     def state(self, name: str, info: dict[str, Any]) -> None:
         self._sig_state.emit(name, dict(info))
+        if self.on_result is not None and name in self.SPOKEN_STATES and info.get("message"):
+            self.on_result(name, str(info["message"]))
 
     def stream_text(self, delta: str) -> None:
         self._sig_text.emit(delta)

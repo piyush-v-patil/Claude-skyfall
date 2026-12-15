@@ -128,7 +128,8 @@ def describe_mic_test(result: dict) -> str:
         lines.append("Your voice is so loud it distorts. Lower the microphone level in Windows Sound settings.")
     if result.get("dropped"):
         lines.append(f"Windows dropped {result['dropped']} piece(s) of audio while recording.")
-    if str(result.get("device", "")).startswith("cpu"):
+    device = str(result.get("device", ""))
+    if device.startswith("cpu") and "parakeet" not in device:     # Whisper's small fallback model
         lines.append("Using the smaller CPU speech model. Turn on GPU acceleration for better accuracy.")
     return "\n".join(lines)
 
@@ -326,9 +327,11 @@ class SettingsWindow(QWidget):
     POSITIONS = (("bottom_center", "Bottom center"), ("top_center", "Top center"), ("bottom_right", "Bottom right"))
 
     def __init__(self, cfg: Any, on_restart: Callable[[], None], on_open_logs: Callable[[], None],
-                 icon: QIcon | None = None, on_mic_test: Callable[[], dict] | None = None) -> None:
+                 icon: QIcon | None = None, on_mic_test: Callable[[], dict] | None = None,
+                 speaker: Any = None) -> None:
         super().__init__(None)
         self.cfg = cfg
+        self._speaker = speaker
         self._on_mic_test = on_mic_test
         self._mic_audio: Any = None
         self._on_restart = on_restart
@@ -372,6 +375,11 @@ class SettingsWindow(QWidget):
                              f"Hold {self._keys(cfg.HOTKEY_VOICE)} and speak. Off: type commands only.", True),
             self._combo_row("AUDIO_INPUT_DEVICE", "Microphone", "Which microphone Skyfall listens to.",
                             [("", "Windows default"), *((n, n) for n in self._microphones())]),
+            self._combo_row("STT_ENGINE", "Speech recognition",
+                            "Parakeet makes the fewest mistakes and runs on the CPU. Compact is a smaller download.",
+                            [("parakeet", "Parakeet (2.4 GB)"),
+                             ("parakeet-int8", "Parakeet compact (630 MB)"),
+                             ("whisper", "Whisper (GPU)")]),
             self._mic_test_row(),
             self._vocab_row(),
             self._toggle_row("ECHO_CANCEL", "Echo cancellation",
@@ -387,12 +395,16 @@ class SettingsWindow(QWidget):
                              "Confirm deletes, closing unsaved windows and similar actions.", True),
         ]))
 
+        # Speaking
+        lay.addWidget(self._section("SPEAKING", self._speaking_rows()))
+
         # Performance
         gpu_note = (f"Active on {cfg.GPU_NAME}." if cfg.USE_GPU and cfg.GPU_NAME else
                     "Not active - running on the CPU." if not cfg.USE_GPU else "Active.")
         lay.addWidget(self._section("PERFORMANCE", [
             self._toggle_row("USE_GPU", "GPU acceleration",
-                             f"Use your NVIDIA GPU for vision and speech. {gpu_note}", True, value=self._saved_gpu()),
+                             "Use your NVIDIA GPU for screen processing and the Whisper engine. "
+                             f"{gpu_note}", True, value=self._saved_gpu()),
             self._toggle_row("GAME_MODE", "Game mode",
                              "While a full-screen game or video is in front, hide Skyfall and free its GPU "
                              "memory. Hotkeys keep working.", True),
@@ -585,12 +597,70 @@ class SettingsWindow(QWidget):
         except Exception as exc:  # noqa: BLE001
             self.mic_result.setText(f"Couldn't play the recording: {exc}")
 
+    # ------------------------------------------------------------- speaking
+    SPEEDS: tuple[tuple[float, str], ...] = ((0.9, "Slower"), (1.05, "Normal"), (1.2, "Faster"), (1.35, "Fastest"))
+
+    def _speaking_rows(self) -> list[QWidget]:
+        from speech_output import VOICES  # noqa: PLC0415
+
+        on = bool(getattr(self.cfg, "SPEAK_RESULTS", True))
+        voice = QComboBox()
+        for key, label in VOICES:
+            voice.addItem(label, key)
+        keys = [k for k, _ in VOICES]
+        current_voice = self._speaker.voice if self._speaker else getattr(self.cfg, "TTS_VOICE", "af_heart")
+        voice.setCurrentIndex(keys.index(current_voice) if current_voice in keys else 0)
+        voice.setMaximumWidth(220)
+
+        speed = QComboBox()
+        for value, label in self.SPEEDS:
+            speed.addItem(label, value)
+        current_speed = self._speaker.speed if self._speaker else float(getattr(self.cfg, "TTS_SPEED", 1.05))
+        speed.setCurrentIndex(min(range(len(self.SPEEDS)), key=lambda i: abs(self.SPEEDS[i][0] - current_speed)))
+        speed.setMaximumWidth(220)
+
+        preview = _button("Preview", "link")
+
+        def apply() -> None:
+            us.save_settings({"TTS_VOICE": voice.currentData(), "TTS_SPEED": float(speed.currentData())})
+            if self._speaker is not None:
+                self._speaker.voice, self._speaker.speed = voice.currentData(), float(speed.currentData())
+
+        def toggled(value: bool) -> None:
+            us.save_settings({"SPEAK_RESULTS": bool(value)})
+            if self._speaker is not None:
+                self._speaker.enabled = bool(value)
+                if value:
+                    self._speaker.preload()
+                else:
+                    self._speaker.stop()
+
+        def play_preview() -> None:
+            apply()
+            if self._speaker is not None:
+                self._speaker.say("Done. I opened Notepad and saved your note.", force=True)
+
+        voice.currentIndexChanged.connect(lambda _i: (apply(), play_preview()))
+        speed.currentIndexChanged.connect(lambda _i: apply())
+        preview.clicked.connect(play_preview)
+        switch = ToggleSwitch(on)
+        switch.toggled.connect(toggled)
+        if self._speaker is None:
+            preview.setEnabled(False)
+        return [
+            self._row("Read results aloud", "Skyfall says what it did, or asks its question, in a natural voice. "
+                      "Pressing the talk key stops it.", switch),
+            self._row("Voice", "Runs on your PC. The first use downloads it (120 MB).", self._wrap(preview, voice)),
+            self._row("Speed", "How fast Skyfall talks.", speed),
+        ]
+
     def _vocab_row(self) -> QWidget:
         edit = QLineEdit(str(getattr(self.cfg, "SPEECH_VOCAB", "")))
         edit.setPlaceholderText("e.g. Figma, Jira, Grafana")
         edit.setFixedWidth(220)
         edit.editingFinished.connect(lambda: self._save("SPEECH_VOCAB", edit.text().strip(), True))
-        return self._row("Custom words", "Names and words Skyfall should recognise, separated by commas.", edit)
+        return self._row("Custom words", "Names and words you say, separated by commas. Helps Skyfall "
+                         "fix misheard words.", edit)
 
     def _spin_row(self, field: str, name: str, desc: str, lo: int, hi: int, suffix: str) -> QWidget:
         sp = QSpinBox()

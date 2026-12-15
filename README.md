@@ -66,7 +66,7 @@ The installer does everything else and is safe to run again; every step is idemp
 | Virtual env | Creates an isolated `.venv` inside the folder. Nothing is installed system-wide. |
 | GPU | Detects your NVIDIA GPU and driver. On driver 570+ (needed for RTX 50-series / Blackwell sm_120) it installs PyTorch with CUDA 12.8; with no NVIDIA GPU it sets up the CPU pipeline and skips the 3 GB download. |
 | Dependencies | `pip install -r requirements.txt` |
-| Verify | Runs `tools/check_install.py`: imports every package, checks the GPU path, monitors and microphone, then downloads and warms up the Whisper speech model. |
+| Verify | Runs `tools/check_install.py`: imports every package, checks the GPU path, monitors and microphone, then downloads and warms up the speech model (Parakeet, 2.4 GB) and the voice (Kokoro, 120 MB). |
 | Connect to Claude | Keeps an existing `ANTHROPIC_API_KEY` or browser sign-in. Otherwise it downloads the Anthropic CLI and signs you in with your browser, or lets you paste an API key (input hidden; saved to your Windows user environment, never to a file). This needs a Claude Console account (platform.claude.com). A Claude.ai or Claude Code subscription can't be used by other apps. If you skip this step, the Skyfall shortcut asks you to sign in when it starts. |
 | Shortcuts | Adds **Claude-Skyfall** to the Desktop and the Start menu, then offers to launch it. |
 
@@ -86,12 +86,15 @@ arguments on to `main.py`.
 | Claude account | Shows whether Skyfall is connected and lets you sign in again or switch to an API key. |
 | Voice input | Hold-to-talk on or off. Off: type commands only. |
 | Microphone | Which microphone to listen to. **Windows default** follows your sound settings. |
+| Speech recognition | **Parakeet** (default): NVIDIA Parakeet TDT 0.6B v2 on the CPU, 2.4 GB. **Parakeet compact**: 630 MB, slightly less accurate. **Whisper**: large-v3-turbo on the GPU. If Parakeet can't load, Skyfall uses Whisper. |
 | Test microphone | Records 4 seconds through the same path as a voice command and shows what Skyfall heard, whether your voice is too quiet or distorted, and whether audio was dropped. **Play** lets you hear the recording. |
 | Custom words | Names, apps and jargon Skyfall should recognise, separated by commas (for example `Figma, Jira`). |
 | Echo cancellation | Removes your PC's own sound from the microphone, so you can talk over videos, music and calls. Skyfall listens to the speaker mix (Windows loopback) and subtracts it with the WebRTC echo canceller. Nothing is recorded or sent anywhere. |
 | While you talk | What happens to PC sound while you hold the talk key. **Automatic** (default) mutes it only when echo cancellation is not running; **Mute PC sound**, **Lower PC sound** or **Leave it** always apply. Sound comes back when you let go. |
 | Filter background sound | Ignores music, videos and other non-speech audio the microphone picks up. |
 | Ask before risky actions | Confirmation card before deletes, closing unsaved windows and similar actions. |
+| Read results aloud | Skyfall speaks what it did, or its question, with a local Kokoro voice. Pressing the talk key, Esc Esc or starting a new command stops it. Long answers: the start is read, the rest stays on screen. |
+| Voice, Speed | Seven English voices (US and British) and four speeds. **Preview** plays a sample. These apply immediately. |
 | GPU acceleration | Use the NVIDIA GPU for vision and speech. Shows which GPU is active, or that Skyfall fell back to the CPU. |
 | Game mode | While a full-screen game or video is in front, the resting handle is hidden, and after 20 seconds the speech model moves from GPU memory to system memory. Hotkeys keep working; the model returns while you speak. |
 | Position, Resting handle | Where the capsule appears, and the slim handle that waits at the screen edge (hover for the hotkeys, click to type). |
@@ -186,6 +189,7 @@ and reports it instead of failing silently.
 | `settings_window.py` | Tray **Settings** window and the **Connect to Claude** sign-in dialog. |
 | `echo_cancel.py` | Echo cancellation: speaker loopback capture plus the WebRTC echo canceller, applied to every microphone block. |
 | `updater.py` | Tray update check (compares the installed commit with GitHub) and the in-place update. |
+| `speech_output.py` | Speaking: downloads and verifies the Kokoro voice, turns results into speakable text, and plays them sentence by sentence (interruptible). |
 | `audio_duck.py` | Mutes or lowers PC sound while you hold the talk key, and always puts it back (even after a crash). |
 | `user_settings.py` | `settings.json`, start-with-Windows, and the sign-in helpers (finds or downloads the Anthropic CLI, runs the browser sign-in with no console). |
 | `skyfall.pyw` | Console-less launcher used by the shortcut (`pythonw.exe`); output goes to `logs/console.log`. |
@@ -246,6 +250,19 @@ raise `MAX_HISTORY_IMAGES`.
 
 ---
 
+### Speech recognition accuracy
+
+Measured on 30 short clips of non-native accented English from the EdAcc test set (lower is better):
+
+| Engine | Word error rate | Time per clip (4-core CPU) |
+|---|---|---|
+| Parakeet TDT 0.6B v2 | 15.0% | 0.46 s |
+| Parakeet TDT 0.6B v2, int8 (compact) | 16.8% | 0.33 s |
+| Whisper large-v3-turbo | 20.6% | 4.2 s (on the GPU it is much faster) |
+
+A quiet microphone raised Whisper's error rate from 20.6% to 36.3%; Skyfall now normalises the level first,
+which brings it back to 21.3%.
+
 ## Telemetry
 
 Each turn prints one line:
@@ -286,7 +303,14 @@ These tests run on any OS. They cover:
 | `Not signed in` | Open Skyfall from its shortcut and it will offer to sign you in, or run `install.bat -SignIn`. |
 | Windows shows a security warning when you open `install.bat` | Files from a downloaded ZIP are marked as coming from the internet. Choose **Run**, or right-click the ZIP, choose **Properties**, tick **Unblock**, then extract it again. The installer unblocks the extracted files itself. |
 | Installer says Python is missing and `winget` is unavailable | Install Python 3.12 from python.org and tick **Add python.exe to PATH**, then run `install.bat` again. |
-| Skyfall hears similar-sounding words | Open Settings and use **Test microphone**. It tells you if the right microphone is selected, if your voice is too quiet, if audio is dropped, and if the slower CPU speech model is in use. Add names and app names you use to **Custom words**. Keep holding the talk key until you finish the last word (Skyfall listens 0.3 s longer to help). |
+| Skyfall hears similar-sounding words | Check that **Speech recognition** is set to **Parakeet**, then use **Test microphone** in Settings. It tells you if the right microphone is selected, if your voice is too quiet, and if audio is dropped. Add names and app names you use to **Custom words**. Keep holding the talk key until you finish the last word (Skyfall listens 0.3 s longer to help). |
 | Voice commands are missed or garbled while the PC is playing sound | Turn on **Echo cancellation** and **Filter background sound** in Settings. If it is still unreliable at high volume, set **While you talk** to **Mute PC sound**. Headphones stop the problem completely. If your PC is still quiet after using Skyfall, open Skyfall again: it restores the sound level it changed. |
 | Games stutter while Skyfall is running | Update Skyfall: since this version it no longer captures the screen or repaints while idle. Keep **Game mode** on. If a game still stutters, turn off **Resting handle**. |
+| Skyfall doesn't speak | Turn on **Read results aloud** and press **Preview**. The first use downloads the voice (120 MB), which needs internet; the log (tray, **Open logs folder**) says why if it fails. |
 | Installed on CPU, then got a GPU or a newer NVIDIA driver | Run `install.bat` again. It detects the GPU and switches the shortcut to the GPU pipeline. |
+
+## Credits
+
+- Speech recognition: [NVIDIA Parakeet TDT 0.6B v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) (CC-BY-4.0), run through [onnx-asr](https://pypi.org/project/onnx-asr/) (MIT) with the [ONNX export](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx).
+- Speaking: [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache-2.0) via [kokoro-onnx](https://pypi.org/project/kokoro-onnx/) (MIT). Its phonemizer, espeak-ng, is GPL-3.0 and is installed as a separate package.
+- Whisper engine: [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (MIT). Echo cancellation: WebRTC AEC3 via [livekit](https://pypi.org/project/livekit/) (Apache-2.0).
