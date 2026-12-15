@@ -207,6 +207,13 @@ and reports it instead of failing silently.
 
 ### Where the speed comes from
 
+- **No extra turn to say "Done".** When Claude marks its last batch `final`, Skyfall ends the task itself once
+  every action succeeded and the screen changed as expected, instead of sending another screenshot back just to
+  hear "Done." (about one model round trip saved on simple commands). Anything unexpected goes back to Claude.
+- **Release only waits when it must.** The 0.3 s after you let go of push to talk is only spent when you were
+  still speaking at that moment; and the final transcription never waits behind a live-caption pass. Measured on
+  a 3-second command: release-to-text 604 ms -> 360 ms without captions, 692 ms -> 526 ms with them.
+
 1. **Motion-settled capture.** After each batch, frames are diffed every 20 ms (MAE on a 4x or 8x strided view).
    An instant menu settles in about 40–80 ms and a heavy page in about 800 ms. No fixed sleeps. DXGI only
    delivers a frame when something changed, so "no new frame" counts as stillness.

@@ -108,6 +108,8 @@ class ActionBatch(BaseModel):
     stop_condition: str = Field(max_length=300)
     expect_change: bool = True
     escalate_to_sonnet: bool = False
+    final: bool = False
+    final_message: str = Field("", max_length=400)
 
 
 class FinishCall(BaseModel):
@@ -163,6 +165,10 @@ TOOLS: list[dict[str, Any]] = [
                 "escalate_to_sonnet": {"type": "boolean",
                                        "description": "true if you are stuck and the next step needs deeper "
                                                       "planning by a stronger model."},
+                "final": {"type": "boolean",
+                          "description": "true if this batch completes the whole task (see the Finishing rule)."},
+                "final_message": {"type": "string",
+                                  "description": "With final: the finish message, following the finish rule."},
             },
             "required": ["actions", "stop_condition"],
             "additionalProperties": False,
@@ -224,6 +230,7 @@ Never mix the two coordinate spaces.
 - End a batch when the next step depends on something you cannot know yet: a page or app loading, a menu you must read, a dialog that may appear.
 - Do not add wait steps for loading; the harness already waits until the screen stops moving before showing you the next screenshot. Use wait only for things that change after the screen is still, such as a timed toast.
 - Set expect_change to false only when the batch should not visibly change anything.
+- Finishing in the same step: if this batch completes the whole task and you are confident of the outcome (launching or switching to an app, typing and sending what the user dictated, a shortcut whose effect is certain), set final: true and final_message (following the finish rule). Skyfall ends the task itself once every action succeeds and the screen changes as expected; otherwise you get the screenshot and carry on. Never set final when the command asks a question or for information you still have to read from the screen, or when a dialog or error might appear.
 
 ## Efficient Windows habits
 - Launch apps: hotkey ["win"], type the app name, hotkey ["enter"].
@@ -586,6 +593,14 @@ def prune_history(messages: list[dict[str, Any]], max_images: int) -> int:
     return pruned
 
 
+def final_batch_succeeded(batch: ActionBatch, actions_ok: bool, changed: bool | None) -> bool:
+    """A batch marked final ends the task locally only if every action worked and the screen did what
+    the model expected (changed, unless it said expect_change: false)."""
+    if not batch.final or not actions_ok:
+        return False
+    return (changed is not False) if batch.expect_change else True
+
+
 def attach_observation(tool_results: list[dict[str, Any]], blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The user turn after an action batch: tool results plus the new screenshot and UI context.
 
@@ -927,6 +942,13 @@ class SkyfallAgent:
 
                 if finished is not None:
                     status, message = finished.status, finished.message
+                    break
+                if batch_for_routing is not None and final_batch_succeeded(batch_for_routing, m.action_ok,
+                                                                            new_obs.changed):
+                    # The model said this batch completes the task and it did: no extra turn to say so.
+                    status = "done"
+                    message = batch_for_routing.final_message.strip() or "Done."
+                    self.session.event("finish_local", task_id=task_id, turn=m.turn)
                     break
             else:
                 status = "limit"

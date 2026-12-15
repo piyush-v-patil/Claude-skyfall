@@ -62,6 +62,19 @@ def is_hallucination(text: str) -> bool:
     return _normalise(text) in HALLUCINATIONS
 
 
+def still_speaking(audio: np.ndarray, sr: int = 16000, tail_ms: int = 240) -> bool:
+    """Was the user still talking when they let go? Compares the last ~quarter second with the
+    loudness of their speech in this recording (relative, so it works in quiet and noisy rooms)."""
+    frame = sr // 50                                             # 20 ms
+    n = audio.size // frame
+    if n < 8:
+        return True                                              # too short to judge: wait to be safe
+    rms = np.sqrt(np.mean(np.square(audio[: n * frame].reshape(n, frame)), axis=1))
+    speech = float(np.percentile(rms, 90))
+    tail = float(rms[-max(1, tail_ms // 20):].max())
+    return tail > max(0.25 * speech, 0.004)
+
+
 def normalise_level(audio: np.ndarray, target: float = 0.5, max_gain: float = 20.0) -> np.ndarray:
     """Bring quiet speech up to a steady level, as browser dictation's auto-gain does.
 
@@ -291,6 +304,7 @@ class Transcriber:
         self.ready = threading.Event()
         self.error: str | None = None
         self._gpu_lock = threading.RLock()   # held while decoding, so game mode can't unload mid-use
+        self._partial_lock = threading.Lock()   # one live-caption pass at a time
         self._offloaded = False
 
     def load(self) -> None:
@@ -378,37 +392,51 @@ class Transcriber:
         return self.cfg.WHISPER_LANGUAGE or None
 
     def transcribe(self, audio: np.ndarray, partial: bool = False) -> str:
-        """Speech to text. ``partial``: a quick live-caption pass on audio still being recorded."""
-        if partial and (not self.ready.is_set() or (self._model is None and self._parakeet is None)):
-            return ""
+        """Speech to text. ``partial``: a quick live-caption pass on audio still being recorded.
+
+        Caption passes never block the final pass: they take their own lock (skipping a pass if one
+        is already running) and not the model lock, so the final transcription starts the moment the
+        key is released, alongside any caption pass still finishing. Both engines are safe to run
+        concurrently (verified identical results for Parakeet; CTranslate2 queues internally).
+        """
+        if partial:
+            if not self.ready.is_set() or (self._model is None and self._parakeet is None) or self._offloaded:
+                return ""
+            if not self._partial_lock.acquire(blocking=False):
+                return ""
+            try:
+                return self._run(normalise_level(audio), partial=True)
+            finally:
+                self._partial_lock.release()
         if not self.ready.wait(timeout=60) or (self._model is None and self._parakeet is None):
             raise RuntimeError(f"speech model not available: {self.error}")
-        audio = normalise_level(audio)
+        with self._gpu_lock:
+            self.restore_gpu()      # no-op unless game mode moved it off the GPU
+            return self._run(normalise_level(audio), partial=False)
+
+    def _run(self, audio: np.ndarray, partial: bool) -> str:
         if self._parakeet is not None:
             return self._transcribe_parakeet(audio, partial)
         prompt = vocabulary_prompt(self.cfg.SPEECH_VOCAB)
-        with self._gpu_lock:
-            self.restore_gpu()      # no-op unless game mode moved it off the GPU
-            name = self.device.split(":", 1)[1].split("/", 1)[0]
-            segments, _info = self._model.transcribe(
-                audio, beam_size=self.cfg.WHISPER_BEAM_SIZE, best_of=1, language=self._language(name),
-                initial_prompt=prompt or None,
-                vad_filter=self.cfg.WHISPER_VAD and not partial,
-                # Gentle: on short commands a strict VAD trims soft word starts and endings.
-                vad_parameters={"threshold": 0.35, "min_silence_duration_ms": 1000, "speech_pad_ms": 400},
-                condition_on_previous_text=False, without_timestamps=True, temperature=0.0)
-            kept = [s.text.strip() for s in segments
-                    # Whisper's own "probably not speech" signal, e.g. music under the voice.
-                    if not (getattr(s, "no_speech_prob", 0.0) > 0.6 and getattr(s, "avg_logprob", 0.0) < -0.8)]
+        name = self.device.split(":", 1)[1].split("/", 1)[0]
+        segments, _info = self._model.transcribe(
+            audio, beam_size=self.cfg.WHISPER_BEAM_SIZE, best_of=1, language=self._language(name),
+            initial_prompt=prompt or None,
+            vad_filter=self.cfg.WHISPER_VAD and not partial,
+            # Gentle: on short commands a strict VAD trims soft word starts and endings.
+            vad_parameters={"threshold": 0.35, "min_silence_duration_ms": 1000, "speech_pad_ms": 400},
+            condition_on_previous_text=False, without_timestamps=True, temperature=0.0)
+        kept = [s.text.strip() for s in segments
+                # Whisper's own "probably not speech" signal, e.g. music under the voice.
+                if not (getattr(s, "no_speech_prob", 0.0) > 0.6 and getattr(s, "avg_logprob", 0.0) < -0.8)]
         text = " ".join(kept).strip()
         return "" if is_hallucination(text) else text
 
     def _transcribe_parakeet(self, audio: np.ndarray, partial: bool = False) -> str:
         if self.cfg.WHISPER_VAD and not partial and not has_speech(audio):
             return ""               # only music or noise: don't let it turn into words
-        with self._gpu_lock:
-            parts = [str(self._parakeet.recognize(chunk, sample_rate=self.cfg.AUDIO_SAMPLE_RATE)).strip()
-                     for chunk in split_long(audio, self.cfg.AUDIO_SAMPLE_RATE) if chunk.size]
+        parts = [str(self._parakeet.recognize(chunk, sample_rate=self.cfg.AUDIO_SAMPLE_RATE)).strip()
+                 for chunk in split_long(audio, self.cfg.AUDIO_SAMPLE_RATE) if chunk.size]
         text = " ".join(p for p in parts if p).strip()
         return "" if is_hallucination(text) else text
 
@@ -559,8 +587,10 @@ class VoiceCommandListener:
 
     def _stop_after_postroll(self, postroll: bool = True) -> np.ndarray:
         try:
-            if postroll:
-                time.sleep(self.cfg.AUDIO_POSTROLL_MS / 1000)   # catch the last word: people let go early
+            # Catch the last word when the key was let go mid-word; most people stop first, so most
+            # commands skip the wait entirely.
+            if postroll and still_speaking(self.recorder.snapshot(), self.cfg.AUDIO_SAMPLE_RATE):
+                time.sleep(self.cfg.AUDIO_POSTROLL_MS / 1000)
             audio = self.recorder.stop()
             self.ducker.restore()
         finally:

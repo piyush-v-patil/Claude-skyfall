@@ -248,3 +248,55 @@ def test_failed_batch_keeps_the_screenshot_out_of_the_error_result(monkeypatch: 
     assert last[0]["type"] == "tool_result" and last[0]["is_error"] is True
     assert [c["type"] for c in last[0]["content"]] == ["text", "text"]           # result + screen context
     assert [b["type"] for b in last[1:]] == ["image"]                            # the screenshot still goes
+
+
+def _final_batch_task(executor: FakeExecutor, changed: bool = True) -> tuple[Any, list[dict[str, Any]]]:
+    cfg = SkyfallConfig(USE_GPU=False, PREWARM_CACHE=False, MAX_HISTORY_IMAGES=2)
+    requests: list[dict[str, Any]] = []
+    turn1 = _message(cfg.FAST_MODEL, [{"type": "tool_use", "id": "toolu_1", "name": "execute_actions", "input": {
+        "actions": [{"type": "hotkey", "keys": ["win"]}, {"type": "type", "text": "notepad"},
+                    {"type": "hotkey", "keys": ["enter"]}],
+        "stop_condition": "Notepad open", "final": True, "final_message": "Done."}}], "tool_use")
+    turn2 = _message(cfg.FAST_MODEL, [{"type": "tool_use", "id": "toolu_2", "name": "finish",
+                                       "input": {"status": "done", "message": "Done after a look."}}], "tool_use")
+    responses = [turn1, turn2]
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        requests.append(body)
+        _check_api_rules(body)
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=responses.pop(0))
+
+    perception = FakePerception()
+    if not changed:
+        original = perception.observe
+
+        def unchanged(**kwargs: Any) -> Observation:
+            obs = original(**kwargs)
+            return obs.__class__(**{**obs.__dict__, "changed": False}) if kwargs.get("baseline") else obs
+
+        perception.observe = unchanged  # type: ignore[method-assign]
+    ag = agent_mod.SkyfallAgent(cfg, perception, RecordingUI(), FakeSession())  # type: ignore[arg-type]
+    ag.client = anthropic.Anthropic(api_key="test", http_client=httpx2.Client(transport=httpx2.MockTransport(handler)),
+                                    max_retries=0)
+    ag.executor = executor  # type: ignore[assignment]
+    return ag.run_task("open notepad"), requests
+
+
+def test_final_batch_finishes_without_another_model_call() -> None:
+    outcome, requests = _final_batch_task(FakeExecutor())
+    assert outcome.status == "done" and outcome.message == "Done."
+    assert len(requests) == 1                                   # the round trip that used to say "Done" is gone
+
+
+def test_final_batch_that_fails_or_changes_nothing_goes_back_to_the_model() -> None:
+    outcome, requests = _final_batch_task(FailingExecutor())
+    assert len(requests) == 2 and outcome.message == "Done after a look."
+    outcome, requests = _final_batch_task(FakeExecutor(), changed=False)
+    assert len(requests) == 2 and outcome.message == "Done after a look."
+
+
+def test_tool_schema_offers_final() -> None:
+    schema = next(t for t in agent_mod.TOOLS if t["name"] == "execute_actions")["input_schema"]
+    assert {"final", "final_message"} <= set(schema["properties"])
+    assert "Finishing in the same step" in agent_mod.system_prompt("brief")
