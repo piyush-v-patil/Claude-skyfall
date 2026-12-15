@@ -48,6 +48,7 @@ from PySide6.QtGui import (
     QAction,
     QBrush,
     QColor,
+    QConicalGradient,
     QCursor,
     QFont,
     QFontMetricsF,
@@ -140,8 +141,11 @@ class OverlayWindow(QWidget):
     confirm_resolved = Signal(bool)
 
     def __init__(self, accent: str, position: str, autohide_s: float,
-                 idle_handle: bool = True, hint: str = "") -> None:
+                 idle_handle: bool = True, hint: str = "", style: str = "refined") -> None:
         super().__init__(None)
+        self.style = style if style in STYLES else "refined"
+        # The island lives at the top of the screen, whatever the position setting says.
+        position = "top_center" if self.style == "island" else position
         self.position = position
         self.autohide_ms = int(autohide_s * 1000)
         self.accent = QColor(accent)
@@ -166,6 +170,8 @@ class OverlayWindow(QWidget):
         self.level = 0.0
         self.phase = 0.0
         self.suppressed = False   # game mode: no resting handle over a full-screen game
+        self._particles = _make_particles(28)
+        self.edges: EdgeGlow | None = EdgeGlow() if self.style == "edge" else None
         self.hover = False
         self._t0 = time.perf_counter()
         self._prev_fg = 0
@@ -282,6 +288,10 @@ class OverlayWindow(QWidget):
         if st == "command":
             return 540.0, 44.0
         if st in ("listening", "transcribing"):
+            if self.style == "island":
+                return 300.0, float(PILL_H)
+            if self.style == "swarm":
+                return 260.0, float(PILL_H)
             return 128.0, float(PILL_H)
         if st == "confirm":
             return 440.0, 124.0
@@ -360,10 +370,18 @@ class OverlayWindow(QWidget):
             self.btn_allow.move(int(r.right() - 14 - self.btn_allow.width()), by)
             self.btn_deny.move(int(self.btn_allow.x() - 8 - self.btn_deny.width()), by)
 
+    def _paint_margins(self) -> tuple[float, float, float, float]:
+        """How far past the capsule a style paints (shadow, glow ring, particles)."""
+        if self.style == "glow":
+            return -18.0, -16.0, 18.0, 20.0
+        if self.style == "swarm":
+            return -40.0, -46.0, 40.0, 14.0
+        return -6.0, -4.0, 6.0, 10.0
+
     def _update_mask(self) -> None:
         r = self._pill_rect()
         # Idle: a generous hover target around the slim handle; otherwise the capsule plus its shadow.
-        r = r.adjusted(-14, -12, 14, 12) if self.state == "idle" else r.adjusted(-6, -4, 6, 10)
+        r = r.adjusted(-14, -12, 14, 12) if self.state == "idle" else r.adjusted(*self._paint_margins())
         path = QPainterPath()
         path.addRoundedRect(r, 24, 24)
         self.setMask(QRegion(path.toFillPolygon().toPolygon()))
@@ -373,6 +391,12 @@ class OverlayWindow(QWidget):
         self._hide_timer.stop()
         prev = self.state
         self.state = state
+        if self.edges is not None:
+            if state in ("listening", "transcribing") or state in BUSY_STATES:
+                if not self.edges.visible:
+                    self.edges.show()
+            elif self.edges.visible:
+                self.edges.hide()
         if state == "idle":
             self.input.hide()
             self._hide_confirm()
@@ -609,6 +633,8 @@ class OverlayWindow(QWidget):
         self._step_bars()
         if self.state != "listening":
             self.level *= 0.85
+        if self.edges is not None:
+            self.edges.animate(self.phase, self.level, self.state == "listening")
         self.update()
         if self.state == "idle" and self._fade.state() != QAbstractAnimation.State.Running:
             # The resting handle is static: stop repainting (hover repaints on its own).
@@ -647,14 +673,28 @@ class OverlayWindow(QWidget):
             p.end()
             return
 
-        self._paint_body(p, r, radius)
         st = self.state
+        if self.style == "swarm" and st in ("listening", "transcribing"):
+            self._paint_swarm(p, r, "cloud")         # no capsule: the swarm is the listener
+            p.end()
+            return
+        self._paint_body(p, r, radius)
+        if self.style == "swarm" and self._is_toast():
+            self._paint_swarm(p, r, "rest")
         if self.state == "idle":                       # hover hint
             p.setFont(_font(9))
             p.setPen(TEXT_DIM)
             p.drawText(r, Qt.AlignmentFlag.AlignCenter, self.hint)
         elif st in ("listening", "transcribing"):
-            self._paint_bars(p, r)
+            if self.style == "island":
+                self._paint_dot(p, QPointF(r.left() + 20, r.center().y()), self.accent, pulse=False)
+                p.setFont(_font(9.5, QFont.Weight.Medium))
+                p.setPen(TEXT)
+                p.drawText(QRectF(r.left() + 34, r.top(), 120, PILL_H), Qt.AlignmentFlag.AlignVCenter,
+                           "Listening" if st == "listening" else "Got it")
+                self._paint_bars(p, r, right=r.right() - 18, color=self.accent, max_h=16.0)
+            else:
+                self._paint_bars(p, r)
         elif st == "command":
             self._paint_dot(p, QPointF(r.left() + 22, r.center().y()), self.accent, pulse=False)
             self._paint_keycap(p, r, "Enter")
@@ -670,6 +710,18 @@ class OverlayWindow(QWidget):
         p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
 
     def _paint_body(self, p: QPainter, r: QRectF, radius: float) -> None:
+        if self.style == "glow":
+            self._paint_glow_ring(p, r, radius)
+            return
+        if self.style == "island":
+            p.setPen(Qt.PenStyle.NoPen)
+            for i in range(8, 0, -1):                       # a tight, dark shadow
+                p.setBrush(QColor(0, 0, 0, int(6 + (8 - i) * 2.2)))
+                p.drawRoundedRect(r.adjusted(-i * 0.7, -i * 0.3 + 2, i * 0.7, i * 0.9 + 2), radius + i, radius + i)
+            p.setBrush(QColor(0, 0, 0))
+            p.setPen(QPen(QColor(255, 255, 255, 16), 1.0))
+            p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+            return
         # Soft, wide shadow: stacked translucent rounded rects, offset down.
         p.setPen(Qt.PenStyle.NoPen)
         for i in range(10, 0, -1):
@@ -687,17 +739,99 @@ class OverlayWindow(QWidget):
         p.setBrush(QBrush(hl))
         p.drawRoundedRect(r.adjusted(1, 1, -1, -1), radius - 1, radius - 1)
 
-    def _paint_bars(self, p: QPainter, r: QRectF) -> None:
-        bar_w, gap, max_h = 3.0, 3.6, 22.0
+    def _paint_bars(self, p: QPainter, r: QRectF, right: float | None = None,
+                    color: QColor | None = None, max_h: float = 22.0) -> None:
+        bar_w, gap = (3.0, 3.6) if right is None else (2.5, 2.6)
         total = N_BARS * bar_w + (N_BARS - 1) * gap
-        x0 = r.center().x() - total / 2
+        x0 = r.center().x() - total / 2 if right is None else right - total
         mid = r.top() + PILL_H / 2
         alpha = 240 if self.state == "listening" else 150
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(255, 255, 255, alpha))
+        ink = QColor(color or QColor(255, 255, 255))
+        ink.setAlpha(alpha)
+        p.setBrush(ink)
         for i, v in enumerate(self.bars):
             h = max(bar_w, v * max_h)
             p.drawRoundedRect(QRectF(x0 + i * (bar_w + gap), mid - h / 2, bar_w, h), bar_w / 2, bar_w / 2)
+
+    def _paint_spinner(self, p: QPainter, c: QPointF) -> None:
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 46), 2.0))
+        p.drawEllipse(c, 6.5, 6.5)
+        p.setPen(QPen(QColor(255, 255, 255), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        start = int(-(self.phase * 400) % 360 * 16)
+        p.drawArc(QRectF(c.x() - 6.5, c.y() - 6.5, 13, 13), start, 100 * 16)
+
+    def _glow_angle(self) -> float:
+        # Fast while you talk (faster when you're loud), slower while it works, slow on a result.
+        if self.state == "listening":
+            speed = 120 + 220 * _clamp01(self.level * 1.5)
+        elif self.state in BUSY_STATES or self.state == "transcribing":
+            speed = 55
+        else:
+            speed = 25
+        now = self.phase
+        dt = max(0.0, min(0.1, now - getattr(self, "_glow_t", now)))
+        self._glow_t = now
+        self._glow_deg = (getattr(self, "_glow_deg", 0.0) + speed * dt) % 360
+        return self._glow_deg
+
+    def _paint_glow_ring(self, p: QPainter, r: QRectF, radius: float) -> None:
+        """Glow ring: a dark capsule inside a turning rainbow ring with a soft halo."""
+        angle = self._glow_angle()
+        loud = _clamp01(self.level * 1.6) if self.state == "listening" else 0.0
+        halo = 0.55 + 0.45 * loud if self.state == "listening" else 0.38
+
+        def ring(alpha: int) -> QBrush:
+            g = QConicalGradient(r.center(), angle)
+            for pos, col in GLOW_STOPS:
+                c = QColor(col)
+                c.setAlpha(max(0, min(255, alpha)))
+                g.setColorAt(pos, c)
+            return QBrush(g)
+
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for i in range(7, 0, -1):                           # halo: wide, faint strokes outside the ring
+            p.setPen(QPen(ring(int(halo * (34 - i * 4))), 2.0 + i * 2.2))
+            p.drawRoundedRect(r.adjusted(-i * 0.8, -i * 0.8, i * 0.8, i * 0.8), radius + i * 0.8, radius + i * 0.8)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(ring(255))
+        p.drawRoundedRect(r, radius, radius)
+        p.setBrush(QColor(15, 15, 20))
+        inset = 2.0 if self.state in ("listening", "transcribing") or self.state in BUSY_STATES else 1.4
+        p.drawRoundedRect(r.adjusted(inset, inset, -inset, -inset), radius - inset, radius - inset)
+
+    def _paint_swarm(self, p: QPainter, area: QRectF, mode: str) -> None:
+        """Swarm: coloured particles. cloud = listening, tight = working, rest = settled round a result."""
+        t = self.phase
+        if mode == "cloud":
+            spread = 0.8 + 0.45 * _clamp01(self.level * 1.6)
+            c = QPointF(area.center().x(), area.center().y() - 14)
+            rx, ry, speed, alpha = 126 * spread, 34 * spread, 1.0, 255
+        elif mode == "tight":
+            c, rx, ry, speed, alpha = area.center(), area.width() / 2, area.height() / 2, 3.2, 255
+        else:
+            c, rx, ry, speed, alpha = area.center(), area.width() / 2 + 6, area.height() / 2 + 6, 0.3, 90
+        p.setPen(Qt.PenStyle.NoPen)
+        for pt in self._particles:
+            s = 0.5 - 0.5 * math.cos(2 * math.pi * t * speed / pt.period + pt.offset)
+            x = pt.x1 + (pt.x2 - pt.x1) * s
+            y = pt.y1 + (pt.y2 - pt.y1) * s
+            if mode == "rest":                               # keep them hugging the card's outline
+                norm = max(abs(x), abs(y), 1e-3)
+                x, y = x / norm, y / norm
+            pos = QPointF(c.x() + x * rx, c.y() + y * ry)
+            size = pt.size * (0.6 if mode == "tight" else 1.0)
+            col = QColor(pt.color)
+            glow = QRadialGradient(pos, size * 3)
+            col.setAlpha(int(alpha * 0.35))
+            glow.setColorAt(0.0, col)
+            glow.setColorAt(1.0, QColor(0, 0, 0, 0))
+            p.setBrush(QBrush(glow))
+            p.drawEllipse(pos, size * 3, size * 3)
+            col.setAlpha(alpha)
+            p.setBrush(col)
+            p.drawEllipse(pos, size, size)
 
     def _paint_dot(self, p: QPainter, c: QPointF, color: QColor, pulse: bool) -> None:
         p.setPen(Qt.PenStyle.NoPen)
@@ -719,6 +853,12 @@ class OverlayWindow(QWidget):
         p.drawEllipse(c, 4, 4)
 
     def _paint_icon(self, p: QPainter, c: QPointF, state: str) -> None:
+        if state in BUSY_STATES and self.style == "island":
+            self._paint_spinner(p, c)
+            return
+        if state in BUSY_STATES and self.style == "swarm":
+            self._paint_swarm(p, QRectF(c.x() - 15, c.y() - 15, 30, 30), "tight")
+            return
         if state in BUSY_STATES or state == "ready":
             self._paint_dot(p, c, self.accent, pulse=state in BUSY_STATES)
             return
@@ -886,6 +1026,114 @@ class OverlayWindow(QWidget):
             p.drawEllipse(c, 2.2, 2.2)
 
 
+STYLES = ("refined", "glow", "edge", "island", "swarm")
+GLOW_STOPS = ((0.0, "#FF5C8A"), (0.2, "#FF8A4C"), (0.4, "#FFD36B"), (0.6, "#4CD9FF"), (0.8, "#7A5CFF"),
+              (1.0, "#FF5C8A"))
+SWARM_COLORS = ("#FF8A4C", "#FF5C8A", "#FFD36B", "#4CD9FF", "#7A5CFF", "#FFFFFF")
+
+
+@dataclass(frozen=True)
+class _Particle:
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+    period: float
+    offset: float
+    size: float
+    color: str
+
+
+def _make_particles(n: int) -> list[_Particle]:
+    import random  # noqa: PLC0415
+
+    rnd = random.Random(4)                                   # the same swarm every time
+    return [_Particle(rnd.uniform(-1, 1), rnd.uniform(-1, 1), rnd.uniform(-1, 1), rnd.uniform(-1, 1),
+                      rnd.uniform(2.4, 4.2), rnd.uniform(0, 2 * math.pi), rnd.choice((2.0, 2.5, 3.0, 3.5)),
+                      SWARM_COLORS[i % len(SWARM_COLORS)]) for i in range(n)]
+
+
+def _palette_at(f: float) -> QColor:
+    """A colour from the glow palette (pink, orange, yellow, cyan, violet), blended, for f in 0..1."""
+    stops = [QColor(c) for _pos, c in GLOW_STOPS]
+    x = (f % 1.0) * (len(stops) - 1)
+    i = int(x)
+    a, b, t = stops[i], stops[min(i + 1, len(stops) - 1)], x - i
+    return QColor(int(a.red() + (b.red() - a.red()) * t), int(a.green() + (b.green() - a.green()) * t),
+                  int(a.blue() + (b.blue() - a.blue()) * t))
+
+
+class _EdgeStrip(QWidget):
+    """One edge of the screen-edge glow: a thin, click-through window kept out of screenshots."""
+
+    def __init__(self, side: str) -> None:
+        super().__init__(None)
+        self.side = side
+        self.color = QColor("#FF5C8A")
+        self.strength = 1.0
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+                            | Qt.WindowType.Tool | Qt.WindowType.NoDropShadowWindowHint
+                            | Qt.WindowType.WindowTransparentForInput)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self._hwnd = 0
+
+    def showEvent(self, event) -> None:  # noqa: ANN001, N802 - Qt override
+        super().showEvent(event)
+        hwnd = int(self.winId())
+        if hwnd != self._hwnd and osc.IS_WINDOWS:
+            self._hwnd = hwnd
+            osc.set_no_activate(hwnd, True)
+            osc.set_exclude_from_capture(hwnd, True)     # never in Claude's screenshots
+
+    def paintEvent(self, _event) -> None:  # noqa: ANN001, N802 - Qt override
+        p = QPainter(self)
+        w, h = self.width(), self.height()
+        start, end = {"top": ((0, 0), (0, h)), "bottom": ((0, h), (0, 0)),
+                      "left": ((0, 0), (w, 0)), "right": ((w, 0), (0, 0))}[self.side]
+        g = QLinearGradient(QPointF(*start), QPointF(*end))
+        c = QColor(self.color)
+        for pos, a in ((0.0, 0.95), (0.12, 0.6), (0.45, 0.18), (1.0, 0.0)):
+            c.setAlphaF(a * self.strength)
+            g.setColorAt(pos, c)
+        p.fillRect(self.rect(), QBrush(g))
+        p.end()
+
+
+class EdgeGlow:
+    """Screen-edge glow: four strips along the active screen's edges, colours flowing round."""
+
+    THICK = 64
+
+    def __init__(self) -> None:
+        self.strips = {side: _EdgeStrip(side) for side in ("top", "bottom", "left", "right")}
+        self.visible = False
+
+    def show(self) -> None:
+        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        g, t = screen.geometry(), self.THICK
+        geo = {"top": (g.left(), g.top(), g.width(), t), "bottom": (g.left(), g.bottom() - t + 1, g.width(), t),
+               "left": (g.left(), g.top(), t, g.height()), "right": (g.right() - t + 1, g.top(), t, g.height())}
+        for side, strip in self.strips.items():
+            strip.setGeometry(*geo[side])
+            strip.show()
+        self.visible = True
+
+    def hide(self) -> None:
+        for strip in self.strips.values():
+            strip.hide()
+        self.visible = False
+
+    def animate(self, phase: float, level: float, listening: bool) -> None:
+        if not self.visible:
+            return
+        for i, strip in enumerate(self.strips.values()):
+            strip.color = _palette_at((phase * (0.12 if listening else 0.05) + i * 0.25) % 1.0)
+            strip.strength = (0.65 + 0.35 * _clamp01(level * 1.6)) if listening else (
+                0.5 + 0.15 * math.sin(phase * 3))
+            strip.update()
+
+
 def make_tray_icon_pixmap(size: int = 64) -> QPixmap:
     pix = QPixmap(size, size)
     pix.fill(Qt.GlobalColor.transparent)
@@ -923,12 +1171,12 @@ class OverlayController(QObject):
                  confirm_flag: threading.Event | None = None,
                  idle_handle: bool = True, hint: str = "",
                  on_settings: Callable[[], None] | None = None,
-                 on_update: Callable[[], None] | None = None) -> None:
+                 on_update: Callable[[], None] | None = None, style: str = "refined") -> None:
         super().__init__()
         self.on_result: Callable[[str, str], None] | None = None   # e.g. read the result aloud
         self.on_confirm_needed: Callable[[str, str], None] | None = None
         self._sig_call.connect(lambda fn: fn())
-        self.window = OverlayWindow(accent, position, autohide_s, idle_handle=idle_handle, hint=hint)
+        self.window = OverlayWindow(accent, position, autohide_s, idle_handle=idle_handle, hint=hint, style=style)
         self._on_command = on_command
         self._confirm_event: threading.Event | None = None
         self._confirm_result = False

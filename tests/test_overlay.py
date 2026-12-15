@@ -97,3 +97,34 @@ def test_game_mode_hides_and_restores_the_handle(window: ov.OverlayWindow) -> No
     assert not window.isVisible()
     window.set_suppressed(False)
     assert window.isVisible()
+
+
+@pytest.mark.parametrize("style", ov.STYLES)
+def test_every_style_draws_every_state(style: str) -> None:
+    _app = QApplication.instance() or QApplication([])
+    w = ov.OverlayWindow("#FF8A4C", "bottom_center", 4.0, idle_handle=True, style=style)
+    w.show()
+    for state, info in (("listening", {}), ("transcribing", {}), ("thinking", {"model": "haiku"}),
+                        ("acting", {"message": "Clicking Save"}), ("done", {"message": "Done."}),
+                        ("question", {"message": "Which folder?"}), ("error", {"message": "No network"}),
+                        ("idle", {})):
+        w.set_state(state, info)
+        w.push_level(0.6)
+        w._tick()
+        assert not w.grab().isNull()
+    w.close()
+
+
+def test_island_sits_at_the_top_and_edge_glow_follows_the_state() -> None:
+    _app = QApplication.instance() or QApplication([])
+    island = ov.OverlayWindow("#FF8A4C", "bottom_center", 4.0, idle_handle=False, style="island")
+    assert island.position == "top_center"
+    island.close()
+    edge = ov.OverlayWindow("#FF8A4C", "bottom_center", 4.0, idle_handle=False, style="edge")
+    edge.show()
+    edge.set_state("listening", {})
+    assert edge.edges is not None and edge.edges.visible
+    edge.set_state("done", {"message": "Done."})
+    assert not edge.edges.visible                          # the glow is for listening and working only
+    edge.close()
+    assert ov.OverlayWindow("#FF8A4C", "bottom_center", 4.0, style="nonsense").style == "refined"

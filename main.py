@@ -118,7 +118,8 @@ class SkyfallApp:
             on_open_logs=self.open_logs,
             confirm_flag=self.hotkeys.confirm_pending, idle_handle=cfg.OVERLAY_IDLE_HANDLE,
             hint=_hint(cfg.HOTKEY_VOICE, cfg.HOTKEY_TEXT),
-            on_settings=self.open_settings, on_update=lambda: self.check_for_updates(interactive=True))
+            on_settings=self.open_settings, on_update=lambda: self.check_for_updates(interactive=True),
+            style=cfg.OVERLAY_STYLE)
         self._settings_window: Any = None
 
         from speech_output import Speaker  # noqa: PLC0415

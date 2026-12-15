@@ -81,6 +81,8 @@ arguments on to `main.py`.
 
 <p align="center"><img alt="Settings window" src="docs/settings.png" width="420"></p>
 
+<p align="center"><img alt="The five styles: listening, thinking and answering" src="docs/styles.png" width="760"></p>
+
 | Setting | What it does |
 |---|---|
 | Claude account | Shows whether Skyfall is connected and lets you sign in again or switch to an API key. |
@@ -100,6 +102,7 @@ arguments on to `main.py`.
 | Voice, Speed | Seven English voices (US and British) and four speeds. **Preview** plays a sample. These apply immediately. |
 | GPU acceleration | Use the NVIDIA GPU for vision and speech. Shows which GPU is active, or that Skyfall fell back to the CPU. |
 | Game mode | While a full-screen game or video is in front, the resting handle is hidden, and after 20 seconds the speech model moves from GPU memory to system memory. Hotkeys keep working; the model returns while you speak. |
+| Style | How the capsule looks: **Refined** (graphite pill, default), **Glow ring** (a rainbow ring that turns faster as you speak), **Screen-edge glow** (the edges of your screen glow while you talk and while it works; click-through and never in Claude's screenshots), **Top island** (a black pill at the top of the screen with a spinner while working) or **Swarm** (coloured particles that swarm while you talk, gather while it works and settle round the answer). |
 | Position, Resting handle | Where the capsule appears, and the slim handle that waits at the screen edge (hover for the hotkeys, click to type). |
 | Steps / Time per task | Limits for a single task. |
 | Start with Windows | Launch Skyfall in the background when you sign in to Windows. |
