@@ -117,7 +117,7 @@ class SkyfallApp:
             on_command=self._on_text_command, on_stop=self._on_kill, on_quit=self.app.quit,
             on_open_logs=self.open_logs,
             confirm_flag=self.hotkeys.confirm_pending, idle_handle=cfg.OVERLAY_IDLE_HANDLE,
-            hint=f"Hold {_key_label(cfg.HOTKEY_VOICE)} to talk  \u00b7  {_key_label(cfg.HOTKEY_TEXT)} to type",
+            hint=_hint(cfg.HOTKEY_VOICE, cfg.HOTKEY_TEXT),
             on_settings=self.open_settings, on_update=lambda: self.check_for_updates(interactive=True))
         self._settings_window: Any = None
 
@@ -137,6 +137,8 @@ class SkyfallApp:
                 cfg, speculative_capture=self._speculative_capture, on_command=self._on_voice_command,
                 on_state=self.ui.state, on_level=self.ui.level)
             self.voice.start()
+        self._talk_spec = cfg.HOTKEY_VOICE
+        self._wire_mic_switch(cfg.HOTKEY_VOICE)
 
         self.hotkeys.start()
         self._text_spec: Future | None = None
@@ -176,9 +178,9 @@ class SkyfallApp:
             return
         self.voice.on_press()
 
-    def _on_voice_release(self) -> None:
+    def _on_voice_release(self, postroll: bool = True) -> None:
         if self.voice is not None:
-            self.voice.on_release()
+            self.voice.on_release(postroll)
 
     def _on_text_hotkey(self) -> None:
         self.speaker.stop()
@@ -249,6 +251,65 @@ class SkyfallApp:
         self._task_thread = threading.Thread(target=_worker, name="agent-task", daemon=True)
         self._task_thread.start()
         return True
+
+    # -------------------------------------------------------- talk button
+    def _wire_mic_switch(self, spec: str) -> None:
+        if self.voice is None:
+            return
+        uses_switch = osc.parse_talk_binding(spec)[0] == "micswitch"
+        # The switch itself adds the wait for silence, so no extra post-roll on release.
+        self.voice.recorder.on_switch = (
+            (lambda on: self._on_voice_press() if on else self._on_voice_release(postroll=False))
+            if uses_switch else None)
+
+    def set_talk_button(self, spec: str) -> str:
+        """Use ``spec`` as the talk trigger from now on (saved; no restart). Returns its label."""
+        from user_settings import save_settings  # noqa: PLC0415
+
+        osc.parse_talk_binding(spec)                  # raises ValueError for unusable keys
+        self.hotkeys.set_voice_hotkey(spec)
+        self._wire_mic_switch(spec)
+        self._talk_spec = spec
+        save_settings({"HOTKEY_VOICE": spec})
+        hint = _hint(spec, self.cfg.HOTKEY_TEXT)
+        self.ui.call_soon(lambda: setattr(self.ui.window, "hint", hint))
+        self.log.info("talk button set to %s", spec)
+        return osc.talk_binding_label(spec)
+
+    def detect_talk_button(self, timeout_s: float = 10.0) -> dict:
+        """Wait for the user to press their push-to-talk button: a key, a mouse button or a mic switch."""
+        from concurrent.futures import TimeoutError as FutureTimeout  # noqa: PLC0415
+
+        found: Future = Future()
+
+        def report(spec: str | None) -> None:
+            if not found.done():
+                found.set_result(spec)
+
+        recorder = self.voice.recorder if self.voice is not None else None
+        previous = recorder.on_switch if recorder is not None else None
+        if recorder is not None:
+            recorder.on_switch = lambda on: report("micswitch") if on else None
+        self.hotkeys.capture_next(report)
+        try:
+            spec = found.result(timeout=timeout_s)
+        except FutureTimeout:
+            spec = None
+        finally:
+            self.hotkeys.cancel_capture()
+            if recorder is not None:
+                recorder.on_switch = previous
+        if spec is None:
+            return {"spec": None, "error": "No button press was detected."}
+        try:
+            osc.parse_talk_binding(spec)
+        except ValueError as exc:
+            return {"spec": None, "error": str(exc)}
+        return {"spec": spec, "label": osc.talk_binding_label(spec)}
+
+    @property
+    def talk_button(self) -> str:
+        return self._talk_spec
 
     # ------------------------------------------------------------ updates
     def check_for_updates(self, interactive: bool) -> None:
@@ -354,7 +415,7 @@ class SkyfallApp:
                 self.cfg, on_restart=self.restart, on_open_logs=self.open_logs,
                 icon=self.ui.tray.icon(),
                 on_mic_test=self.voice.test_microphone if self.voice is not None else None,
-                speaker=self.speaker)
+                speaker=self.speaker, talk_button=self)
         win = self._settings_window
         win.show()
         win.raise_()
@@ -388,6 +449,12 @@ class SkyfallApp:
 
 
 GAME_GPU_RELEASE_S = 20.0   # full-screen this long -> move the speech model to system RAM
+
+
+def _hint(voice: str, text: str) -> str:
+    talk = osc.talk_binding_label(voice)
+    verb = "Press" if osc.parse_talk_binding(voice)[0] == "micswitch" else "Hold"
+    return f"{verb} {talk} to talk  \u00b7  {_key_label(text)} to type"
 
 
 def _key_label(hotkey: str) -> str:

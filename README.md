@@ -85,6 +85,7 @@ arguments on to `main.py`.
 |---|---|
 | Claude account | Shows whether Skyfall is connected and lets you sign in again or switch to an API key. |
 | Voice input | Hold-to-talk on or off. Off: type commands only. |
+| Talk button | What you hold to talk. **Detect** learns your push-to-talk button: press and hold it and Skyfall recognises a key or key combo (USB mic buttons, foot pedals and Stream Decks usually send one, often F13-F24), a mouse button (4, 5 or middle), or a microphone's own push-to-talk switch, which only mutes the mic (Skyfall then starts when sound arrives from the mic and runs the command when it goes silent). **Reset** returns to Ctrl+Shift+Space. Applies at once. |
 | Microphone | Which microphone to listen to. **Windows default** follows your sound settings. |
 | Speech recognition | **Parakeet** (default): NVIDIA Parakeet TDT 0.6B v2 on the CPU, 2.4 GB. **Parakeet compact**: 630 MB, slightly less accurate. **Whisper**: large-v3-turbo on the GPU. If Parakeet can't load, Skyfall uses Whisper. |
 | Test microphone | Records 4 seconds through the same path as a voice command and shows what Skyfall heard, whether your voice is too quiet or distorted, and whether audio was dropped. **Play** lets you hear the recording. |
@@ -306,6 +307,7 @@ These tests run on any OS. They cover:
 | Skyfall hears similar-sounding words | Check that **Speech recognition** is set to **Parakeet**, then use **Test microphone** in Settings. It tells you if the right microphone is selected, if your voice is too quiet, and if audio is dropped. Add names and app names you use to **Custom words**. Keep holding the talk key until you finish the last word (Skyfall listens 0.3 s longer to help). |
 | Voice commands are missed or garbled while the PC is playing sound | Turn on **Echo cancellation** and **Filter background sound** in Settings. If it is still unreliable at high volume, set **While you talk** to **Mute PC sound**. Headphones stop the problem completely. If your PC is still quiet after using Skyfall, open Skyfall again: it restores the sound level it changed. |
 | Games stutter while Skyfall is running | Update Skyfall: since this version it no longer captures the screen or repaints while idle. Keep **Game mode** on. If a game still stutters, turn off **Resting handle**. |
+| My mic's push-to-talk button isn't detected | Some buttons only work in their maker's app: set that app to send a key (F13-F24 is ideal), then use **Detect**. A mute switch is only detected if the mic sends true silence while muted; mics that still send a faint hiss can't be told apart from talking. A mouse button as the talk button installs a mouse hook, which some games dislike: prefer a key where you can. |
 | Skyfall doesn't speak | Turn on **Read results aloud** and press **Preview**. The first use downloads the voice (120 MB), which needs internet; the log (tray, **Open logs folder**) says why if it fails. |
 | Installed on CPU, then got a GPU or a newer NVIDIA driver | Run `install.bat` again. It detects the GPU and switches the shortcut to the GPU pipeline. |
 

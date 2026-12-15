@@ -119,6 +119,11 @@ def _resolve_input_device(name: str) -> int | None:
     return None
 
 
+SWITCH_SILENCE_FLOOR = 4e-5   # about -88 dBFS: below any real mic's noise, above digital mute
+SWITCH_ARMED_S = 0.4          # this much digital silence first (a muted mic), so open mics never trigger
+SWITCH_RELEASE_S = 0.35       # silence this long after talking = the switch was released
+
+
 class AudioRecorder:
     """16 kHz mono float32 capture into a preallocated buffer + pre-roll ring."""
 
@@ -139,11 +144,17 @@ class AudioRecorder:
         self._device_name = cfg.AUDIO_INPUT_DEVICE
         self.error: str | None = None
         self.overflows = 0          # audio blocks Windows dropped during the current recording
+        # Mic switch: a hardware push-to-talk (mute) switch sends digital silence while released.
+        self.on_switch: Callable[[bool], None] | None = None
+        self.switch_open = False
+        self.digital_silence = False
+        self._silent_run = 0.0
 
     def _callback(self, indata, frames, time_info, status) -> None:  # noqa: ANN001 - sounddevice API
         if status and status.input_overflow:
             self.overflows += 1
         mono = indata[:, 0] if indata.ndim > 1 else indata
+        self._track_switch(mono, frames)
         if self.echo is not None:
             try:
                 capture_ms = max(0.0, (time_info.currentTime - time_info.inputBufferAdcTime) * 1000.0)
@@ -171,6 +182,26 @@ class AudioRecorder:
         if self._recording and self._on_level is not None:
             rms = float(np.sqrt(np.mean(np.square(mono)))) if frames else 0.0
             self._on_level(min(1.0, rms * 12.0))
+
+    def _track_switch(self, raw: np.ndarray, frames: int) -> None:
+        """Detect a mic's push-to-talk switch from its raw signal: silence -> sound = pressed."""
+        silent = (float(np.max(np.abs(raw))) if frames else 0.0) < SWITCH_SILENCE_FLOOR
+        self.digital_silence = silent
+        if silent:
+            self._silent_run += frames / self.sr
+            if self.switch_open and self._silent_run >= SWITCH_RELEASE_S:
+                self.switch_open = False
+                self._fire_switch(False)
+            return
+        if not self.switch_open and self._silent_run >= SWITCH_ARMED_S:
+            self.switch_open = True          # it was muted, now it carries sound: the switch is down
+            self._fire_switch(True)
+        self._silent_run = 0.0
+
+    def _fire_switch(self, on: bool) -> None:
+        cb = self.on_switch
+        if cb is not None:                   # never call back into the recorder from the audio thread
+            threading.Thread(target=cb, args=(on,), name="mic-switch", daemon=True).start()
 
     def open(self) -> None:
         import sounddevice as sd  # noqa: PLC0415 - optional dependency
@@ -475,7 +506,7 @@ class VoiceCommandListener:
         self._spec_future = self._pool.submit(self._capture)
         self._on_state("listening", {})
 
-    def on_release(self) -> None:
+    def on_release(self, postroll: bool = True) -> None:
         if not self._active:
             return
         self._active = False
@@ -489,11 +520,12 @@ class VoiceCommandListener:
             return
         self._on_state("transcribing", {})
         self._postroll = True       # a new press waits until this recording is closed
-        self._pool.submit(self._finish, spec, held_ms)
+        self._pool.submit(self._finish, spec, held_ms, postroll)
 
-    def _stop_after_postroll(self) -> np.ndarray:
+    def _stop_after_postroll(self, postroll: bool = True) -> np.ndarray:
         try:
-            time.sleep(self.cfg.AUDIO_POSTROLL_MS / 1000)   # catch the last word: people let go early
+            if postroll:
+                time.sleep(self.cfg.AUDIO_POSTROLL_MS / 1000)   # catch the last word: people let go early
             audio = self.recorder.stop()
             self.ducker.restore()
         finally:
@@ -503,8 +535,8 @@ class VoiceCommandListener:
                         self.recorder.overflows)
         return audio
 
-    def _finish(self, spec: Future | None, held_ms: float) -> None:
-        audio = self._stop_after_postroll()
+    def _finish(self, spec: Future | None, held_ms: float, postroll: bool = True) -> None:
+        audio = self._stop_after_postroll(postroll)
         if audio.size < self.cfg.AUDIO_SAMPLE_RATE * 0.2:
             self._on_state("idle", {"message": "Hold the key while you speak"})
             return

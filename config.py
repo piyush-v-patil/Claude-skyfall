@@ -189,9 +189,14 @@ class SkyfallConfig:
         need(self.OVERLAY_POSITION in ("top_center", "bottom_center", "bottom_right"),
              "OVERLAY_POSITION must be top_center, bottom_center or bottom_right")
         need(self.HOTKEY_KILL.lower() in ("esc+esc", "escape+escape"), "HOTKEY_KILL only supports 'esc+esc'")
-        for name in ("HOTKEY_VOICE", "HOTKEY_TEXT"):
-            parts = [p.strip() for p in getattr(self, name).lower().split("+") if p.strip()]
-            need(len(parts) >= 2, f"{name} needs at least one modifier and one key")
+        parts = [p.strip() for p in self.HOTKEY_TEXT.lower().split("+") if p.strip()]
+        need(len(parts) >= 2, "HOTKEY_TEXT needs at least one modifier and one key")
+        try:
+            from os_control import parse_talk_binding  # noqa: PLC0415 - avoids a heavy import at module load
+
+            parse_talk_binding(self.HOTKEY_VOICE)
+        except ValueError as exc:
+            need(False, f"HOTKEY_VOICE: {exc}")
         if problems:
             raise ValueError("Invalid Claude-Skyfall configuration:\n  - " + "\n  - ".join(problems))
 

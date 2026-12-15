@@ -328,10 +328,11 @@ class SettingsWindow(QWidget):
 
     def __init__(self, cfg: Any, on_restart: Callable[[], None], on_open_logs: Callable[[], None],
                  icon: QIcon | None = None, on_mic_test: Callable[[], dict] | None = None,
-                 speaker: Any = None) -> None:
+                 speaker: Any = None, talk_button: Any = None) -> None:
         super().__init__(None)
         self.cfg = cfg
         self._speaker = speaker
+        self._talk = talk_button           # the app: detect_talk_button / set_talk_button / talk_button
         self._on_mic_test = on_mic_test
         self._mic_audio: Any = None
         self._on_restart = on_restart
@@ -371,8 +372,8 @@ class SettingsWindow(QWidget):
 
         # Input & safety
         lay.addWidget(self._section("INPUT", [
-            self._toggle_row("ENABLE_VOICE", "Voice input",
-                             f"Hold {self._keys(cfg.HOTKEY_VOICE)} and speak. Off: type commands only.", True),
+            self._toggle_row("ENABLE_VOICE", "Voice input", "Talk to Skyfall. Off: type commands only.", True),
+            self._talk_button_row(),
             self._combo_row("AUDIO_INPUT_DEVICE", "Microphone", "Which microphone Skyfall listens to.",
                             [("", "Windows default"), *((n, n) for n in self._microphones())]),
             self._combo_row("STT_ENGINE", "Speech recognition",
@@ -545,6 +546,72 @@ class SettingsWindow(QWidget):
         combo.setMaximumWidth(220)
         combo.currentIndexChanged.connect(lambda _i: self._save(field, combo.currentData(), True))
         return self._row(name, desc, combo)
+
+    # ---------------------------------------------------------- talk button
+    def _talk_button_row(self) -> QWidget:
+        import os_control as osc  # noqa: PLC0415
+
+        spec = self._talk.talk_button if self._talk is not None else self.cfg.HOTKEY_VOICE
+        self.talk_detect = _button("Detect")
+        self.talk_reset = _button("Reset", "link")
+        self.talk_detect.clicked.connect(self._start_talk_detect)
+        self.talk_reset.clicked.connect(lambda: self._apply_talk_button("ctrl+shift+space"))
+        row = self._row("Talk button", "", self._wrap(self.talk_reset, self.talk_detect))
+        self.talk_desc = _label("", "desc")
+        row.layout().itemAt(0).layout().addWidget(self.talk_desc)
+        self._show_talk_button(osc.talk_binding_label(spec), spec)
+        if self._talk is None:
+            self.talk_detect.setEnabled(False)
+            self.talk_reset.setEnabled(False)
+        return row
+
+    def _show_talk_button(self, label: str, spec: str, note: str = "") -> None:
+        if spec == "micswitch":
+            text = (f"Uses {label}: press it and talk, release it when done. "
+                    "Skyfall listens for sound arriving from the mic.")
+        else:
+            text = f"Hold {label} while you speak, release to run the command."
+        self.talk_desc.setText(f"{note}\n{text}" if note else
+                               f"{text} Detect: press your mic's push-to-talk, a pedal or a mouse button.")
+
+    def _start_talk_detect(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+        self.talk_detect.setEnabled(False)
+        self.talk_desc.setText("Press and hold your push-to-talk button now (Esc to cancel)...")
+        pool = ThreadPoolExecutor(max_workers=1)
+        future = pool.submit(self._talk.detect_talk_button, 10.0)
+        pool.shutdown(wait=False)
+
+        def poll() -> None:
+            if not future.done():
+                QTimer.singleShot(100, poll)
+                return
+            self.talk_detect.setEnabled(True)
+            try:
+                result = future.result()
+            except Exception as exc:  # noqa: BLE001
+                result = {"spec": None, "error": str(exc)}
+            if result.get("spec"):
+                self._apply_talk_button(result["spec"], note="Found it.")
+            else:
+                spec = self._talk.talk_button
+                import os_control as osc  # noqa: PLC0415
+
+                self._show_talk_button(osc.talk_binding_label(spec), spec,
+                                       note=f"{result.get('error', 'Nothing detected.')} Nothing changed.")
+
+        QTimer.singleShot(150, poll)
+
+    def _apply_talk_button(self, spec: str, note: str = "") -> None:
+        if self._talk is None:
+            return
+        try:
+            label = self._talk.set_talk_button(spec)
+        except ValueError as exc:
+            self.talk_desc.setText(str(exc))
+            return
+        self._show_talk_button(label, spec, note=note)
 
     # ------------------------------------------------------ microphone test
     def _mic_test_row(self) -> QWidget:

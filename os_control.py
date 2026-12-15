@@ -543,6 +543,8 @@ def vk_for(name: str) -> int:
     key = normalize_key_name(name)
     if key in VK:
         return VK[key]
+    if key.startswith("vk") and key[2:].isdigit() and 0 < int(key[2:]) < 256:
+        return int(key[2:])                       # raw code from an unusual key (some push-to-talk devices)
     if len(name) == 1 and IS_WINDOWS:
         res = user32.VkKeyScanW(name)
         if res != -1:
@@ -829,6 +831,61 @@ def parse_hotkey(spec: str) -> tuple[frozenset[str], int]:
     return mods, vk_for(parts[-1])
 
 
+# ---- the talk trigger: a key combo, one dedicated key, a mouse button, or the mic's own switch
+MOUSE_TALK_BUTTONS = {"mouse4": 1, "mouse5": 2, "mousemiddle": 3}    # XBUTTON1, XBUTTON2, middle
+MIC_SWITCH = "micswitch"
+_TYPING_VKS = {0x08, 0x09, 0x0D, 0x1B, 0x20} | set(range(0x30, 0x3A)) | set(range(0x41, 0x5B))
+_MOD_ORDER = ("ctrl", "shift", "alt", "win")
+
+
+def parse_talk_binding(spec: str) -> tuple[str, frozenset[str], int]:
+    """("keys", mods, vk) | ("mouse", {}, button) | ("micswitch", {}, 0). Raises ValueError if unusable."""
+    key = normalize_key_name(spec)
+    if key == MIC_SWITCH:
+        return "micswitch", frozenset(), 0
+    if key in MOUSE_TALK_BUTTONS:
+        return "mouse", frozenset(), MOUSE_TALK_BUTTONS[key]
+    mods, vk = parse_hotkey(spec)
+    if not mods and vk in _TYPING_VKS:
+        raise ValueError(f"{spec!r} alone would stop you typing it - add Ctrl/Shift/Alt or pick another key")
+    return "keys", mods, vk
+
+
+def key_spec(mods: Iterable[str], vk: int) -> str:
+    """Canonical spec for a captured key, e.g. ("ctrl",), 0x20 -> "ctrl+space"; unknown codes -> "vk135"."""
+    names = {v: k for k, v in reversed(list(VK.items()))}        # first-listed name wins
+    preferred = {0x0D: "enter", 0x1B: "esc", 0x11: "ctrl", 0x12: "alt", 0x5B: "win", 0x2E: "delete",
+                 0x2D: "insert", 0x2C: "printscreen", 0x21: "pageup", 0x22: "pagedown"}
+    name = preferred.get(vk) or names.get(vk) or f"vk{vk}"
+    ordered = [m for m in _MOD_ORDER if m in set(mods)]
+    return "+".join([*ordered, name])
+
+
+_NICE = {"scrolllock": "Scroll Lock", "capslock": "Caps Lock", "numlock": "Num Lock", "printscreen": "Print Screen",
+         "pageup": "Page Up", "pagedown": "Page Down", "lctrl": "Left Ctrl", "rctrl": "Right Ctrl",
+         "lalt": "Left Alt", "ralt": "Right Alt", "lshift": "Left Shift", "rshift": "Right Shift",
+         "apps": "Menu key", "mediaplaypause": "Play/Pause"}
+
+
+def talk_binding_label(spec: str) -> str:
+    key = normalize_key_name(spec)
+    if key == MIC_SWITCH:
+        return "your microphone's push-to-talk switch"
+    labels = {"mouse4": "mouse button 4 (back)", "mouse5": "mouse button 5 (forward)",
+              "mousemiddle": "the middle mouse button"}
+    if key in labels:
+        return labels[key]
+    def nice(part: str) -> str:
+        p = normalize_key_name(part)
+        if p in _NICE:
+            return _NICE[p]
+        if p.startswith("vk") and p[2:].isdigit():
+            return f"key code {p[2:]}"
+        return p.upper() if len(p) <= 3 else p.capitalize()
+
+    return "+".join(nice(p) for p in spec.split("+") if p.strip())
+
+
 def _mods_down() -> frozenset[str]:
     def down(*vks: int) -> bool:
         return any(user32.GetAsyncKeyState(v) & 0x8000 for v in vks)
@@ -843,6 +900,10 @@ def _mods_down() -> frozenset[str]:
     if down(0x5B, 0x5C):
         held.add("win")
     return frozenset(held)
+
+
+# message -> (is_down, button); 0 = an X button, read from mouseData
+_MOUSE_TALK_MSGS = {0x0207: (True, 3), 0x0208: (False, 3), 0x020B: (True, 0), 0x020C: (False, 0)}
 
 
 class GlobalHotkeys:
@@ -865,8 +926,14 @@ class GlobalHotkeys:
         on_kill: Callable[[], None],
         on_confirm: Callable[[bool], None],
     ) -> None:
-        self._voice = parse_hotkey(voice_hotkey)
+        self._voice_kind, mods, code = parse_talk_binding(voice_hotkey)
+        self._voice = (mods, code if self._voice_kind == "keys" else -1)
+        self._voice_mouse = code if self._voice_kind == "mouse" else 0
         self._text = parse_hotkey(text_hotkey)
+        self._mouse_listener = None
+        self._swallow_mouse_up: set[int] = set()
+        self._capture: Callable[[str | None], None] | None = None
+        self._capture_mod = 0
         self._kill_window = kill_window_ms / 1000.0
         self._cb_voice_press = on_voice_press
         self._cb_voice_release = on_voice_release
@@ -889,6 +956,10 @@ class GlobalHotkeys:
         vk = int(data.vkCode)
         is_down = msg in (WM_KEYDOWN, WM_SYSKEYDOWN)
         is_up = msg in (WM_KEYUP, WM_SYSKEYUP)
+
+        if self._capture is not None and self._capture_key(vk, is_down, is_up):
+            self._suppress()
+            return False
 
         if is_up and vk in self._swallow_up:
             self._swallow_up.discard(vk)
@@ -932,6 +1003,103 @@ class GlobalHotkeys:
             self._esc_down = False
         return False  # we never need pynput's on_press/on_release callbacks
 
+    # ------------------------------------------------- talk button: capture & rebind
+    def _capture_key(self, vk: int, is_down: bool, is_up: bool) -> bool:
+        """Settings > Detect: report the next key. True = swallow this event."""
+        if is_down and vk == 0x1B and not self._capture_mod:
+            self._finish_capture(None)                        # Esc cancels
+            self._swallow_up.add(vk)
+            return True
+        if is_down and vk in _MODIFIER_VKS:
+            self._capture_mod = self._capture_mod or vk       # maybe a lone modifier (some pedals send one)
+            return False
+        if is_down:
+            self._finish_capture(key_spec(_mods_down(), vk))
+            self._swallow_up.add(vk)
+            return True
+        if is_up and vk == self._capture_mod:
+            self._finish_capture(key_spec((), vk))           # a modifier pressed and released on its own
+        return False
+
+    def _finish_capture(self, spec: str | None, sync: bool = True) -> None:
+        cb, self._capture, self._capture_mod = self._capture, None, 0
+        if cb is not None:
+            self._queue.put(lambda: cb(spec))
+        if sync:
+            self._queue.put(self._sync_mouse_hook)
+
+    def capture_next(self, callback: Callable[[str | None], None]) -> None:
+        """Report the next key, key combo or mouse button pressed (Esc or cancel_capture() -> None)."""
+        self._capture_mod = 0
+        self._capture = callback
+        self._sync_mouse_hook(force=True)
+
+    def cancel_capture(self) -> None:
+        if self._capture is not None:
+            self._finish_capture(None)
+
+    def set_voice_hotkey(self, spec: str) -> None:
+        """Rebind the talk trigger at once (no restart)."""
+        kind, mods, code = parse_talk_binding(spec)
+        if self._voice_active:
+            self._voice_active = False
+            self._queue.put(self._cb_voice_release)
+        self._voice_kind = kind
+        self._voice = (mods, code if kind == "keys" else -1)
+        self._voice_mouse = code if kind == "mouse" else 0
+        self._sync_mouse_hook()
+
+    @property
+    def voice_kind(self) -> str:
+        return self._voice_kind
+
+    # A low-level mouse hook only exists while a mouse button is the talk trigger (or during
+    # Detect): every mouse move passes through it, so it is never installed otherwise.
+    def _sync_mouse_hook(self, force: bool = False) -> None:
+        want = force or self._voice_kind == "mouse" or self._capture is not None
+        if want and self._mouse_listener is None and self._listener is not None:
+            from pynput import mouse  # noqa: PLC0415
+
+            self._mouse_listener = mouse.Listener(win32_event_filter=self._mouse_filter)
+            self._mouse_listener.daemon = True
+            self._mouse_listener.start()
+        elif not want and self._mouse_listener is not None:
+            self._mouse_listener.stop()
+            self._mouse_listener = None
+
+    def _mouse_filter(self, msg: int, data) -> bool:  # noqa: ANN001 - MSLLHOOKSTRUCT
+        if msg == 0x0200 or msg not in _MOUSE_TALK_MSGS:      # moves and other buttons: straight through
+            return False
+        if data.dwExtraInfo == SKYFALL_EXTRA_INFO:
+            return False
+        down, button = _MOUSE_TALK_MSGS[msg]
+        if button == 0:                                       # XBUTTON1 / XBUTTON2 from the high word
+            button = (int(data.mouseData) >> 16) & 0xFFFF
+        if down and self._capture is not None:
+            # Keep the hook until this button's release is swallowed too (sync happens there).
+            self._finish_capture({1: "mouse4", 2: "mouse5", 3: "mousemiddle"}.get(button), sync=False)
+            self._swallow_mouse_up.add(button)
+            self._suppress_mouse()
+            return False
+        if self._voice_kind == "mouse" and button == self._voice_mouse:
+            if down and not self._voice_active:
+                self._voice_active = True
+                self._queue.put(self._cb_voice_press)
+            elif not down and self._voice_active:
+                self._voice_active = False
+                self._queue.put(self._cb_voice_release)
+            self._suppress_mouse()                            # e.g. don't also go "Back" in the browser
+            return False
+        if not down and button in self._swallow_mouse_up:
+            self._swallow_mouse_up.discard(button)
+            self._queue.put(self._sync_mouse_hook)
+            self._suppress_mouse()
+        return False
+
+    def _suppress_mouse(self) -> None:
+        if self._mouse_listener is not None:
+            self._mouse_listener.suppress_event()
+
     def _register_esc(self) -> None:
         now = time.monotonic()
         if now - self._last_esc <= self._kill_window:
@@ -965,9 +1133,13 @@ class GlobalHotkeys:
         self._listener.daemon = True
         self._listener.start()
         self._listener.wait()
+        self._sync_mouse_hook()
         log.info("global hotkeys active")
 
     def stop(self) -> None:
+        if self._mouse_listener is not None:
+            self._mouse_listener.stop()
+            self._mouse_listener = None
         if self._listener is not None:
             self._listener.stop()
             self._listener = None
