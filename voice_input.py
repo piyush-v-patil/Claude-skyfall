@@ -142,9 +142,10 @@ def _resolve_input_device(name: str) -> int | None:
     return None
 
 
-CAPTION_EVERY_S = 0.5         # live captions: at most this often...
-CAPTION_DUTY = 2.0            # ...and idle at least this many times as long as each pass took (<= ~1/3 CPU)
-CAPTION_COMMIT_S = 4.5        # once the unsettled part is this long, lock in its older part
+CAPTION_EVERY_S = 0.25        # live captions: at most this often...
+CAPTION_DUTY = 1.0            # ...and idle at least as long as each pass took (<= ~half the CPU while talking)
+CAPTION_COMMIT_S = 3.5        # once the unsettled part is this long, lock in its older part, so each
+CAPTION_CUT_MIN_S = 2.0       # pass stays short; each locked-in piece keeps at least this much speech
 SWITCH_SILENCE_FLOOR = 4e-5   # about -88 dBFS: below any real mic's noise, above digital mute
 SWITCH_ARMED_S = 0.4          # this much digital silence first (a muted mic), so open mics never trigger
 SWITCH_RELEASE_S = 0.35       # silence this long after talking = the switch was released
@@ -593,7 +594,7 @@ class VoiceCommandListener:
             try:
                 if audio.size - chunk_start > CAPTION_COMMIT_S * sr:
                     # Lock in the older part at its quietest moment (between words), once.
-                    cut = quietest_point(audio, chunk_start + 2 * sr, audio.size - sr, sr)
+                    cut = quietest_point(audio, chunk_start + int(CAPTION_CUT_MIN_S * sr), audio.size - sr, sr)
                     piece = self.transcriber.transcribe(audio[chunk_start:cut], partial=True)
                     committed = f"{committed} {piece}".strip()
                     chunk_start = cut
