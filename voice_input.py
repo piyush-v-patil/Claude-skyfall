@@ -27,6 +27,7 @@ import numpy as np
 
 from audio_duck import AudioDucker
 from config import SkyfallConfig
+from echo_cancel import EchoCanceller
 from telemetry import Stopwatch
 
 log = logging.getLogger("skyfall.voice")
@@ -99,8 +100,10 @@ def _resolve_input_device(name: str) -> int | None:
 class AudioRecorder:
     """16 kHz mono float32 capture into a preallocated buffer + pre-roll ring."""
 
-    def __init__(self, cfg: SkyfallConfig, on_level: Callable[[float], None] | None = None) -> None:
+    def __init__(self, cfg: SkyfallConfig, on_level: Callable[[float], None] | None = None,
+                 echo: EchoCanceller | None = None) -> None:
         self.sr = cfg.AUDIO_SAMPLE_RATE
+        self.echo = echo
         self._max = cfg.AUDIO_MAX_SECONDS * self.sr
         self._buf = np.zeros(self._max, dtype=np.float32)
         self._n = 0
@@ -114,10 +117,16 @@ class AudioRecorder:
         self._device_name = cfg.AUDIO_INPUT_DEVICE
         self.error: str | None = None
 
-    def _callback(self, indata, frames, _time_info, status) -> None:  # noqa: ANN001 - sounddevice API
+    def _callback(self, indata, frames, time_info, status) -> None:  # noqa: ANN001 - sounddevice API
         if status and status.input_overflow:
             log.debug("audio input overflow")
         mono = indata[:, 0] if indata.ndim > 1 else indata
+        if self.echo is not None:
+            try:
+                capture_ms = max(0.0, (time_info.currentTime - time_info.inputBufferAdcTime) * 1000.0)
+            except Exception:  # noqa: BLE001 - some host APIs report no timing
+                capture_ms = 0.0
+            mono = self.echo.process(mono, capture_ms if capture_ms < 500 else 0.0)
         with self._lock:
             if self._recording:
                 take = min(frames, self._max - self._n)
@@ -192,6 +201,8 @@ class Transcriber:
         self.device = "unloaded"
         self.ready = threading.Event()
         self.error: str | None = None
+        self._gpu_lock = threading.RLock()   # held while decoding, so game mode can't unload mid-use
+        self._offloaded = False
 
     def load(self) -> None:
         _register_nvidia_dll_dirs()
@@ -223,6 +234,34 @@ class Transcriber:
                 self.error = str(exc)
         self.ready.set()
 
+    @property
+    def offloaded(self) -> bool:
+        return self._offloaded
+
+    def release_gpu(self) -> None:
+        """Move the speech model to system RAM (game mode). Reloads on the next use."""
+        with self._gpu_lock:
+            model = self._model
+            if model is None or not self.device.startswith("cuda") or self._offloaded:
+                return
+            try:
+                model.model.unload_model(to_cpu=True)
+                self._offloaded = True
+                log.info("speech model moved off the GPU")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("could not move the speech model off the GPU: %s", exc)
+
+    def restore_gpu(self) -> None:
+        with self._gpu_lock:
+            if not self._offloaded or self._model is None:
+                return
+            try:
+                self._model.model.load_model()
+                log.info("speech model back on the GPU")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("could not reload the speech model: %s", exc)
+            self._offloaded = False
+
     def _language(self, model_name: str) -> str | None:
         if model_name.endswith(".en"):
             return "en"
@@ -231,15 +270,17 @@ class Transcriber:
     def transcribe(self, audio: np.ndarray) -> str:
         if not self.ready.wait(timeout=60) or self._model is None:
             raise RuntimeError(f"speech model not available: {self.error}")
-        name = self.device.split(":", 1)[1].split("/", 1)[0]
-        segments, _info = self._model.transcribe(
-            audio, beam_size=1, best_of=1, language=self._language(name),
-            vad_filter=self.cfg.WHISPER_VAD,
-            vad_parameters={"threshold": 0.5, "min_silence_duration_ms": 400, "speech_pad_ms": 250},
-            condition_on_previous_text=False, without_timestamps=True, temperature=0.0)
-        kept = [s.text.strip() for s in segments
-                # Whisper's own "probably not speech" signal, e.g. music under the voice.
-                if not (getattr(s, "no_speech_prob", 0.0) > 0.6 and getattr(s, "avg_logprob", 0.0) < -0.8)]
+        with self._gpu_lock:
+            self.restore_gpu()      # no-op unless game mode moved it off the GPU
+            name = self.device.split(":", 1)[1].split("/", 1)[0]
+            segments, _info = self._model.transcribe(
+                audio, beam_size=1, best_of=1, language=self._language(name),
+                vad_filter=self.cfg.WHISPER_VAD,
+                vad_parameters={"threshold": 0.5, "min_silence_duration_ms": 400, "speech_pad_ms": 250},
+                condition_on_previous_text=False, without_timestamps=True, temperature=0.0)
+            kept = [s.text.strip() for s in segments
+                    # Whisper's own "probably not speech" signal, e.g. music under the voice.
+                    if not (getattr(s, "no_speech_prob", 0.0) > 0.6 and getattr(s, "avg_logprob", 0.0) < -0.8)]
         text = " ".join(kept).strip()
         return "" if is_hallucination(text) else text
 
@@ -259,8 +300,14 @@ class VoiceCommandListener:
         on_level: Callable[[float], None],
     ) -> None:
         self.cfg = cfg
-        self.recorder = AudioRecorder(cfg, on_level=on_level)
-        self.ducker = AudioDucker(cfg.AUDIO_DUCK_MODE, max_hold_s=cfg.AUDIO_MAX_SECONDS + 2)
+        self.echo: EchoCanceller | None = None
+        if cfg.ECHO_CANCEL:
+            echo = EchoCanceller(cfg.AUDIO_SAMPLE_RATE)
+            if echo.start():
+                self.echo = echo
+        self.recorder = AudioRecorder(cfg, on_level=on_level, echo=self.echo)
+        duck_mode = "mute" if cfg.AUDIO_DUCK_MODE == "auto" else cfg.AUDIO_DUCK_MODE
+        self.ducker = AudioDucker(duck_mode, max_hold_s=cfg.AUDIO_MAX_SECONDS + 2)
         self.transcriber = Transcriber(cfg)
         self._capture = speculative_capture
         self._on_command = on_command
@@ -277,8 +324,16 @@ class VoiceCommandListener:
 
     def stop(self) -> None:
         self.recorder.close()
+        if self.echo is not None:
+            self.echo.stop()
         self.ducker.close()
         self._pool.shutdown(wait=False, cancel_futures=True)
+
+    def _should_duck(self) -> bool:
+        if self.cfg.AUDIO_DUCK_MODE != "auto":
+            return True
+        # Automatic: echo cancellation handles speaker sound; mute only as a fallback.
+        return self.echo is None or not self.echo.active
 
     # ------------------------------------------------------------ hotkey side
     def on_press(self) -> None:
@@ -289,7 +344,10 @@ class VoiceCommandListener:
             return
         self._active = True
         self._pressed_at = time.perf_counter()
-        self.ducker.duck()          # quiet the speakers so they don't bleed into the mic
+        if self.transcriber.offloaded:
+            self._pool.submit(self.transcriber.restore_gpu)   # reload while the user is still talking
+        if self._should_duck():
+            self.ducker.duck()      # quiet the speakers so they don't bleed into the mic
         self.recorder.start()
         # t = 0 ms: grab the screen + UIA tree while the user is still talking.
         self._spec_future = self._pool.submit(self._capture)

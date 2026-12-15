@@ -351,9 +351,13 @@ class SettingsWindow(QWidget):
                              f"Hold {self._keys(cfg.HOTKEY_VOICE)} and speak. Off: type commands only.", True),
             self._combo_row("AUDIO_INPUT_DEVICE", "Microphone", "Which microphone Skyfall listens to.",
                             [("", "Windows default"), *((n, n) for n in self._microphones())]),
+            self._toggle_row("ECHO_CANCEL", "Echo cancellation",
+                             "Remove your PC's own sound from the microphone, so you can talk over "
+                             "videos and music.", True),
             self._combo_row("AUDIO_DUCK_MODE", "While you talk",
-                            "Quiet your PC's sound so speakers don't drown out your voice.",
-                            [("mute", "Mute PC sound"), ("lower", "Lower PC sound"), ("off", "Leave it")]),
+                            "Automatic mutes PC sound only if echo cancellation isn't available.",
+                            [("auto", "Automatic"), ("mute", "Mute PC sound"), ("lower", "Lower PC sound"),
+                             ("off", "Leave it")]),
             self._toggle_row("WHISPER_VAD", "Filter background sound",
                              "Ignore music, videos and noise around your voice.", True),
             self._toggle_row("CONFIRM_DESTRUCTIVE", "Ask before risky actions",
@@ -366,6 +370,9 @@ class SettingsWindow(QWidget):
         lay.addWidget(self._section("PERFORMANCE", [
             self._toggle_row("USE_GPU", "GPU acceleration",
                              f"Use your NVIDIA GPU for vision and speech. {gpu_note}", True, value=self._saved_gpu()),
+            self._toggle_row("GAME_MODE", "Game mode",
+                             "While a full-screen game or video is in front, hide Skyfall and free its GPU "
+                             "memory. Hotkeys keep working.", True),
         ]))
 
         # Appearance

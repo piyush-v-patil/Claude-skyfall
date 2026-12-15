@@ -30,6 +30,9 @@ class SkyfallConfig:
     USE_GPU: bool = True
     CUDA_DEVICE: str = "cuda:0"
     ENABLE_VOICE: bool = True
+    # While a full-screen game or video is in front: hide the overlay handle and move the
+    # speech model out of GPU memory (hotkeys keep working).
+    GAME_MODE: bool = True
 
     # -------------------------------------------------------------------- models
     FAST_MODEL: str = "claude-haiku-5-5"
@@ -56,8 +59,11 @@ class SkyfallConfig:
     AUDIO_MIN_MS: int = 250
     # Microphone name as Windows lists it ("" = the Windows default input device).
     AUDIO_INPUT_DEVICE: str = ""
-    # While the talk key is held: "mute" the speakers, "lower" them, or leave them ("off").
-    AUDIO_DUCK_MODE: str = "mute"
+    # Echo cancellation: subtract what the PC is playing (speaker loopback) from the microphone.
+    ECHO_CANCEL: bool = True
+    # While the talk key is held: "auto" mutes the speakers only if echo cancellation isn't
+    # running; "mute" / "lower" always do; "off" leaves them alone.
+    AUDIO_DUCK_MODE: str = "auto"
     # Silero voice-activity filter: drops music / background sound before Whisper sees it.
     WHISPER_VAD: bool = True
 
@@ -66,7 +72,7 @@ class SkyfallConfig:
     WEBP_QUALITY: int = 75
     WEBP_METHOD: int = 0
     CAPTURE_FPS: int = 30
-    CAPTURE_IDLE_FPS: int = 2
+    CAPTURE_IDLE_FPS: int = 0             # 0 = no capture while idle (keeps games smooth)
     # Mean absolute error (0..255 scale) under which two frames count as identical.
     SETTLE_DIFF_THRESHOLD: float = 1.5
     SETTLE_POLL_MS: int = 20
@@ -148,7 +154,7 @@ class SkyfallConfig:
         need(0 <= self.WEBP_QUALITY <= 100, "WEBP_QUALITY must be 0..100")
         need(0 <= self.WEBP_METHOD <= 6, "WEBP_METHOD must be 0..6")
         need(1 <= self.CAPTURE_FPS <= 240, "CAPTURE_FPS must be 1..240")
-        need(1 <= self.CAPTURE_IDLE_FPS <= self.CAPTURE_FPS, "CAPTURE_IDLE_FPS must be 1..CAPTURE_FPS")
+        need(0 <= self.CAPTURE_IDLE_FPS <= self.CAPTURE_FPS, "CAPTURE_IDLE_FPS must be 0..CAPTURE_FPS")
         need(self.SETTLE_DIFF_THRESHOLD > 0, "SETTLE_DIFF_THRESHOLD must be > 0")
         need(5 <= self.SETTLE_POLL_MS <= 500, "SETTLE_POLL_MS must be 5..500")
         need(self.SETTLE_STABLE_POLLS >= 1, "SETTLE_STABLE_POLLS must be >= 1")
@@ -163,7 +169,8 @@ class SkyfallConfig:
         need(self.MAX_TURNS >= 1 and self.MAX_TASK_SECONDS >= 5, "task limits too small")
         need(self.AUDIO_SAMPLE_RATE == 16000, "faster-whisper expects AUDIO_SAMPLE_RATE = 16000")
         need(self.KEEP_SESSIONS >= 1, "KEEP_SESSIONS must be >= 1")
-        need(self.AUDIO_DUCK_MODE in ("mute", "lower", "off"), "AUDIO_DUCK_MODE must be mute, lower or off")
+        need(self.AUDIO_DUCK_MODE in ("auto", "mute", "lower", "off"),
+             "AUDIO_DUCK_MODE must be auto, mute, lower or off")
         need(self.OVERLAY_POSITION in ("top_center", "bottom_center", "bottom_right"),
              "OVERLAY_POSITION must be top_center, bottom_center or bottom_right")
         need(self.HOTKEY_KILL.lower() in ("esc+esc", "escape+escape"), "HOTKEY_KILL only supports 'esc+esc'")

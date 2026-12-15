@@ -170,6 +170,7 @@ if IS_WINDOWS:
     user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+    user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
     user32.IsWindow.argtypes = (wintypes.HWND,)
     user32.IsIconic.argtypes = (wintypes.HWND,)
     user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
@@ -377,6 +378,36 @@ def cursor_pos() -> tuple[int, int]:
 def foreground_window() -> int:
     _require_windows()
     return int(user32.GetForegroundWindow() or 0)
+
+
+_SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE = 2, 3, 4
+
+
+def fullscreen_app_in_front(ignore: set[int] | None = None) -> bool:
+    """True while a full-screen game or video (exclusive or borderless) is the foreground window."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        state = ctypes.c_int(0)
+        if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) == 0 and state.value in (
+                QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE):
+            return True
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd or (ignore and int(hwnd) in ignore):
+            return False
+        cls = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(hwnd, cls, 64)
+        if cls.value in _SHELL_CLASSES:          # the desktop itself is "full screen"
+            return False
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return False
+        mon = _monitor_info(user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)).rcMonitor
+        return (rect.left <= mon.left and rect.top <= mon.top
+                and rect.right >= mon.right and rect.bottom >= mon.bottom)
+    except Exception:  # noqa: BLE001 - never let a probe break the app
+        return False
 
 
 def window_title(hwnd: int) -> str:

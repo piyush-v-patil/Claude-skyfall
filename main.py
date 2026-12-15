@@ -20,6 +20,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from concurrent.futures import Future
 from typing import Any
 
@@ -116,7 +117,7 @@ class SkyfallApp:
             on_open_logs=self.open_logs,
             confirm_flag=self.hotkeys.confirm_pending, idle_handle=cfg.OVERLAY_IDLE_HANDLE,
             hint=f"Hold {_key_label(cfg.HOTKEY_VOICE)} to talk  \u00b7  {_key_label(cfg.HOTKEY_TEXT)} to type",
-            on_settings=self.open_settings)
+            on_settings=self.open_settings, on_update=lambda: self.check_for_updates(interactive=True))
         self._settings_window: Any = None
         self.perception.ignore_hwnds.add(self.ui.window.hwnd)
 
@@ -132,6 +133,26 @@ class SkyfallApp:
 
         self.hotkeys.start()
         self._text_spec: Future | None = None
+
+        # A quiet update check shortly after start: the tray item says so if one is waiting.
+        self._update_notified = False
+        self._updating = False
+        timer = threading.Timer(20.0, lambda: self.check_for_updates(interactive=False))
+        timer.daemon = True          # never keeps a quitting Skyfall alive
+        timer.start()
+
+        # Game mode: watch for a full-screen game or video in front (cheap Win32 probe, 1 Hz).
+        self._game_mode = False
+        self._game_votes = 0
+        self._game_since = 0.0
+        self._gpu_released = False
+        if cfg.GAME_MODE:
+            from PySide6.QtCore import QTimer  # noqa: PLC0415
+
+            self._game_timer = QTimer()
+            self._game_timer.setInterval(1000)
+            self._game_timer.timeout.connect(self._poll_game_mode)
+            self._game_timer.start()
 
     # ------------------------------------------------------------ capture
     def _speculative_capture(self, hwnd: int | None = None) -> Any:
@@ -218,6 +239,101 @@ class SkyfallApp:
         self._task_thread.start()
         return True
 
+    # ------------------------------------------------------------ updates
+    def check_for_updates(self, interactive: bool) -> None:
+        """Check GitHub in the background; with ``interactive``, report and offer to install."""
+        if self._updating:
+            return
+
+        def _work() -> None:
+            import updater  # noqa: PLC0415
+
+            result = updater.check()
+            self.ui.call_soon(lambda: self._update_checked(result, interactive))
+
+        threading.Thread(target=_work, name="update-check", daemon=True).start()
+
+    def _update_checked(self, result: Any, interactive: bool) -> None:
+        self.ui.mark_update_available(result.available)
+        if not interactive:
+            if result.available and not self._update_notified:
+                self._update_notified = True
+                self.ui.tray.showMessage("Claude-Skyfall", "An update is available. Right-click the tray "
+                                         "icon and choose Update available to install it.")
+            return
+        from PySide6.QtWidgets import QMessageBox  # noqa: PLC0415
+
+        from settings_window import STYLE  # noqa: PLC0415
+
+        box = QMessageBox()
+        box.setWindowTitle("Claude-Skyfall updates")
+        box.setWindowIcon(self.ui.tray.icon())
+        box.setStyleSheet(STYLE + "QMessageBox QLabel { min-width: 340px; padding: 4px 2px; }")
+        box.setText(result.summary)
+        if result.error or not result.available:
+            if result.error:
+                box.setInformativeText("You can still update by running the install command again.")
+            box.setStandardButtons(QMessageBox.StandardButton.Ok)
+            box.exec()
+            return
+        if self._busy.locked():
+            box.setInformativeText("Finish or stop the current task first, then update.")
+            box.setStandardButtons(QMessageBox.StandardButton.Ok)
+            box.exec()
+            return
+        box.setInformativeText("Skyfall will close, update in a small window, and open again when it is done. "
+                               "Your settings and sign-in are kept.")
+        update_btn = box.addButton("Update now", QMessageBox.ButtonRole.AcceptRole)
+        update_btn.setProperty("kind", "primary")
+        update_btn.style().unpolish(update_btn)
+        update_btn.style().polish(update_btn)
+        box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(update_btn)
+        box.exec()
+        if box.clickedButton() is not update_btn:
+            return
+        import updater  # noqa: PLC0415
+
+        try:
+            updater.start_update(os.getpid())
+        except Exception as exc:  # noqa: BLE001
+            self.log.warning("could not start the updater: %s", exc)
+            QMessageBox.warning(None, "Claude-Skyfall", f"Couldn't start the update: {exc}")
+            return
+        self._updating = True
+        self.log.info("updating: quitting so the installer can replace files")
+        self.app.quit()
+
+    # ---------------------------------------------------------- game mode
+    def _poll_game_mode(self) -> None:
+        ignore = {self.ui.window.hwnd}
+        if self._settings_window is not None:
+            ignore.add(int(self._settings_window.winId()))
+        # A running task may open full-screen windows itself: that is not a game.
+        full = not self._busy.locked() and osc.fullscreen_app_in_front(ignore)
+        self._game_votes = max(-2, min(2, self._game_votes + (1 if full else -1)))
+        if not self._game_mode and self._game_votes >= 2:
+            self._game_mode, self._game_since = True, time.monotonic()
+            self.log.info("game mode on: a full-screen app is in front")
+            self.ui.window.set_suppressed(True)
+        elif self._game_mode and self._game_votes <= -2:
+            self._game_mode = False
+            self.log.info("game mode off")
+            self.ui.window.set_suppressed(False)
+            if self._gpu_released:
+                self._gpu_released = False
+                if self.voice is not None:
+                    threading.Thread(target=self.voice.transcriber.restore_gpu, name="gpu-restore",
+                                     daemon=True).start()
+        elif self._game_mode and not self._gpu_released and time.monotonic() - self._game_since > GAME_GPU_RELEASE_S:
+            # Still gaming after a while: give the game our GPU memory.
+            self._gpu_released = True
+            def _release() -> None:
+                if self.voice is not None:
+                    self.voice.transcriber.release_gpu()
+                self.perception.trim_gpu()
+            threading.Thread(target=_release, name="gpu-release", daemon=True).start()
+
     # ------------------------------------------------------------ shutdown
     def open_settings(self) -> None:
         from settings_window import SettingsWindow  # noqa: PLC0415 - only when asked for
@@ -255,6 +371,9 @@ class SkyfallApp:
         self.perception.stop()
         self.agent.close()
         self.session.close()
+
+
+GAME_GPU_RELEASE_S = 20.0   # full-screen this long -> move the speech model to system RAM
 
 
 def _key_label(hotkey: str) -> str:

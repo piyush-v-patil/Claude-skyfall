@@ -42,7 +42,8 @@ PACKAGES: list[tuple[str, str, bool]] = [
 ]
 
 PROJECT_MODULES = ["config", "telemetry", "os_control", "perception", "voice_input", "agent", "overlay",
-                   "user_settings", "settings_window", "audio_duck"]
+                   "user_settings", "settings_window", "audio_duck",
+                   "echo_cancel", "updater"]
 
 
 class Report:
@@ -118,6 +119,22 @@ def check_microphone() -> str:
     return str(dev["name"])
 
 
+def check_echo_cancel() -> str:
+    import numpy as np  # noqa: PLC0415
+
+    from echo_cancel import EchoCanceller  # noqa: PLC0415
+
+    ec = EchoCanceller(16000)
+    if not ec.start(loopback=False):
+        raise RuntimeError(ec.error or "unavailable")
+    ec.push_reference(np.zeros(320, dtype=np.float32))
+    ec.process(np.zeros(320, dtype=np.float32))
+    if IS_WINDOWS:
+        import soundcard  # noqa: F401, PLC0415
+
+    return "WebRTC AEC3" + (" + speaker loopback" if IS_WINDOWS else "")
+
+
 def download_models(cpu: bool) -> Callable[[], str]:
     def _check() -> str:
         from config import load_config  # noqa: PLC0415
@@ -156,6 +173,7 @@ def main() -> int:
         if IS_WINDOWS:
             r.run("monitors", check_monitors)
         r.run("microphone", check_microphone, required=False)
+        r.run("echo cancellation", check_echo_cancel, required=False)
         if args.download_models:
             r.run("speech model", download_models(args.cpu), required=False)
 

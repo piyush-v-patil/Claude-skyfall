@@ -32,7 +32,18 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from PySide6.QtCore import QEasingCurve, QObject, QPointF, QRectF, Qt, QTimer, QVariantAnimation, Signal, Slot
+from PySide6.QtCore import (
+    QAbstractAnimation,
+    QEasingCurve,
+    QObject,
+    QPointF,
+    QRectF,
+    Qt,
+    QTimer,
+    QVariantAnimation,
+    Signal,
+    Slot,
+)
 from PySide6.QtGui import (
     QAction,
     QBrush,
@@ -154,6 +165,7 @@ class OverlayWindow(QWidget):
         self.bars = [0.0] * N_BARS        # smoothed bar heights, 0..1
         self.level = 0.0
         self.phase = 0.0
+        self.suppressed = False   # game mode: no resting handle over a full-screen game
         self.hover = False
         self._t0 = time.perf_counter()
         self._prev_fg = 0
@@ -366,7 +378,10 @@ class OverlayWindow(QWidget):
             self._hide_confirm()
             self.headline = self.subline = ""
             self.steps = []
-            if self.idle_handle:
+            if self.suppressed:
+                self._ticker.stop()
+                self.hide()
+            elif self.idle_handle:
                 if not self.isVisible():
                     self._place_on_active_screen()
                     self.show()
@@ -442,6 +457,14 @@ class OverlayWindow(QWidget):
         if self.last_result is not None:
             state, text = self.last_result
             self.set_state(state, {"message": text})
+
+    def set_suppressed(self, on: bool) -> None:
+        """Game mode: hide the resting handle while a full-screen app is in front."""
+        if on == self.suppressed:
+            return
+        self.suppressed = on
+        if self.state == "idle":
+            self.set_state("idle", {})
 
     def _after_fade(self) -> None:
         if self.state == "idle" and not self.idle_handle and self.windowOpacity() <= 0.02:
@@ -587,6 +610,9 @@ class OverlayWindow(QWidget):
         if self.state != "listening":
             self.level *= 0.85
         self.update()
+        if self.state == "idle" and self._fade.state() != QAbstractAnimation.State.Running:
+            # The resting handle is static: stop repainting (hover repaints on its own).
+            self._ticker.stop()
 
     def _step_bars(self) -> None:
         """Ease each waveform bar toward its target so the motion stays smooth at 60 fps."""
@@ -889,14 +915,17 @@ class OverlayController(QObject):
     _sig_level = Signal(float)
     _sig_confirm = Signal(str, str)
     _sig_command_bar = Signal(int)
+    _sig_call = Signal(object)          # run a callable on the UI thread
 
     def __init__(self, accent: str, position: str, autohide_s: float,
                  on_command: Callable[[str], None], on_stop: Callable[[], None],
                  on_quit: Callable[[], None], on_open_logs: Callable[[], None],
                  confirm_flag: threading.Event | None = None,
                  idle_handle: bool = True, hint: str = "",
-                 on_settings: Callable[[], None] | None = None) -> None:
+                 on_settings: Callable[[], None] | None = None,
+                 on_update: Callable[[], None] | None = None) -> None:
         super().__init__()
+        self._sig_call.connect(lambda fn: fn())
         self.window = OverlayWindow(accent, position, autohide_s, idle_handle=idle_handle, hint=hint)
         self._on_command = on_command
         self._confirm_event: threading.Event | None = None
@@ -937,6 +966,11 @@ class OverlayController(QObject):
             # A plain left click on the tray icon opens Settings too.
             self.tray.activated.connect(
                 lambda reason: on_settings() if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
+        self.act_update: QAction | None = None
+        if on_update is not None:
+            self.act_update = QAction("Check for updates...", menu)
+            self.act_update.triggered.connect(on_update)
+            menu.addAction(self.act_update)
         menu.addAction(act_logs)
         menu.addAction(act_quit)
         self._menu = menu
@@ -944,6 +978,14 @@ class OverlayController(QObject):
         self.tray.show()
         if idle_handle:
             self.window.set_state("idle", {})
+
+    def call_soon(self, fn: Callable[[], None]) -> None:
+        """Run ``fn`` on the UI thread (safe from any thread)."""
+        self._sig_call.emit(fn)
+
+    def mark_update_available(self, available: bool) -> None:
+        if self.act_update is not None:
+            self.act_update.setText("Update available - install..." if available else "Check for updates...")
 
     # ------------------------------------------------------- AgentUI protocol
     def state(self, name: str, info: dict[str, Any]) -> None:

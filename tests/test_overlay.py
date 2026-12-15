@@ -68,3 +68,32 @@ def test_click_copies_and_last_result_is_kept(win: ov.OverlayWindow) -> None:
     win.set_state("idle", {})
     win.show_last_result()
     assert (win.state, win.headline) == ("done", LONG)
+
+
+@pytest.fixture
+def window() -> ov.OverlayWindow:
+    _app = QApplication.instance() or QApplication([])
+    w = ov.OverlayWindow("#FF8A4C", "bottom_center", 4.0, idle_handle=True)
+    yield w
+    w.close()
+
+
+def test_idle_handle_stops_repainting(window: ov.OverlayWindow) -> None:
+    window.set_state("done", {"message": "ok"})
+    assert window._ticker.isActive()
+    window.set_state("idle", {})
+    window._fade.stop()
+    window._tick()
+    assert not window._ticker.isActive()
+
+
+def test_game_mode_hides_and_restores_the_handle(window: ov.OverlayWindow) -> None:
+    window.set_state("idle", {})
+    window.set_suppressed(True)
+    assert not window.isVisible()
+    window.set_state("listening", {})        # talking during a game still shows the capsule
+    assert window.isVisible()
+    window.set_state("idle", {})
+    assert not window.isVisible()
+    window.set_suppressed(False)
+    assert window.isVisible()

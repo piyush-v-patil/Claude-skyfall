@@ -3,7 +3,7 @@ and a bounded Windows UI Automation tree walk.
 
 Pipeline for one observation (all in native, physical virtual-desktop pixels)::
 
-    FrameGrabber (thread, dxcam -> mss fallback, 30 FPS active / 2 FPS idle)
+    FrameGrabber (thread, dxcam -> mss fallback, 30 FPS while a task or voice command runs; off when idle)
         │  ring buffer of CapturedFrame(seq, t_ms, rgb, monitor)
         ▼
     wait_for_settle()   MAE on strided frames every 20 ms (CUDA or NumPy int16)
@@ -131,6 +131,12 @@ class TorchOps:
         self.diff(dummy, dummy)
         self.downscale(dummy, (192, 108))
 
+    def trim(self) -> None:
+        """Give cached GPU and pinned memory back (game mode)."""
+        with self._lock:
+            self._pinned.clear()
+            self.torch.cuda.empty_cache()
+
     def _upload(self, arr: np.ndarray):  # noqa: ANN202 - torch.Tensor
         torch = self.torch
         arr = np.ascontiguousarray(arr)
@@ -194,6 +200,9 @@ class CapturedFrame:
     backend: str
 
 
+IDLE_RELEASE_S = 10.0   # release DXGI duplication after this long without a task
+
+
 class FrameGrabber:
     """Background capture thread with a small ring buffer.
 
@@ -217,6 +226,7 @@ class FrameGrabber:
         self._cameras: dict[str, Any] = {}       # monitor device name -> DXCamera
         self._dx_failed_until = 0.0
         self._dx_available = True
+        self._wake = threading.Event()
         self.backend = "none"
 
     # ---------------------------------------------------------------- control
@@ -244,7 +254,12 @@ class FrameGrabber:
 
     def acquire_active(self) -> None:
         with self._active_lock:
+            if self._active_refs == 0 and self.cfg.CAPTURE_IDLE_FPS == 0:
+                # Frames left over from the last task may be minutes old: never serve them.
+                with self._cond:
+                    self._buf.clear()
             self._active_refs += 1
+        self._wake.set()
 
     def release_active(self) -> None:
         with self._active_lock:
@@ -317,7 +332,26 @@ class FrameGrabber:
     def _run(self) -> None:
         mss_inst = None
         last_frame_for: dict[str, np.ndarray] = {}
+        idle_since: float | None = None
         while not self._stop.is_set():
+            if not self.active and self.cfg.CAPTURE_IDLE_FPS == 0:
+                # Idle: capture nothing, and after a while hand the desktop-duplication
+                # handles back so full-screen games keep their fast presentation path.
+                now = time.monotonic()
+                idle_since = idle_since or now
+                if (self._cameras or mss_inst is not None) and now - idle_since > IDLE_RELEASE_S:
+                    for cam in self._cameras.values():
+                        try:
+                            cam.release()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    self._cameras.clear()
+                    mss_inst = None
+                    last_frame_for.clear()
+                self._wake.wait(0.5)
+                self._wake.clear()
+                continue
+            idle_since = None
             tick = time.perf_counter()
             with self._monitor_lock:
                 monitor = self._monitor
@@ -687,6 +721,14 @@ class Perception:
         self.grabber.stop()
         self.uia.shutdown()
 
+    def trim_gpu(self) -> None:
+        trim = getattr(self.ops, "trim", None)
+        if trim is not None:
+            try:
+                trim()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("GPU trim failed: %s", exc)
+
     # ------------------------------------------------------------- helpers
     def target_window(self) -> int:
         """Foreground window, skipping our own overlay (and remembering the last real one)."""
@@ -786,7 +828,8 @@ class Perception:
                                                baseline.monitor, baseline.capture_backend)
                 frame, settled = self.wait_for_settle(monitor, settle_from_ms, base_frame, should_abort)
             else:
-                frame = self.grabber.latest_for(monitor, 0.6)
+                # Capture is off while idle, so the first frame can take a moment (DXGI start-up).
+                frame = self.grabber.latest_for(monitor, 1.5)
             settle_ms = sw_settle.ms
             if frame is None:
                 raise RuntimeError("no screen frame available (capture backend down?)")

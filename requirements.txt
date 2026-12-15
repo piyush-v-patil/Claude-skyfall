@@ -60,6 +60,9 @@ sounddevice>=0.4.7
 faster-whisper>=1.1.0
 nvidia-cublas-cu12>=12.8.0 ; platform_system == "Windows"
 nvidia-cudnn-cu12>=9.1.0 ; platform_system == "Windows"
+# Echo cancellation: WebRTC AEC3 (livekit) + Windows speaker loopback capture (soundcard)
+livekit>=1.0.0
+soundcard>=0.4.3 ; platform_system == "Windows"
 
 # --- Validation, terminal HUD, overlay ------------------------------------------
 pydantic>=2.7.0

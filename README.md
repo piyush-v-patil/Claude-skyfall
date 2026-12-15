@@ -39,7 +39,8 @@ irm https://raw.githubusercontent.com/piyush-v-patil/claude-skyfall/main/get.ps1
 ```
 
 This downloads Skyfall to `%LOCALAPPDATA%\Programs\Claude-Skyfall` and runs the installer described below.
-Run the same line again later to update; your `.venv` and logs are kept. To pass installer options, use this form:
+To update, right-click the tray icon and choose **Check for updates...** (it reads **Update available** when there
+is one), or run the same line again. Your `.venv`, settings and logs are kept. To pass installer options, use this form:
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/piyush-v-patil/claude-skyfall/main/get.ps1))) -Cpu -Yes
@@ -85,10 +86,12 @@ arguments on to `main.py`.
 | Claude account | Shows whether Skyfall is connected and lets you sign in again or switch to an API key. |
 | Voice input | Hold-to-talk on or off. Off: type commands only. |
 | Microphone | Which microphone to listen to. **Windows default** follows your sound settings. |
-| While you talk | What happens to PC sound while you hold the talk key: **Mute PC sound** (default), **Lower PC sound** or **Leave it**. Sound comes back when you let go. |
+| Echo cancellation | Removes your PC's own sound from the microphone, so you can talk over videos, music and calls. Skyfall listens to the speaker mix (Windows loopback) and subtracts it with the WebRTC echo canceller. Nothing is recorded or sent anywhere. |
+| While you talk | What happens to PC sound while you hold the talk key. **Automatic** (default) mutes it only when echo cancellation is not running; **Mute PC sound**, **Lower PC sound** or **Leave it** always apply. Sound comes back when you let go. |
 | Filter background sound | Ignores music, videos and other non-speech audio the microphone picks up. |
 | Ask before risky actions | Confirmation card before deletes, closing unsaved windows and similar actions. |
 | GPU acceleration | Use the NVIDIA GPU for vision and speech. Shows which GPU is active, or that Skyfall fell back to the CPU. |
+| Game mode | While a full-screen game or video is in front, the resting handle is hidden, and after 20 seconds the speech model moves from GPU memory to system memory. Hotkeys keep working; the model returns while you speak. |
 | Position, Resting handle | Where the capsule appears, and the slim handle that waits at the screen edge (hover for the hotkeys, click to type). |
 | Steps / Time per task | Limits for a single task. |
 | Start with Windows | Launch Skyfall in the background when you sign in to Windows. |
@@ -174,11 +177,13 @@ and reports it instead of failing silently.
 |---|---|
 | `config.py` | Frozen, validated `SkyfallConfig`; GPU auto-detection including the sm_120 wheel check; `SKYFALL_*` env overrides. |
 | `os_control.py` | Per-Monitor-V2 DPI awareness at import; 64-bit `SendInput` structs; virtual-desktop absolute coordinates (negative-coordinate monitors); window and focus helpers; the low-level keyboard hook for hotkeys and the Esc-Esc kill switch. |
-| `perception.py` | dxcam capture thread (30 FPS while active, 2 FPS idle) with mss fallback during UAC / Ctrl+Alt+Del; motion settlement; CUDA (`F.interpolate`, pinned memory) or NumPy / Pillow resize; WebP encode; bounded UI Automation walk. |
+| `perception.py` | dxcam capture thread (30 FPS while a task or voice command runs, off while idle) with mss fallback during UAC / Ctrl+Alt+Del; motion settlement; CUDA (`F.interpolate`, pinned memory) or NumPy / Pillow resize; WebP encode; bounded UI Automation walk. |
 | `voice_input.py` | Always-open 16 kHz mic stream with pre-roll; hold-to-talk; speculative capture at t=0; faster-whisper with automatic GPU-to-CPU fallback. |
 | `agent.py` | HTTP/2 client; prompt caching; rolling image pruning; Haiku/Sonnet routing; pydantic-validated action batches; UIA-first target resolution; confirmation of destructive actions. |
 | `overlay.py` | PySide6 capsule overlay: resting handle, voice-reactive waveform, action card, confirmations. Never takes focus and is excluded from screen capture. Includes the tray icon. |
 | `settings_window.py` | Tray **Settings** window and the **Connect to Claude** sign-in dialog. |
+| `echo_cancel.py` | Echo cancellation: speaker loopback capture plus the WebRTC echo canceller, applied to every microphone block. |
+| `updater.py` | Tray update check (compares the installed commit with GitHub) and the in-place update. |
 | `audio_duck.py` | Mutes or lowers PC sound while you hold the talk key, and always puts it back (even after a crash). |
 | `user_settings.py` | `settings.json`, start-with-Windows, and the sign-in helpers (finds or downloads the Anthropic CLI, runs the browser sign-in with no console). |
 | `skyfall.pyw` | Console-less launcher used by the shortcut (`pythonw.exe`); output goes to `logs/console.log`. |
@@ -279,5 +284,6 @@ These tests run on any OS. They cover:
 | `Not signed in` | Open Skyfall from its shortcut and it will offer to sign you in, or run `install.bat -SignIn`. |
 | Windows shows a security warning when you open `install.bat` | Files from a downloaded ZIP are marked as coming from the internet. Choose **Run**, or right-click the ZIP, choose **Properties**, tick **Unblock**, then extract it again. The installer unblocks the extracted files itself. |
 | Installer says Python is missing and `winget` is unavailable | Install Python 3.12 from python.org and tick **Add python.exe to PATH**, then run `install.bat` again. |
-| Voice commands are missed or garbled while the PC is playing sound | Keep **While you talk** on **Mute PC sound** and **Filter background sound** on in Settings. Headphones stop the problem completely. If your PC is still quiet after using Skyfall, open Skyfall again: it restores the sound level it changed. |
+| Voice commands are missed or garbled while the PC is playing sound | Turn on **Echo cancellation** and **Filter background sound** in Settings. If it is still unreliable at high volume, set **While you talk** to **Mute PC sound**. Headphones stop the problem completely. If your PC is still quiet after using Skyfall, open Skyfall again: it restores the sound level it changed. |
+| Games stutter while Skyfall is running | Update Skyfall: since this version it no longer captures the screen or repaints while idle. Keep **Game mode** on. If a game still stutters, turn off **Resting handle**. |
 | Installed on CPU, then got a GPU or a newer NVIDIA driver | Run `install.bat` again. It detects the GPU and switches the shortcut to the GPU pipeline. |

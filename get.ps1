@@ -43,6 +43,15 @@ if (Test-Path (Join-Path $skyHome '.git')) {
     git -C $skyHome pull --ff-only
     if ($LASTEXITCODE -ne 0) { throw "git pull failed in $skyHome - resolve it, then run this again." }
 } else {
+    # Pin the exact commit, so the tray's "Check for updates" knows what is installed.
+    $skySha = $null
+    try {
+        $skySha = (Invoke-RestMethod -UseBasicParsing -Headers @{ Accept = 'application/vnd.github.sha' } `
+            -Uri "https://api.github.com/repos/$skyRepo/commits/$skyBranch").ToString().Trim()
+        if ($skySha -notmatch '^[0-9a-f]{40}$') { $skySha = $null }
+    } catch { $skySha = $null }
+    if ($skySha) { $skyZipUrl = "https://github.com/$skyRepo/archive/$skySha.zip" }
+
     $skyTemp = Join-Path ([IO.Path]::GetTempPath()) ('skyfall-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $skyTemp | Out-Null
     try {
@@ -59,6 +68,9 @@ if (Test-Path (Join-Path $skyHome '.git')) {
         New-Item -ItemType Directory -Path $skyHome -Force | Out-Null
         # Copy over the top: .venv, logs and the user's settings in the install folder are kept.
         Copy-Item -Path (Join-Path $skySource.FullName '*') -Destination $skyHome -Recurse -Force
+        $skyVersion = Join-Path $skyHome 'version.txt'
+        if ($skySha) { Set-Content -Path $skyVersion -Value $skySha -Encoding ASCII }
+        else { Remove-Item -Path $skyVersion -Force -ErrorAction SilentlyContinue }
         Write-Host '   Files ready.' -ForegroundColor Green
     } finally {
         Remove-Item -Path $skyTemp -Recurse -Force -ErrorAction SilentlyContinue
