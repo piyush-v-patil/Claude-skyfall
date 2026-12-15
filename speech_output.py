@@ -4,15 +4,21 @@ The model (92 MB) and voices (28 MB) are downloaded once into ``models/kokoro`` 
 the app and checked against pinned SHA-256 hashes. Speech is synthesised one sentence
 at a time on one thread and played on another, so the first words start quickly, and
 ``stop()`` silences it at once (the talk key, Esc Esc and a new task all call it).
+
+All of one reply plays through a single audio stream, opened with a moment of silence:
+opening a stream per sentence left a gap after every full stop, and a waking output
+device (Bluetooth headphones, HDMI) swallowed the start of each sentence.
 """
 
 from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import queue
 import re
 import threading
+import time
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -40,6 +46,9 @@ VOICES = [
 ]
 SAMPLE_RATE = 24000
 MAX_SPOKEN_CHARS = 420         # longer results: read the start, the rest stays on screen
+LEAD_IN_S = 0.2                # silence written first, so a waking output device doesn't eat the first word
+KEEP_OPEN_S = 1.5              # the stream stays open this long after the last sentence
+FIRST_PIECE_CHARS = 60         # a longer first sentence is split at a comma, so speech starts sooner
 
 
 # ----------------------------------------------------------------- download
@@ -100,7 +109,14 @@ def speakable(text: str, limit: int = MAX_SPOKEN_CHARS) -> str:
 def sentences(text: str) -> list[str]:
     """Split for streaming; very short pieces are merged so the voice doesn't sound clipped."""
     out: list[str] = []
-    for raw in _SENTENCE.split(text):
+    raw_parts = _SENTENCE.split(text)
+    if raw_parts and len(raw_parts[0]) > FIRST_PIECE_CHARS:
+        # Speech starts once the first piece is synthesised: make it a short clause when there is one.
+        first = raw_parts[0]
+        cut = first.find(", ", 20, FIRST_PIECE_CHARS + 20)
+        if cut > 0:
+            raw_parts[:1] = [first[:cut + 1], first[cut + 2:]]
+    for raw in raw_parts:
         part = raw.strip()
         if not part:
             continue
@@ -140,6 +156,28 @@ def chime(kind: str) -> np.ndarray:
         out[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
         _chime_cache[kind] = out.astype(np.float32)
     return _chime_cache[kind]
+
+
+def load_kokoro(folder: Path) -> object:
+    """Kokoro on the CPU, always. It is ~4x faster than real time there; on a GPU the int8 model
+    falls back op by op and every new sentence length triggers a slow cuDNN search, which left long
+    pauses between sentences (and it would compete with games for the GPU)."""
+    from kokoro_onnx import Kokoro  # noqa: PLC0415 - heavy import
+
+    model, voices = str(folder / "kokoro-v1.0.int8.onnx"), str(folder / "voices-v1.0.bin")
+    if hasattr(Kokoro, "from_session"):
+        import onnxruntime as ort  # noqa: PLC0415
+
+        return Kokoro.from_session(ort.InferenceSession(model, providers=["CPUExecutionProvider"]), voices)
+    previous = os.environ.get("ONNX_PROVIDER")
+    os.environ["ONNX_PROVIDER"] = "CPUExecutionProvider"        # older kokoro-onnx reads this
+    try:
+        return Kokoro(model, voices)
+    finally:
+        if previous is None:
+            os.environ.pop("ONNX_PROVIDER", None)
+        else:
+            os.environ["ONNX_PROVIDER"] = previous
 
 
 # --------------------------------------------------------------- speaker
@@ -202,10 +240,8 @@ class Speaker:
         with self._load_lock:
             if self._kokoro is None:
                 try:
-                    from kokoro_onnx import Kokoro  # noqa: PLC0415 - heavy import
-
                     folder = ensure_models(log.info)
-                    self._kokoro = Kokoro(str(folder / "kokoro-v1.0.int8.onnx"), str(folder / "voices-v1.0.bin"))
+                    self._kokoro = load_kokoro(folder)
                     self.error = None
                     log.info("voice ready (Kokoro)")
                 except Exception as exc:  # noqa: BLE001 - offline, missing package, bad download
@@ -235,19 +271,52 @@ class Speaker:
     def _play_loop(self) -> None:
         import sounddevice as sd  # noqa: PLC0415
 
+        out = None
+        out_gen = -1
+        last = 0.0
+
+        def close(now: bool) -> None:
+            nonlocal out
+            if out is None:
+                return
+            try:
+                if now:
+                    out.abort()               # stop(): drop what is still buffered
+                else:
+                    out.stop()                # let the last words finish
+                out.close()
+            except Exception:  # noqa: BLE001
+                pass
+            out = None
+
         while not self._closing:
-            gen, samples = self._audio.get()
+            try:
+                gen, samples = self._audio.get(timeout=0.25)
+            except queue.Empty:
+                if out is not None and (out_gen != self._gen or time.monotonic() - last > KEEP_OPEN_S):
+                    close(out_gen != self._gen)
+                continue
             if samples is None or gen != self._gen:
                 continue
             self._stopped.clear()
             try:
-                with sd.OutputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32") as out:
-                    block = SAMPLE_RATE // 10                       # 100 ms: stop() is near-instant
-                    for i in range(0, len(samples), block):
-                        if gen != self._gen:
-                            break
-                        out.write(samples[i:i + block].reshape(-1, 1))
+                if out is not None and out_gen != gen:
+                    close(True)
+                if out is None:
+                    out = sd.OutputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32")
+                    out.start()
+                    out_gen = gen
+                    out.write(np.zeros((int(SAMPLE_RATE * LEAD_IN_S), 1), np.float32))
+                block = SAMPLE_RATE // 10                           # 100 ms: stop() is near-instant
+                for i in range(0, len(samples), block):
+                    if gen != self._gen:
+                        close(True)
+                        break
+                    out.write(samples[i:i + block].reshape(-1, 1))
+                last = time.monotonic()
             except Exception as exc:  # noqa: BLE001 - no output device
                 log.warning("could not play speech: %s", exc)
+                close(True)
             if self._audio.empty() and self._texts.empty():
                 self._stopped.set()
+        close(True)

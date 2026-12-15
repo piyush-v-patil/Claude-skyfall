@@ -42,16 +42,16 @@ def test_pinned_model_files() -> None:
 @pytest.fixture
 def speaker(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN201
     played: list[int] = []
+    opened: list[int] = []
 
     class Stream:
         def __init__(self, **_kw: object) -> None:
-            pass
+            opened.append(1)
 
-        def __enter__(self) -> Stream:
-            return self
-
-        def __exit__(self, *_a: object) -> None:
-            pass
+        def start(self) -> None: ...
+        def stop(self) -> None: ...
+        def abort(self) -> None: ...
+        def close(self) -> None: ...
 
         def write(self, block: np.ndarray) -> None:
             played.append(len(block))
@@ -67,6 +67,7 @@ def speaker(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN201
 
     sp = so.Speaker(True, "af_heart", 1.0)
     monkeypatch.setattr(sp, "_ensure_loaded", FakeKokoro)
+    sp.opened = opened
     yield sp, spoken, played
     sp.close()
 
@@ -185,3 +186,33 @@ def test_chime_plays_before_the_recap(speaker) -> None:  # noqa: ANN001
     sp.say("Done.", sound="done")
     time.sleep(0.2)
     assert played == []                                            # both off: silence
+
+
+def test_one_reply_plays_through_one_stream_with_a_lead_in(speaker) -> None:  # noqa: ANN001
+    sp, spoken, played = speaker
+    sp.say("Done. I opened Notepad. Then I typed your note and saved it as notes dot txt.", sound="done")
+    _wait(lambda: len(spoken) == 3 and not sp.speaking and sp._audio.empty())
+    assert len(sp.opened) == 1                                 # no reopening (and no gap) per sentence
+    assert played[0] == int(so.SAMPLE_RATE * so.LEAD_IN_S)     # silence first: the device wakes up on it
+
+
+def test_a_long_first_sentence_starts_with_a_short_clause() -> None:
+    parts = so.sentences("It's 24 degrees and sunny in Pune right now, with a light breeze from the west. "
+                         "No rain today.")
+    assert parts[0] == "It's 24 degrees and sunny in Pune right now,"
+    assert parts[1].startswith("with a light breeze")
+
+
+def test_kokoro_is_kept_on_the_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    made: list[list[str]] = []
+
+    class FakeKokoro:
+        @classmethod
+        def from_session(cls, session: object, voices: str) -> str:
+            return "kokoro"
+
+    monkeypatch.setitem(sys.modules, "kokoro_onnx", types.SimpleNamespace(Kokoro=FakeKokoro))
+    monkeypatch.setitem(sys.modules, "onnxruntime", types.SimpleNamespace(
+        InferenceSession=lambda path, providers: made.append(providers)))
+    assert so.load_kokoro(so.MODEL_DIR) == "kokoro"
+    assert made == [["CPUExecutionProvider"]]

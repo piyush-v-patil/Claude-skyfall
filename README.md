@@ -305,7 +305,7 @@ and reports it instead of failing silently.
 | `settings_window.py` | Tray **Settings** window and the **Connect to Claude** sign-in dialog. |
 | `echo_cancel.py` | Echo cancellation: speaker loopback capture plus the WebRTC echo canceller, applied to every microphone block. |
 | `updater.py` | Tray update check (compares the installed commit with GitHub) and the in-place update. |
-| `speech_output.py` | Speaking: downloads and verifies the Kokoro voice, turns results into speakable text, and plays them sentence by sentence (interruptible). |
+| `speech_output.py` | Speaking: downloads and verifies the Kokoro voice (always on the CPU), turns results into speakable text, and synthesises it sentence by sentence while one continuous audio stream plays it (interruptible). |
 | `audio_duck.py` | Mutes or lowers PC sound while you hold the talk key, and always puts it back (even after a crash). |
 | `user_settings.py` | `settings.json`, start-with-Windows, and the sign-in helpers (finds or downloads the Anthropic CLI, runs the browser sign-in with no console). |
 | `skyfall.pyw` | Console-less launcher used by the shortcut (`pythonw.exe`); output goes to `logs/console.log`. |
