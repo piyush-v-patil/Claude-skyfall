@@ -81,6 +81,9 @@ class SkyfallConfig:
     # Everyday commands (open/switch apps, close windows, media, volume, web search) done on the PC
     # at once, without Claude. Anything else still goes to Claude.
     QUICK_COMMANDS: bool = True
+    # Send Claude the list of other open windows (titles + app names) and the browser's address
+    # with each screenshot. Off: only the screenshot and the window in front.
+    SHARE_WINDOW_CONTEXT: bool = True
     # Show your words in the capsule while you talk (re-transcribes as you speak; costs some CPU).
     LIVE_CAPTIONS: bool = True
     # Echo cancellation: subtract what the PC is playing (speaker loopback) from the microphone.

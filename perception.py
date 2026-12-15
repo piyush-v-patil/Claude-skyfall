@@ -25,6 +25,8 @@ import collections
 import io
 import logging
 import math
+import os
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -498,6 +500,30 @@ class HitInfo:
     is_password: bool = False
 
 
+BROWSERS = {"chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "chromium", "librewolf", "waterfox"}
+ADDRESS_BAR_NAMES = ("Address and search bar", "Search with Google or enter address", "Search or enter address",
+                     "Address field", "Search or enter web address")
+UIA_ValueValuePropertyId = 30045
+TreeScope_Descendants = 4
+_SECRET_PARAMS = re.compile(r"(?i)^(?:.*token.*|.*secret.*|.*password.*|.*passwd.*|key|api_?key|auth.*|session.*|sig|"
+                            r"signature|code|state|access_?token|id_?token|otp|pin)$")
+
+
+def clean_url(url: str, limit: int = 200) -> str:
+    """The address as shown, minus anything secret-looking in its query (tokens, keys, codes)."""
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit  # noqa: PLC0415
+
+    url = url.strip()
+    try:
+        parts = urlsplit(url if "://" in url else f"https://{url}")
+        query = [(k, "hidden" if _SECRET_PARAMS.match(k) else v)
+                 for k, v in parse_qsl(parts.query, keep_blank_values=True)]
+        url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
+    except ValueError:
+        pass
+    return url[:limit]
+
+
 class UiaWalker:
     """All COM work happens on one dedicated MTA thread (COM objects are thread-bound)."""
 
@@ -552,6 +578,12 @@ class UiaWalker:
             return None  # a previous walk is stuck on a hung app; don't queue behind it
         return self._exec.submit(self._walk, hwnd, monitor)
 
+    def browser_url_async(self, hwnd: int) -> Future | None:
+        """The address bar of the browser window ``hwnd`` (runs after any walk on the UIA thread)."""
+        if self._busy.is_set():
+            return None
+        return self._exec.submit(self._browser_url, hwnd)
+
     def element_at(self, x: int, y: int, timeout_s: float = 0.15) -> HitInfo | None:
         try:
             return self._exec.submit(self._hit_test, x, y).result(timeout=timeout_s)
@@ -589,6 +621,26 @@ class UiaWalker:
             el = self._uia.GetFocusedElementBuildCache(self._cache)
             return self._info(el) if el else None
         except Exception:  # noqa: BLE001
+            return None
+
+    def _browser_url(self, hwnd: int) -> str | None:
+        if self._uia is None:
+            return None
+        try:
+            uia = self._uia
+            root = uia.ElementFromHandle(hwnd)
+            names = [uia.CreatePropertyCondition(UIA_NamePropertyId, n) for n in ADDRESS_BAR_NAMES]
+            names.append(uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, "urlbar-input"))   # Firefox
+            any_name = names[0]
+            for cond in names[1:]:
+                any_name = uia.CreateOrCondition(any_name, cond)
+            cond = uia.CreateAndCondition(uia.CreatePropertyCondition(UIA_ControlTypePropertyId, 50004), any_name)
+            bar = root.FindFirst(TreeScope_Descendants, cond)
+            if not bar:
+                return None
+            value = bar.GetCurrentPropertyValue(UIA_ValueValuePropertyId)
+            return clean_url(str(value)) if value else None
+        except Exception:  # noqa: BLE001 - unusual browser build: leave the address out
             return None
 
     def _walk(self, hwnd: int, monitor: osc.Monitor) -> tuple[list[UIElement], float, str]:
@@ -688,6 +740,11 @@ class Observation:
     changed: bool | None = None
     change_mae: float | None = None
     capture_backend: str = ""
+    browser_url: str | None = None
+    windows: list[dict[str, Any]] = field(default_factory=list)   # other open windows: id, hwnd, title, app
+
+    def window_hwnd(self, window_id: str) -> int | None:
+        return next((w["hwnd"] for w in self.windows if w["id"] == window_id), None)
 
     @property
     def scale_x(self) -> float:
@@ -719,8 +776,11 @@ class Observation:
 
     def context(self) -> dict[str, Any]:
         r = self.monitor.rect
-        return {
-            "window": {"title": self.window_title[:120], "process": self.process},
+        window: dict[str, Any] = {"title": self.window_title[:120], "process": self.process}
+        if self.browser_url:
+            window["url"] = self.browser_url
+        ctx: dict[str, Any] = {
+            "window": window,
             "screenshot": {
                 "size": [self.img_w, self.img_h],
                 "monitor_native_rect": [r.left, r.top, r.right, r.bottom],
@@ -729,6 +789,10 @@ class Observation:
             },
             "uia_elements": [el.compact() for el in self.elements],
         }
+        if self.windows:
+            ctx["open_windows"] = [{k: v for k, v in w.items() if k != "hwnd" and v is not False}
+                                   for w in self.windows]
+        return ctx
 
 
 class Perception:
@@ -757,6 +821,22 @@ class Perception:
                 log.debug("GPU trim failed: %s", exc)
 
     # ------------------------------------------------------------- helpers
+    def _other_windows(self, fg_hwnd: int, limit: int = 10) -> list[dict[str, Any]]:
+        """Other open windows (front-most first), so Claude can refer and switch to them."""
+        try:
+            entries = osc.list_windows()
+        except Exception:  # noqa: BLE001
+            return []
+        out: list[dict[str, Any]] = []
+        for w in entries:
+            if w.hwnd == fg_hwnd or w.hwnd in self.ignore_hwnds:
+                continue
+            out.append({"id": f"w{len(out) + 1}", "hwnd": w.hwnd, "title": w.title[:80], "app": w.process,
+                        "minimized": w.minimized})
+            if len(out) >= limit:
+                break
+        return out
+
     def target_window(self) -> int:
         """Foreground window, skipping our own overlay (and remembering the last real one)."""
         hwnd = osc.foreground_window()
@@ -845,6 +925,10 @@ class Perception:
                 process = osc.window_process_name(hwnd)
             except Exception:  # noqa: BLE001
                 title, process = "", ""
+            share = self.cfg.SHARE_WINDOW_CONTEXT
+            exe = os.path.basename(process).lower().removesuffix(".exe")
+            url_future = self.uia.browser_url_async(hwnd) if share and exe in BROWSERS else None
+            windows = self._other_windows(hwnd) if share else []
 
             sw_settle = Stopwatch()
             settled = True
@@ -890,12 +974,19 @@ class Perception:
                     uia_ms, uia_note = float(self.cfg.UIA_HARD_TIMEOUT_MS), "timeout (app not responding)"
                 except Exception as exc:  # noqa: BLE001
                     uia_note = f"error: {exc}"
+            browser_url = None
+            if url_future is not None:
+                try:
+                    browser_url = url_future.result(timeout=0.15)
+                except Exception:  # noqa: BLE001 - slow or unusual browser: just leave it out
+                    browser_url = None
 
             return Observation(
                 seq=frame.seq, captured_ms=frame.t_ms, monitor=monitor, frame=frame.rgb, image=image,
                 img_w=size[0], img_h=size[1], fg_hwnd=hwnd, window_title=title, process=process,
                 elements=elements, settle_ms=settle_ms if settle_from_ms is not None else 0.0,
                 settled=settled, encode_ms=sw_enc.ms, uia_ms=uia_ms, uia_note=uia_note,
-                changed=changed, change_mae=mae, capture_backend=frame.backend)
+                changed=changed, change_mae=mae, capture_backend=frame.backend,
+                browser_url=browser_url, windows=windows)
         finally:
             self.grabber.release_active()

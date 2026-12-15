@@ -171,6 +171,12 @@ if IS_WINDOWS:
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
     user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    user32.GetWindow.argtypes = (wintypes.HWND, ctypes.c_uint)
+    user32.GetWindow.restype = wintypes.HWND
+    user32.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+    user32.EnumWindows.argtypes = (ctypes.c_void_p, wintypes.LPARAM)
     user32.IsWindow.argtypes = (wintypes.HWND,)
     user32.IsIconic.argtypes = (wintypes.HWND,)
     user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
@@ -408,6 +414,51 @@ def fullscreen_app_in_front(ignore: set[int] | None = None) -> bool:
                 and rect.right >= mon.right and rect.bottom >= mon.bottom)
     except Exception:  # noqa: BLE001 - never let a probe break the app
         return False
+
+
+@dataclass(frozen=True)
+class WindowEntry:
+    hwnd: int
+    title: str
+    process: str          # exe name without ".exe", lower case
+    minimized: bool
+
+
+def list_windows(exclude_pid: int | None = None) -> list[WindowEntry]:
+    """Top-level app windows as the user sees them (taskbar-like), front-most first."""
+    if not IS_WINDOWS:
+        return []
+    exclude_pid = os.getpid() if exclude_pid is None else exclude_pid
+    found: list[WindowEntry] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(hwnd, _lp):  # noqa: ANN001, ANN202
+        try:
+            if not user32.IsWindowVisible(hwnd) or user32.GetWindow(hwnd, 4):          # GW_OWNER
+                return True
+            if user32.GetWindowLongW(hwnd, -20) & 0x80:                                 # WS_EX_TOOLWINDOW
+                return True
+            cloaked = ctypes.c_int(0)
+            dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), 4)            # DWMWA_CLOAKED
+            if cloaked.value:
+                return True
+            cls = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(hwnd, cls, 64)
+            if cls.value in _SHELL_CLASSES:
+                return True
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            title = window_title(hwnd).strip()
+            if pid.value == exclude_pid or not title:
+                return True
+            exe = os.path.basename(window_process_name(hwnd)).lower().removesuffix(".exe")
+            found.append(WindowEntry(int(hwnd), title, exe, bool(user32.IsIconic(hwnd))))
+        except Exception:  # noqa: BLE001 - a window that vanished mid-enumeration
+            pass
+        return True
+
+    user32.EnumWindows(each, 0)
+    return found
 
 
 def window_title(hwnd: int) -> str:

@@ -231,38 +231,7 @@ class WindowsActions:
         self.input = osc.InputController()
 
     def windows(self) -> list[WindowInfo]:
-        import ctypes  # noqa: PLC0415
-        from ctypes import wintypes  # noqa: PLC0415
-
-        user32, dwm = ctypes.windll.user32, ctypes.windll.dwmapi
-        found: list[WindowInfo] = []
-        me = os.getpid()
-
-        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        def each(hwnd, _lp):  # noqa: ANN001, ANN202
-            if not user32.IsWindowVisible(hwnd) or user32.GetWindow(hwnd, 4):       # GW_OWNER
-                return True
-            if user32.GetWindowLongW(hwnd, -20) & 0x80:                              # WS_EX_TOOLWINDOW
-                return True
-            cloaked = ctypes.c_int(0)
-            dwm.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), 4)            # DWMWA_CLOAKED
-            if cloaked.value:
-                return True
-            pid = wintypes.DWORD()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            title = self.osc.window_title(hwnd)
-            if pid.value == me or not title.strip():
-                return True
-            cls = ctypes.create_unicode_buffer(64)
-            user32.GetClassNameW(hwnd, cls, 64)
-            if cls.value in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
-                return True
-            exe = os.path.basename(self.osc.window_process_name(hwnd)).lower().removesuffix(".exe")
-            found.append(WindowInfo(int(hwnd), title, exe))
-            return True
-
-        user32.EnumWindows(each, 0)
-        return found
+        return [WindowInfo(w.hwnd, w.title, w.process) for w in self.osc.list_windows()]
 
     def launch(self, target: str) -> None:
         if target.startswith("~"):

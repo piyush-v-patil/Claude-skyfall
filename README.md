@@ -111,6 +111,7 @@ arguments on to `main.py`.
 | Position, Resting handle | Where the capsule appears, and the slim handle that waits at the screen edge (hover for the hotkeys, click to type). |
 | Steps / Time per task | Limits for a single task. |
 | Start with Windows | Launch Skyfall in the background when you sign in to Windows. |
+| Share open windows and web address | With each screenshot Claude also gets the other open windows (title and app, front-most first, up to 10) and, in a browser, the page's address, so it can say "switch to the budget spreadsheet" and jump straight there (a focus_window action instead of Alt+Tab). Secret-looking parts of addresses (tokens, keys, codes) are replaced with "hidden". About 200 extra tokens a step. Off: only the screenshot and the window in front. |
 | Save debug screenshots | Annotated screenshot of every step in the logs folder. |
 
 Settings are saved to `%APPDATA%\Claude-Skyfall\settings.json` as you change them, and updates keep them. Some

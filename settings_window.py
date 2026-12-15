@@ -449,6 +449,9 @@ class SettingsWindow(QWidget):
         logs.clicked.connect(on_open_logs)
         lay.addWidget(self._section("SYSTEM", [
             self._row("Start with Windows", "Launch Skyfall in the background when you sign in.", startup),
+            self._toggle_row("SHARE_WINDOW_CONTEXT", "Share open windows and web address",
+                             "Tell Claude which other windows are open (their titles) and the address of the page "
+                             "you're on, so it can switch to the right one. Off: only the screenshot.", True),
             self._toggle_row("DEBUG_SAVE_FRAMES", "Save debug screenshots",
                              "Keep an annotated screenshot of every step in the logs folder.", True),
             self._row("Logs", "Per-session timings and traces (last 5 sessions).", logs),

@@ -49,7 +49,7 @@ FALLBACK_BETA = "server-side-fallback-2026-07-01"
 # means the API does not validate tool input for us)
 # =============================================================================
 ActionType = Literal["click", "double_click", "right_click", "middle_click", "move", "drag", "scroll",
-                     "type", "hotkey", "key_down", "key_up", "wait"]
+                     "type", "hotkey", "key_down", "key_up", "wait", "focus_window"]
 POINTER_ACTIONS = {"click", "double_click", "right_click", "middle_click", "move"}
 
 
@@ -70,6 +70,7 @@ class ActionStep(BaseModel):
     amount: int | None = Field(default=None, ge=1, le=30)
     ms: int | None = Field(default=None, ge=0, le=5000)
     label: str | None = Field(default=None, max_length=80)
+    window_id: str | None = None
 
     @model_validator(mode="after")
     def _check_fields(self) -> ActionStep:
@@ -93,6 +94,8 @@ class ActionStep(BaseModel):
             raise ValueError("scroll needs direction")
         if self.type == "wait" and self.ms is None:
             raise ValueError("wait needs ms")
+        if self.type == "focus_window" and not self.window_id:
+            raise ValueError("focus_window needs window_id from open_windows, e.g. \"w2\"")
         for k in self.keys or []:
             try:
                 osc.vk_for(k)
@@ -140,6 +143,8 @@ _STEP_SCHEMA = {
         "amount": {"type": "integer", "minimum": 1, "maximum": 30, "description": "scroll notches (default 3)."},
         "ms": {"type": "integer", "minimum": 0, "maximum": 5000, "description": "wait duration."},
         "label": {"type": "string", "description": "3-6 word description shown to the user."},
+        "window_id": {"type": "string",
+                      "description": "focus_window: a window from open_windows (e.g. \"w2\")."},
     },
     "required": ["type"],
     "additionalProperties": False,
@@ -218,9 +223,10 @@ SYSTEM_PROMPT = """You are Claude-Skyfall, a fast desktop agent operating the us
 ## What you receive each turn
 1. A screenshot (WebP) of the monitor that shows the foreground window.
 2. A <screen_context> JSON block:
-   - window: title and process of the foreground window.
+   - window: title and process of the foreground window, and for a browser its current address (url).
    - screenshot.size: [width, height] of the image you see, in pixels.
    - uia_elements: interactive controls from Windows UI Automation. Each has id ("e12"), t (control type), n (accessible name) and c ([x, y] exact centre in NATIVE desktop pixels, which are NOT screenshot pixels). "pw": true marks password fields; "focus": true marks keyboard focus.
+   - open_windows (if shared): the other open windows, front-most first, each with id ("w2"), title, app and "minimized": true when minimised. To switch to one, use a focus_window action with its window_id: faster and more reliable than alt+tab or the taskbar.
 3. After each batch: a result for every action, whether the screen changed, and whether it settled.
 
 ## Choosing targets (most to least precise)
@@ -401,6 +407,9 @@ def step_label(step: ActionStep, obs: Observation | None) -> str:
         return f"Scroll {step.direction}"
     if step.type == "wait":
         return f"Wait {step.ms} ms"
+    if step.type == "focus_window":
+        win = next((w for w in obs.windows if w["id"] == step.window_id), None) if obs is not None else None
+        return f"Switch to “{win['title'][:30]}”" if win else "Switch window"
     return step.type
 
 
@@ -516,6 +525,14 @@ class ActionExecutor:
                 elif step.type == "wait":
                     inp._sleep(step.ms or 0)  # noqa: SLF001 - abort-aware sleep
                     detail = f"waited {step.ms} ms"
+                elif step.type == "focus_window":
+                    hwnd = obs.window_hwnd(step.window_id or "")
+                    if hwnd is None:
+                        raise ValueError(f"unknown window_id {step.window_id!r}: use an id from open_windows")
+                    if not osc.focus_window(hwnd):
+                        raise ValueError("Windows refused to switch to that window")
+                    rec["window"] = step.window_id
+                    detail = "switched"
                 results.append(StepResult(i, step.type, True, detail, native,
                                           obs.native_to_image(*native) if native else None, rec))
                 self.ui.step(i, "done")
