@@ -145,6 +145,15 @@ class SkyfallApp:
         self.hotkeys.start()
         self._text_spec: Future | None = None
 
+        # Instant commands: open/switch apps, windows, media, volume, web search with no AI.
+        self.quick = None
+        if cfg.QUICK_COMMANDS and osc.IS_WINDOWS:
+            from quick_commands import QuickCommands, WindowsActions  # noqa: PLC0415
+            from user_settings import settings_dir  # noqa: PLC0415
+
+            self.quick = QuickCommands(WindowsActions(), cache_file=settings_dir() / "start_apps.json")
+            self.quick.start()
+
         # A quiet update check shortly after start: the tray item says so if one is waiting.
         self._update_notified = False
         self._updating = False
@@ -215,6 +224,8 @@ class SkyfallApp:
     # ------------------------------------------------------------ commands
     def _on_text_command(self, text: str) -> None:
         spec, self._text_spec = self._text_spec, None
+        if self._try_quick(text, "text"):
+            return
         self.start_task(text, spec, {"source": "text"})
 
     def _on_voice_command(self, text: str, spec: Future, meta: dict) -> None:
@@ -222,6 +233,8 @@ class SkyfallApp:
 
         print_event(f"🎙  “{text}”  (STT {meta.get('stt_ms', 0):.0f} ms on {meta.get('stt_device')})",
                     style="bold")
+        if self._try_quick(text, "voice"):
+            return
         self.start_task(text, spec, {"source": "voice", **meta})
 
     def start_task(self, command: str, spec: Future | None, meta: dict) -> bool:
@@ -253,6 +266,40 @@ class SkyfallApp:
 
         self._task_thread = threading.Thread(target=_worker, name="agent-task", daemon=True)
         self._task_thread.start()
+        return True
+
+    # ------------------------------------------------------ instant commands
+    def _try_quick(self, text: str, source: str) -> bool:
+        """Everyday commands done on the PC at once, without Claude. False: let Claude handle it."""
+        if self.quick is None or self._busy.locked():
+            return False
+        try:
+            plan = self.quick.match(text)
+        except Exception:
+            self.log.exception("instant command check failed")
+            return False
+        if plan is None:
+            return False
+        target = self.perception.target_window()
+        self.speaker.stop()
+
+        def run() -> None:
+            t0 = time.perf_counter()
+            try:
+                label = self.quick.run(plan, target)
+            except Exception:
+                self.log.exception("instant command failed: %s", plan.kind)
+                label = None
+            ms = (time.perf_counter() - t0) * 1000
+            self.session.event("quick_command", action=plan.kind, command=text, ok=label is not None, ms=round(ms, 1))
+            if label is None:
+                self.start_task(text, None, {"source": source, "quick_fallback": plan.kind})
+                return
+            self.agent.note_finished(text, "done")
+            self.ui.state("done", {"message": label})
+            self.speaker.say("", sound="done")
+
+        threading.Thread(target=run, name="quick-command", daemon=True).start()
         return True
 
     # ------------------------------------------------------ notifications

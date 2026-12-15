@@ -824,6 +824,11 @@ class SkyfallAgent:
         self._conversation = conv
         return conv
 
+    def note_finished(self, command: str, status: str) -> None:
+        """Remember a command finished elsewhere (an instant command), as context for the next ones."""
+        self._recent.append(f"{command} ({status})")
+        self._recent = self._recent[-10:]
+
     def run_task(self, command: str, initial_obs: Observation | None = None,
                  meta: dict[str, Any] | None = None) -> TaskOutcome:
         osc.ABORT_EVENT.clear()

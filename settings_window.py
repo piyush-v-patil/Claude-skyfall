@@ -381,6 +381,10 @@ class SettingsWindow(QWidget):
                             [("parakeet", "Parakeet (2.4 GB)"),
                              ("parakeet-int8", "Parakeet compact (630 MB)"),
                              ("whisper", "Whisper (GPU)")]),
+            self._toggle_row("QUICK_COMMANDS", "Instant commands",
+                             "Open or switch apps, close windows, pause music, change the volume and search the "
+                             "web straight away, without waiting for Claude. Anything else still goes to Claude.",
+                             True),
             self._toggle_row("LIVE_CAPTIONS", "Live captions",
                              "Show your words in Skyfall while you talk. Uses a little CPU while you speak.", True),
             self._mic_test_row(),

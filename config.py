@@ -78,6 +78,9 @@ class SkyfallConfig:
     SPEAK_RESULTS: bool = True
     TTS_VOICE: str = "af_heart"
     TTS_SPEED: float = 1.05
+    # Everyday commands (open/switch apps, close windows, media, volume, web search) done on the PC
+    # at once, without Claude. Anything else still goes to Claude.
+    QUICK_COMMANDS: bool = True
     # Show your words in the capsule while you talk (re-transcribes as you speak; costs some CPU).
     LIVE_CAPTIONS: bool = True
     # Echo cancellation: subtract what the PC is playing (speaker loopback) from the microphone.

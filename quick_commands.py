@@ -1,0 +1,453 @@
+"""Instant local commands: everyday requests done on the PC in well under a second, with no AI.
+
+"open Spotify", "switch to Chrome", "close this window", "pause the music", "volume 30",
+"search the web for ...": recognised conservatively from the words alone and carried out
+directly. Anything else, anything ambiguous and anything that fails here goes to Claude as
+usual, so this can only make Skyfall faster, never less capable.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import threading
+import urllib.parse
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger("skyfall.quick")
+
+CREATE_NO_WINDOW = 0x08000000
+
+
+@dataclass(frozen=True)
+class Plan:
+    kind: str                 # what to do (see QuickCommands.run)
+    arg: Any = None
+    target: str = ""          # the app / site / query as said
+
+
+@dataclass(frozen=True)
+class AppEntry:
+    name: str
+    app_id: str
+
+
+@dataclass(frozen=True)
+class WindowInfo:
+    hwnd: int
+    title: str
+    process: str              # exe name without ".exe", lower case
+
+
+# ----------------------------------------------------------------- the words
+_FILLER_START = re.compile(
+    r"^(?:(?:hey|hi|ok|okay|yo)\s+)?(?:skyfall\s+)?"
+    r"(?:(?:please|can you|could you|would you|will you|just|go ahead and|i want to|i'd like to|"
+    r"i would like to|let's|lets)\s+)*")
+_FILLER_END = re.compile(r"(?:\s+(?:please|for me|now|right now|thanks|thank you))+$")
+
+
+def normalise(text: str) -> str:
+    t = text.strip().lower().replace("’", "'")
+    t = re.sub(r"[\"“”`]", "", t)
+    t = re.sub(r"[!?,;:]+", " ", t)
+    t = re.sub(r"\.+(?=\s|$)", " ", t)           # sentence dots, not the dot in "youtube.com"
+    t = " ".join(t.split())
+    t = _FILLER_START.sub("", t)
+    t = _FILLER_END.sub("", t)
+    return t.strip()
+
+
+_THIS = r"(?:this|it|that|the window|this window|that window|window|the current window|current window)"
+_RULES: list[tuple[re.Pattern[str], Callable[[re.Match[str]], Plan]]] = []
+
+
+def _rule(pattern: str) -> Callable[[Callable[[re.Match[str]], Plan]], Callable[[re.Match[str]], Plan]]:
+    def deco(fn: Callable[[re.Match[str]], Plan]) -> Callable[[re.Match[str]], Plan]:
+        _RULES.append((re.compile(pattern), fn))
+        return fn
+    return deco
+
+
+_rule(r"^close (?:this |the |current |that )?tab$")(lambda m: Plan("hotkey", ("ctrl", "w"), "tab"))
+_rule(rf"^(?:close|quit|exit) {_THIS}$|^close$")(lambda m: Plan("close_foreground"))
+_rule(r"^(?:minimi[sz]e (?:all|everything|all windows|all the windows)|show (?:me )?(?:the )?desktop|"
+      r"go to (?:the )?desktop)$")(lambda m: Plan("hotkey", ("win", "d"), "desktop"))
+_rule(rf"^minimi[sz]e(?: {_THIS})?$")(lambda m: Plan("minimize"))
+_rule(rf"^maximi[sz]e(?: {_THIS})?$")(lambda m: Plan("maximize"))
+_rule(r"^(?:play|pause|resume|unpause|play pause)(?: (?:the )?(?:music|song|video|track|it|playback|spotify))?$")(
+    lambda m: Plan("media", "mediaplaypause"))
+_rule(r"^(?:next|skip)(?: (?:the )?(?:song|track|one|video|this(?: song| track)?|it))?$"
+      r"|^play the next (?:song|track)$")(
+    lambda m: Plan("media", "medianext"))
+_rule(r"^(?:previous(?: song| track| one)?|last (?:song|track)|go back a (?:song|track)|"
+      r"play the (?:previous|last) (?:song|track))$")(lambda m: Plan("media", "mediaprev"))
+_rule(r"^stop (?:the )?(?:music|song|playback|video)$")(lambda m: Plan("media", "mediastop"))
+_rule(r"^(?:volume up|turn (?:it|the volume|the sound|the music) up|turn up (?:the )?(?:volume|sound|music)|"
+      r"louder|increase (?:the )?volume|raise (?:the )?volume)$")(lambda m: Plan("volume_step", +0.10))
+_rule(r"^(?:volume down|turn (?:it|the volume|the sound|the music) down|turn down (?:the )?(?:volume|sound|music)|"
+      r"quieter|softer|decrease (?:the )?volume|lower (?:the )?volume)$")(lambda m: Plan("volume_step", -0.10))
+_rule(r"^(?:set |change |turn )?(?:the )?volume (?:to |at )?(\d{1,3})(?: ?%| percent)?$")(
+    lambda m: Plan("volume_set", min(100, int(m.group(1))) / 100))
+_rule(r"^(?:max(?:imum)?|full) volume$")(lambda m: Plan("volume_set", 1.0))
+_rule(r"^mute(?: (?:the )?(?:sound|volume|audio|pc|computer|speakers))?$")(lambda m: Plan("mute", True))
+_rule(r"^unmute(?: (?:the )?(?:sound|volume|audio|pc|computer|speakers))?$")(lambda m: Plan("mute", False))
+_rule(r"^lock (?:the |my )?(?:computer|pc|screen|laptop|workstation)$")(lambda m: Plan("lock"))
+_rule(r"^(?:search youtube for|search on youtube for|youtube search for|search for (.+) on youtube) ?(.*)$")(
+    lambda m: Plan("open_url", "https://www.youtube.com/results?search_query="
+                   + urllib.parse.quote_plus((m.group(1) or m.group(2)).strip()), "YouTube"))
+_rule(r"^(?:search|google|look up)(?: (?:the web|online|on google|google|the internet|on the internet))?"
+      r"(?: for)? (.+)$")(
+    lambda m: Plan("open_url", "https://www.google.com/search?q=" + urllib.parse.quote_plus(m.group(1)),
+                   m.group(1)))
+_rule(r"^(?:close|quit|exit|shut) (?:down )?(?:the |my )?(.+?)(?: app| application| window)?$")(
+    lambda m: Plan("close_app", target=m.group(1)))
+_rule(r"^(?:switch to|go to|show me|show|focus(?: on)?|jump to|bring up) (?:the |my )?(.+?)(?: window| app)?$")(
+    lambda m: Plan("switch", target=m.group(1)))
+_rule(r"^(?:open|launch|start|run|fire up) (?:up )?(?:the |my |a )?(.+?)(?: app| application| website| site)?$")(
+    lambda m: Plan("open", target=m.group(1)))
+
+
+def parse(text: str) -> Plan | None:
+    """The command, if it is one of the instant kinds; None means: ask Claude."""
+    t = normalise(text)
+    if not t or len(t) > 80:
+        return None
+    for pattern, make in _RULES:
+        m = pattern.match(t)
+        if m:
+            return make(m)
+    return None
+
+
+# ------------------------------------------------------------- what to open
+BUILTINS = {
+    "settings": ("ms-settings:", "Settings"), "windows settings": ("ms-settings:", "Settings"),
+    "task manager": ("taskmgr.exe", "Task Manager"),
+    "file explorer": ("explorer.exe", "File Explorer"), "explorer": ("explorer.exe", "File Explorer"),
+    "files": ("explorer.exe", "File Explorer"), "my files": ("explorer.exe", "File Explorer"),
+    "this pc": ("explorer.exe", "File Explorer"), "control panel": ("control.exe", "Control Panel"),
+    "command prompt": ("cmd.exe", "Command Prompt"), "cmd": ("cmd.exe", "Command Prompt"),
+    "terminal": ("wt.exe", "Terminal"), "windows terminal": ("wt.exe", "Terminal"),
+    "downloads": ("~/Downloads", "Downloads"), "downloads folder": ("~/Downloads", "Downloads"),
+    "documents": ("~/Documents", "Documents"), "documents folder": ("~/Documents", "Documents"),
+    "pictures": ("~/Pictures", "Pictures"), "music folder": ("~/Music", "Music"),
+    "desktop folder": ("~/Desktop", "Desktop"),
+}
+WEBSITES = {
+    "youtube": "https://www.youtube.com", "gmail": "https://mail.google.com", "google": "https://www.google.com",
+    "github": "https://github.com", "netflix": "https://www.netflix.com", "reddit": "https://www.reddit.com",
+    "twitter": "https://x.com", "facebook": "https://www.facebook.com", "instagram": "https://www.instagram.com",
+    "linkedin": "https://www.linkedin.com", "amazon": "https://www.amazon.com", "wikipedia": "https://www.wikipedia.org",
+    "google maps": "https://maps.google.com", "maps": "https://maps.google.com", "google drive": "https://drive.google.com",
+    "google docs": "https://docs.google.com", "google calendar": "https://calendar.google.com",
+    "claude": "https://claude.ai", "whatsapp web": "https://web.whatsapp.com", "twitch": "https://www.twitch.tv",
+}
+# What people say -> the Start-menu name or the process name.
+APP_ALIASES = {
+    "chrome": "google chrome", "edge": "microsoft edge", "vs code": "visual studio code",
+    "vscode": "visual studio code",
+    "code": "visual studio code", "teams": "microsoft teams", "store": "microsoft store", "word": "word",
+    "excel": "excel", "powerpoint": "powerpoint", "outlook": "outlook", "calc": "calculator", "notes": "notepad",
+}
+PROCESS_ALIASES = {
+    "google chrome": "chrome", "chrome": "chrome", "microsoft edge": "msedge", "edge": "msedge", "word": "winword",
+    "excel": "excel", "powerpoint": "powerpnt", "outlook": "outlook", "file explorer": "explorer",
+    "explorer": "explorer", "visual studio code": "code", "vs code": "code", "code": "code",
+    "microsoft teams": "ms-teams", "teams": "ms-teams", "terminal": "windowsterminal", "task manager": "taskmgr",
+    "obs": "obs64", "firefox": "firefox", "spotify": "spotify", "discord": "discord", "steam": "steam",
+    "notepad": "notepad", "slack": "slack", "zoom": "zoom", "brave": "brave", "opera": "opera",
+}
+_SKIP_APPS = ("uninstall", "help", "readme", "read me", "documentation", "release notes", "manual", "license",
+              "website", "safe mode", "troubleshoot", "debug", "(x86)")
+_COMPOUND = re.compile(r"\b(?:and|then|but|after|before|with|without|except|so|while|until)\b")
+_DOMAIN = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/\S*)?$")
+_UNSAVED = re.compile(r"^\*|●|•\s|\(unsaved\)|not saved", re.I)
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9+#]+", text.lower())
+
+
+def best_app(query: str, apps: Iterable[AppEntry]) -> AppEntry | None:
+    """Start-menu entry for what was said: exact name first, then a whole-word match; never a guess."""
+    want = _words(APP_ALIASES.get(query, query))
+    if not want:
+        return None
+    best: tuple[float, AppEntry] | None = None
+    for app in apps:
+        name = _words(app.name)
+        joined = " ".join(name)
+        if not name or any(bad in app.name.lower() for bad in _SKIP_APPS):
+            continue
+        if name == want:
+            score = 100.0
+        elif "".join(name) == "".join(want):
+            score = 98.0
+        elif name[: len(want)] == want:
+            score = 82.0
+        elif set(want) <= set(name):
+            score = 76.0
+        else:
+            continue
+        score -= 0.6 * (len(joined) - len(" ".join(want))) / 4          # prefer the plainest name
+        if best is None or score > best[0]:
+            best = (score, app)
+    return best[1] if best and best[0] >= 72 else None
+
+
+def best_window(query: str, windows: Iterable[WindowInfo], by_title: bool) -> WindowInfo | None:
+    """A running window for the app (by process), or, for "switch to", by a word in its title."""
+    q = query.lower()
+    proc = PROCESS_ALIASES.get(q) or PROCESS_ALIASES.get(APP_ALIASES.get(q, q)) or "".join(_words(q))
+    windows = list(windows)
+    for w in windows:                                        # front-most first
+        if w.process == proc:
+            return w
+    if by_title:
+        want = _words(q)
+        for w in windows:
+            title = _words(w.title)
+            if want and all(word in title for word in want):
+                return w
+    return None
+
+
+# ----------------------------------------------------------------- the PC
+class WindowsActions:
+    """The real effects. Kept separate so the logic above is testable anywhere."""
+
+    def __init__(self) -> None:
+        import os_control as osc  # noqa: PLC0415
+
+        self.osc = osc
+        self.input = osc.InputController()
+
+    def windows(self) -> list[WindowInfo]:
+        import ctypes  # noqa: PLC0415
+        from ctypes import wintypes  # noqa: PLC0415
+
+        user32, dwm = ctypes.windll.user32, ctypes.windll.dwmapi
+        found: list[WindowInfo] = []
+        me = os.getpid()
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def each(hwnd, _lp):  # noqa: ANN001, ANN202
+            if not user32.IsWindowVisible(hwnd) or user32.GetWindow(hwnd, 4):       # GW_OWNER
+                return True
+            if user32.GetWindowLongW(hwnd, -20) & 0x80:                              # WS_EX_TOOLWINDOW
+                return True
+            cloaked = ctypes.c_int(0)
+            dwm.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), 4)            # DWMWA_CLOAKED
+            if cloaked.value:
+                return True
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            title = self.osc.window_title(hwnd)
+            if pid.value == me or not title.strip():
+                return True
+            cls = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(hwnd, cls, 64)
+            if cls.value in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+                return True
+            exe = os.path.basename(self.osc.window_process_name(hwnd)).lower().removesuffix(".exe")
+            found.append(WindowInfo(int(hwnd), title, exe))
+            return True
+
+        user32.EnumWindows(each, 0)
+        return found
+
+    def launch(self, target: str) -> None:
+        if target.startswith("~"):
+            target = os.path.expanduser(target)
+        os.startfile(target)  # noqa: S606 - a fixed built-in target or a folder
+
+    def launch_app(self, app_id: str) -> None:
+        subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app_id}"], creationflags=CREATE_NO_WINDOW)  # noqa: S603, S607
+
+    def open_url(self, url: str) -> None:
+        os.startfile(url)  # noqa: S606 - http(s) only, built here
+
+    def focus(self, hwnd: int) -> bool:
+        return self.osc.focus_window(hwnd)
+
+    def close(self, hwnd: int) -> None:
+        import ctypes  # noqa: PLC0415
+
+        ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)        # WM_CLOSE: the app may still ask to save
+
+    def show(self, hwnd: int, how: int) -> None:
+        import ctypes  # noqa: PLC0415
+
+        ctypes.windll.user32.ShowWindow(hwnd, how)
+
+    def hotkey(self, keys: tuple[str, ...]) -> None:
+        self.input.hotkey(list(keys))
+
+    def volume(self, fn: Callable[[Any], Any]) -> Any:
+        import comtypes  # noqa: PLC0415
+
+        import audio_duck  # noqa: PLC0415
+
+        comtypes.CoInitialize()
+        try:
+            return fn(audio_duck._endpoint_volume())  # noqa: SLF001 - the same Core Audio endpoint
+        finally:
+            comtypes.CoUninitialize()
+
+    def lock(self) -> None:
+        import ctypes  # noqa: PLC0415
+
+        ctypes.windll.user32.LockWorkStation()
+
+
+# --------------------------------------------------------------- the runner
+@dataclass
+class QuickCommands:
+    actions: Any = None                    # WindowsActions on Windows; a fake in tests
+    apps: list[AppEntry] = field(default_factory=list)
+    cache_file: Path | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def start(self) -> None:
+        """Load the cached Start-menu list now and refresh it in the background."""
+        if self.cache_file and self.cache_file.is_file():
+            try:
+                self.apps = [AppEntry(a["name"], a["app_id"]) for a in json.loads(self.cache_file.read_text("utf-8"))]
+            except (OSError, ValueError, KeyError, TypeError):
+                self.apps = []
+        if sys.platform == "win32":
+            threading.Thread(target=self.refresh_apps, name="start-apps", daemon=True).start()
+
+    def refresh_apps(self) -> None:
+        try:
+            out = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",  # noqa: S607
+                 "Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress"],
+                capture_output=True, text=True, timeout=30, creationflags=CREATE_NO_WINDOW, check=False)
+            data = json.loads(out.stdout or "[]")
+            data = data if isinstance(data, list) else [data]
+            apps = [AppEntry(str(d["Name"]), str(d["AppID"])) for d in data if d.get("Name") and d.get("AppID")]
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            log.debug("could not list Start apps: %s", exc)
+            return
+        if apps:
+            with self._lock:
+                self.apps = apps
+            if self.cache_file:
+                try:
+                    self.cache_file.parent.mkdir(parents=True, exist_ok=True)
+                    self.cache_file.write_text(json.dumps([{"name": a.name, "app_id": a.app_id} for a in apps]),
+                                               "utf-8")
+                except OSError:
+                    pass
+
+    def match(self, text: str) -> Plan | None:
+        """The plan if this is an instant command that can be carried out here, else None (ask Claude)."""
+        plan = parse(text)
+        if plan is None:
+            return None
+        if plan.kind in ("open", "switch", "close_app"):
+            return self._resolve(plan)
+        return plan
+
+    def _resolve(self, plan: Plan) -> Plan | None:
+        q = plan.target.strip()
+        if _COMPOUND.search(q):
+            return None                 # "open Spotify and play ..." is a real task: Claude
+        if plan.kind == "close_app":
+            return plan if self.actions and best_window(q, self.actions.windows(), by_title=False) else None
+        windows = self.actions.windows() if self.actions else []
+        if q in BUILTINS:
+            target, label = BUILTINS[q]
+            win = best_window(q, windows, by_title=False) if plan.kind == "switch" else None
+            return Plan("focus", win.hwnd, label) if win else Plan("launch", target, label)
+        win = best_window(q, windows, by_title=plan.kind == "switch")
+        if win:
+            return Plan("focus", win.hwnd, _pretty(q))
+        with self._lock:
+            app = best_app(q, self.apps)
+        if app:
+            return Plan("launch_app", app.app_id, app.name)
+        if q in WEBSITES:
+            return Plan("open_url", WEBSITES[q], _pretty(q))
+        if _DOMAIN.match(q):
+            return Plan("open_url", f"https://{q}", q)
+        return None
+
+    def run(self, plan: Plan, target_hwnd: int = 0) -> str | None:
+        """Carry it out; returns what to show the user, or None to hand the command to Claude."""
+        a = self.actions
+        k = plan.kind
+        if k == "launch":
+            a.launch(plan.arg)
+            return f"Opened {plan.target}"
+        if k == "launch_app":
+            a.launch_app(plan.arg)
+            return f"Opened {plan.target}"
+        if k == "focus":
+            return f"Switched to {plan.target}" if a.focus(plan.arg) else None
+        if k == "open_url":
+            a.open_url(plan.arg)
+            if "google.com/search" in plan.arg:
+                return f"Searching the web for “{plan.target}”"
+            if "youtube.com/results" in plan.arg:
+                return "Searching YouTube"
+            return f"Opened {plan.target}"
+        if k == "hotkey":
+            a.hotkey(plan.arg)
+            return {"tab": "Closed the tab", "desktop": "Showing the desktop"}.get(plan.target, "Done")
+        if k == "close_foreground":
+            win = next((w for w in a.windows() if w.hwnd == target_hwnd), None)
+            if win is None or _UNSAVED.search(win.title):
+                return None                     # unknown window or unsaved work: Claude asks first
+            a.close(win.hwnd)
+            return "Closed the window"
+        if k == "close_app":
+            win = best_window(plan.target, a.windows(), by_title=False)
+            if win is None or _UNSAVED.search(win.title):
+                return None
+            a.close(win.hwnd)
+            return f"Closed {_pretty(plan.target)}"
+        if k in ("minimize", "maximize"):
+            if not target_hwnd:
+                return None
+            a.show(target_hwnd, 6 if k == "minimize" else 3)             # SW_MINIMIZE / SW_MAXIMIZE
+            return "Minimised" if k == "minimize" else "Maximised"
+        if k == "media":
+            a.hotkey((plan.arg,))
+            return {"mediaplaypause": "Play / pause", "medianext": "Next track", "mediaprev": "Previous track",
+                    "mediastop": "Stopped"}[plan.arg]
+        if k == "volume_step":
+            level = a.volume(lambda v: _step(v, plan.arg))
+            return f"Volume {round(level * 100)}%"
+        if k == "volume_set":
+            a.volume(lambda v: (v.SetMute(False, None), v.SetMasterVolumeLevelScalar(float(plan.arg), None)))
+            return f"Volume {round(plan.arg * 100)}%"
+        if k == "mute":
+            a.volume(lambda v: v.SetMute(bool(plan.arg), None))
+            return "Muted" if plan.arg else "Unmuted"
+        if k == "lock":
+            a.lock()
+            return "Locked"
+        return None
+
+
+def _step(vol: Any, delta: float) -> float:
+    level = min(1.0, max(0.0, float(vol.GetMasterVolumeLevelScalar()) + delta))
+    vol.SetMute(False, None)
+    vol.SetMasterVolumeLevelScalar(level, None)
+    return level
+
+
+def _pretty(name: str) -> str:
+    known = {"youtube": "YouTube", "gmail": "Gmail", "github": "GitHub", "linkedin": "LinkedIn", "vs code": "VS Code",
+             "tiktok": "TikTok", "whatsapp": "WhatsApp", "obs": "OBS"}
+    return known.get(name, " ".join(w.capitalize() for w in name.split()))
