@@ -281,7 +281,7 @@ class SkyfallApp:
             self.log.exception("instant command check failed")
             return False
         if plan is None:
-            return False
+            return self._try_open_then(text, source)
         target = self.perception.target_window()
         self.speaker.stop()
 
@@ -302,6 +302,39 @@ class SkyfallApp:
             self.speaker.say("", sound="done")
 
         threading.Thread(target=run, name="quick-command", daemon=True).start()
+        return True
+
+    def _try_open_then(self, text: str, source: str) -> bool:
+        """"open Spotify and play focus music": open Spotify here at once, and let Claude do the rest
+        while it starts. Saves Claude a whole look-and-act round just to open the app."""
+        try:
+            split = self.quick.match_open_then(text)
+        except Exception:
+            self.log.exception("instant command check failed")
+            return False
+        if split is None:
+            return False
+        plan, _rest = split
+        self.speaker.stop()
+
+        def run() -> None:
+            before = osc.front_signature()
+            try:
+                label = self.quick.run(plan)
+            except Exception:
+                self.log.exception("instant open failed: %s", plan.kind)
+                label = None
+            meta: dict = {"source": source}
+            if label is not None:
+                meta.update(done_already=label, quick_prefix=plan.kind)
+                # Let a starting app come up before Claude's first look (a switch is instant).
+                deadline = time.monotonic() + (0.0 if plan.kind == "focus" else 4.0)
+                while time.monotonic() < deadline and osc.front_signature() == before:
+                    time.sleep(0.03)
+            self.session.event("quick_command", action=f"{plan.kind}+claude", command=text, ok=label is not None)
+            self.start_task(text, None, meta)
+
+        threading.Thread(target=run, name="quick-open", daemon=True).start()
         return True
 
     # ------------------------------------------------------ notifications

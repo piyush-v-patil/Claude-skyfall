@@ -551,6 +551,14 @@ def set_click_through(hwnd: int, enable: bool) -> None:
     user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style)
 
 
+def front_signature() -> tuple[int, str]:
+    """(window, title) in front: changes when an app comes up, and when a browser opens a new tab."""
+    if not IS_WINDOWS:
+        return 0, ""
+    hwnd = foreground_window()
+    return hwnd, (window_title(hwnd) if hwnd else "")
+
+
 def root_window(hwnd: int) -> int:
     if not IS_WINDOWS or not hwnd:
         return 0

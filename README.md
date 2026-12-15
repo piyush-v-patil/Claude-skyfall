@@ -94,7 +94,7 @@ arguments on to `main.py`.
 | Speech recognition | **Parakeet** (default): NVIDIA Parakeet TDT 0.6B v2 on the CPU, 2.4 GB. **Parakeet compact**: 630 MB, slightly less accurate. **Whisper**: large-v3-turbo on the GPU. If Parakeet can't load, Skyfall uses Whisper. |
 | Answer questions directly | Questions are answered and spoken without opening a browser: from Claude's own knowledge when the answer doesn't change (facts, definitions, maths), or with Claude's web search for current things (weather, news, prices, scores, opening hours). At most two searches per question; each search costs about 1 cent, more than the browser route (a step with a screenshot is about $0.0003 on Haiku) but much faster. Questions about what's on your screen still look at the screen. |
 | Your location | Optional, for the weather and "near me": city and two-letter country code, e.g. `Pune, IN`. Your local time is always included. |
-| Instant commands | Everyday commands run straight away on your PC, with no wait for Claude and no API cost: open or switch to an app or website ("open Spotify", "switch to Chrome", "go to github.com"), close or minimise a window or tab, show the desktop, play/pause/next/previous, volume up/down/set/mute, lock the PC, and search the web or YouTube. Anything else, anything combined ("open Spotify and play focus music") and any window with unsaved work goes to Claude as usual. |
+| Instant commands | Everyday commands run straight away on your PC, with no wait for Claude and no API cost: open or switch to an app or website ("open Spotify", "switch to Chrome", "go to github.com"), close or minimise a window or tab, show the desktop, play/pause/next/previous, volume up/down/set/mute, lock the PC, and search the web or YouTube. For a combined command ("open Spotify and play focus music"), Skyfall opens the app at once and hands the rest to Claude. Anything else, and any window with unsaved work, goes to Claude as usual. |
 | Live captions | Your words appear while you talk, in a steady dictation box like a chat app's: it keeps one width and grows a line at a time (up to three, newest at the bottom). Settled words are white; the last few, which may still change, are grey. Settled stretches are locked in at natural pauses so only the newest few seconds are re-read, and a new pass starts as soon as the last one has had an equal rest (updates about every 0.8 s on a 4-core PC, faster on more cores; uses up to about half the CPU while you speak, nothing otherwise). The full transcription still runs when you let go. |
 | Test microphone | Records 4 seconds through the same path as a voice command and shows what Skyfall heard, whether your voice is too quiet or distorted, and whether audio was dropped. **Play** lets you hear the recording. |
 | Custom words | Names, apps and jargon Skyfall should recognise, separated by commas (for example `Figma, Jira`). |
@@ -258,7 +258,9 @@ a fresh screenshot and the reason, and tries again from what is really on screen
 
 - **Opening apps and websites.** Claude opens them with `open_app` and `open_url`. These start the app directly, or
   switch to it if it is already open, and open a new browser tab without any typing, so no keys can land in the
-  wrong window. If the Start menu is used instead, the next keys wait until it is actually open.
+  wrong window. They start apps directly rather than through a separate Explorer process, and wait only until
+  the app is in front (no wait when it is already open). If the Start menu is used instead, the next keys
+  wait until it is actually open.
 - **Typing.** Skyfall never types while keyboard focus is on a button, link, menu or tab, where letters would
   trigger site or app shortcuts. After a click or shortcut, it waits briefly for the text field to take focus.
 - **No duplicates.** Text that is already in the field is not typed again; it is only submitted. An Enter step

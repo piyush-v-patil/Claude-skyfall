@@ -4,6 +4,8 @@ clicking something that is now covered, racing the Start menu, and opening apps 
 from __future__ import annotations
 
 import os
+import threading
+import time
 import types
 from typing import Any
 
@@ -11,6 +13,7 @@ import numpy as np
 import pytest
 
 import agent as agent_mod
+import main
 import os_control as osc
 from config import SkyfallConfig
 from perception import HitInfo, Observation, UIElement
@@ -155,7 +158,7 @@ def test_open_app_and_open_url_actions(monkeypatch: pytest.MonkeyPatch) -> None:
     pc = FakePC()
     quick = QuickCommands(pc, apps=[AppEntry("Notepad", "Microsoft.Notepad!App")])
     calls = iter(range(1000))
-    monkeypatch.setattr(osc, "foreground_window", lambda: next(calls))      # a new window comes to the front
+    monkeypatch.setattr(osc, "front_signature", lambda: (next(calls), ""))  # a new window comes to the front
     ex, _ = _executor(HitInfo("Edit", ""))
     ex.opener = quick
     results = ex.run(_batch({"type": "open_app", "text": "Notepad"}, {"type": "open_app", "text": "spotify"},
@@ -178,3 +181,51 @@ def test_open_actions_need_text_and_are_in_the_schema() -> None:
     assert {"open_app", "open_url"} <= set(enum)
     prompt = agent_mod.system_prompt()
     assert "open_app" in prompt and "hotkey [\"win\"], type the app name" not in prompt
+
+
+def test_open_then_opens_the_app_here_and_leaves_the_rest_to_claude() -> None:
+    quick = QuickCommands(FakePC(), apps=[AppEntry("Notepad", "Microsoft.Notepad!App")])
+    plan, rest = quick.match_open_then("Open Notepad and write a shopping list")
+    assert plan.kind == "launch_app" and rest == "write a shopping list"
+    plan, rest = quick.match_open_then("open spotify, then play focus music please")
+    assert plan.kind == "focus" and plan.arg == 5 and rest == "play focus music"
+    assert quick.match_open_then("open the pod bay doors and let me in") is None
+    assert quick.match_open_then("open notepad") is None              # a plain open is an instant command
+
+
+def test_app_opens_first_then_hands_over(monkeypatch: pytest.MonkeyPatch) -> None:
+    pc = FakePC()
+    quick = QuickCommands(pc, apps=[AppEntry("Notepad", "Microsoft.Notepad!App")])
+    fronts = iter(range(1000))
+    monkeypatch.setattr(osc, "front_signature", lambda: (next(fronts), ""))
+    tasks: list[tuple[str, Any]] = []
+    app = types.SimpleNamespace(
+        quick=quick, cfg=types.SimpleNamespace(QUICK_COMMANDS=True), _busy=threading.Lock(),
+        log=types.SimpleNamespace(exception=lambda *a, **k: None), speaker=types.SimpleNamespace(stop=lambda: None),
+        session=types.SimpleNamespace(event=lambda kind, **d: None),
+        start_task=lambda text, spec, meta: tasks.append((text, meta)))
+    app._try_open_then = lambda text, source: main.SkyfallApp._try_open_then(app, text, source)
+    assert main.SkyfallApp._try_quick(app, "open notepad and type hello", "voice")
+    end = time.monotonic() + 2
+    while not tasks and time.monotonic() < end:
+        time.sleep(0.01)
+    assert pc.did == [("launch_app", "Microsoft.Notepad!App")]
+    assert tasks == [("open notepad and type hello",
+                      {"source": "voice", "done_already": "Opened Notepad", "quick_prefix": "launch_app"})]
+
+
+def test_switching_to_an_open_app_does_not_wait() -> None:
+    ex, _ = _executor(HitInfo("Edit", ""))
+    ex.opener = QuickCommands(FakePC())
+    t0 = time.monotonic()
+    assert ex.run(_batch({"type": "open_app", "text": "Spotify"}), _obs())[0].ok
+    assert time.monotonic() - t0 < 0.5
+
+
+def test_claude_is_told_what_was_already_opened() -> None:
+    cfg = SkyfallConfig(USE_GPU=False)
+    agent = agent_mod.SkyfallAgent.__new__(agent_mod.SkyfallAgent)
+    agent.cfg, agent._conversation, agent._recent = cfg, None, []
+    conv = agent._start_conversation("open notepad and type hi", _obs(), done_already="Opened Notepad")
+    intro = conv.messages[0]["content"][1]["text"]
+    assert "Already done by Skyfall before you were asked: Opened Notepad" in intro

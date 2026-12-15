@@ -500,14 +500,18 @@ class ActionExecutor:
     def _open(self, step: ActionStep) -> str:
         if self.opener is None:
             raise ValueError(f"{step.type} is not available here: use the keyboard instead")
-        before = osc.foreground_window()
+        before = osc.front_signature()
         text = (step.text or "").strip()
         detail = self.opener.open_app(text) if step.type == "open_app" else self.opener.open_url(text)
-        # Wait for it to come to the front, so whatever follows in the batch goes to it.
+        if detail.startswith("Switched"):
+            self.input._sleep(60)  # noqa: SLF001 - already running: it is in front now
+            return detail
+        # Wait for the app (or the new tab) to come up, so whatever follows in the batch goes to it.
+        # Stops as soon as it does, so a fast app costs no wait.
         deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and osc.foreground_window() == before:
-            self.input._sleep(50)  # noqa: SLF001
-        self.input._sleep(250)  # noqa: SLF001
+        while time.monotonic() < deadline and osc.front_signature() == before:
+            self.input._sleep(30)  # noqa: SLF001
+        self.input._sleep(120)  # noqa: SLF001
         return detail
 
     def _resolve(self, obs: Observation, element_id: str | None, x: float | None, y: float | None,
@@ -990,7 +994,8 @@ class SkyfallAgent:
         return final
 
     # ----------------------------------------------------------------- task
-    def _start_conversation(self, command: str, obs: Observation, spoken: bool = False) -> _Conversation:
+    def _start_conversation(self, command: str, obs: Observation, spoken: bool = False,
+                            done_already: str = "") -> _Conversation:
         prev = self._conversation
         label = "User command" if not spoken else (
             "User command (spoken - speech recognition can swap similar-sounding words, so read it by "
@@ -1010,6 +1015,9 @@ class SkyfallAgent:
             prev.ended_status = ""
             return prev
         intro = f"{label}: {command}\n{local_context(self.cfg.USER_LOCATION)}"
+        if done_already:
+            intro += (f"\nAlready done by Skyfall before you were asked: {done_already} (it is in front in the "
+                      "screenshot, or still starting). Do not open it again; carry on with the rest.")
         if self._recent:
             recent = self._recent[-self.cfg.RECENT_COMMAND_MEMORY:]
             intro += "\nRecent commands (already finished): " + " | ".join(recent)
@@ -1038,7 +1046,8 @@ class SkyfallAgent:
         conv: _Conversation | None = None
         try:
             obs = initial_obs if initial_obs is not None else self.perception.observe()
-            conv = self._start_conversation(command, obs, spoken=(meta or {}).get("source") == "voice")
+            conv = self._start_conversation(command, obs, spoken=(meta or {}).get("source") == "voice",
+                                            done_already=str((meta or {}).get("done_already", "")))
             messages = conv.messages
             deadline = time.monotonic() + self.cfg.MAX_TASK_SECONDS
             turn = 0

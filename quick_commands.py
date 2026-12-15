@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -167,6 +168,9 @@ PROCESS_ALIASES = {
 }
 _SKIP_APPS = ("uninstall", "help", "readme", "read me", "documentation", "release notes", "manual", "license",
               "website", "safe mode", "troubleshoot", "debug", "(x86)")
+# "open Spotify and play focus music": open the app here at once, then Claude does the rest.
+_OPEN_THEN = re.compile(r"^(?:open|launch|start|fire up|go to|switch to) (?:up )?(?:the |my )?(.+?)"
+                        r"(?: app| application| website| site)? (?:and then|and|then) (.+)$")
 _COMPOUND = re.compile(r"\b(?:and|then|but|after|before|with|without|except|so|while|until)\b")
 _DOMAIN = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/\S*)?$")
 _UNSAVED = re.compile(r"^\*|●|•\s|\(unsaved\)|not saved", re.I)
@@ -234,14 +238,29 @@ class WindowsActions:
         return [WindowInfo(w.hwnd, w.title, w.process) for w in self.osc.list_windows()]
 
     def launch(self, target: str) -> None:
+        self._allow_front()
         if target.startswith("~"):
             target = os.path.expanduser(target)
         os.startfile(target)  # noqa: S606 - a fixed built-in target or a folder
 
+    def _allow_front(self) -> None:
+        """Let the app we start take the foreground (Windows otherwise may just flash it in the taskbar)."""
+        import ctypes  # noqa: PLC0415
+
+        ctypes.windll.user32.AllowSetForegroundWindow(-1)                        # ASFW_ANY
+
     def launch_app(self, app_id: str) -> None:
-        subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app_id}"], creationflags=CREATE_NO_WINDOW)  # noqa: S603, S607
+        self._allow_front()
+        # ShellExecute straight into the app: no explorer.exe process to start first (that cost a few
+        # hundred ms on every launch).
+        try:
+            os.startfile(f"shell:AppsFolder\\{app_id}")  # noqa: S606 - an AppID from Get-StartApps
+        except OSError:
+            subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app_id}"],  # noqa: S603, S607
+                             creationflags=CREATE_NO_WINDOW)
 
     def open_url(self, url: str) -> None:
+        self._allow_front()
         os.startfile(url)  # noqa: S606 - http(s) only, built here
 
     def focus(self, hwnd: int) -> bool:
@@ -284,6 +303,7 @@ class QuickCommands:
     apps: list[AppEntry] = field(default_factory=list)
     cache_file: Path | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
+    _refreshed_at: float = -1e9
 
     def start(self) -> None:
         """Load the cached Start-menu list now and refresh it in the background."""
@@ -296,6 +316,7 @@ class QuickCommands:
             threading.Thread(target=self.refresh_apps, name="start-apps", daemon=True).start()
 
     def refresh_apps(self) -> None:
+        self._refreshed_at = time.monotonic()
         try:
             out = subprocess.run(
                 ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",  # noqa: S607
@@ -409,11 +430,22 @@ class QuickCommands:
         return None
 
 
+    def match_open_then(self, text: str) -> tuple[Plan, str] | None:
+        """"open X and/then <more>": (how to open X here, the rest for Claude), or None."""
+        m = _OPEN_THEN.match(normalise(text))
+        if m is None or len(m.group(1)) > 40:
+            return None
+        plan = self._resolve(Plan("open", None, m.group(1)))
+        return (plan, m.group(2)) if plan is not None else None
+
     # ---------------------------------------------------- for Claude's actions
     def open_app(self, name: str) -> str:
         """Claude's open_app: switch to the app if it is open, else start it. ValueError if unknown."""
         q = normalise(name).removeprefix("the ").removesuffix(" app")
         plan = self._resolve(Plan("open", None, q)) if q else None
+        if plan is None and q and sys.platform == "win32" and time.monotonic() - self._refreshed_at > 60:
+            self.refresh_apps()                         # installed since the list was made?
+            plan = self._resolve(Plan("open", None, q))
         if plan is None:
             raise ValueError(f"no app called {name!r} in the Start menu: use the name exactly as Windows shows "
                              "it, or open it with win, type the name, enter")
