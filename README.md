@@ -278,7 +278,7 @@ and reports it instead of failing silently.
 ## Architecture
 
 ```text
- hotkey down ──► VoiceCommandListener ──► mic ring buffer (300 ms pre-roll, stream always open)
+ hotkey down ──► VoiceCommandListener ──► mic ring buffer (600 ms pre-roll, 300 ms right after Skyfall spoke; stream always open)
                                                 │ release
                                                 ▼
                                       Whisper or Parakeet (GPU / CPU)

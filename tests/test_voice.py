@@ -166,7 +166,7 @@ def test_recording_continues_briefly_after_release(monkeypatch: pytest.MonkeyPat
         on_state=lambda *_: None, on_level=lambda _v: None)
     events: list[tuple[str, float]] = []
     monkeypatch.setattr(listener.recorder, "_stream", object())          # pretend the mic is open
-    monkeypatch.setattr(listener.recorder, "start", lambda: events.append(("start", time.perf_counter())))
+    monkeypatch.setattr(listener.recorder, "start", lambda *_a: events.append(("start", time.perf_counter())))
     monkeypatch.setattr(listener.recorder, "stop", lambda: (events.append(("stop", time.perf_counter())),
                                                              np.ones(16000, np.float32) * 0.1)[1])
     monkeypatch.setattr(listener.transcriber, "transcribe", lambda _a: "open notepad")
@@ -200,7 +200,7 @@ def test_live_captions_while_talking(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(listener.transcriber, "transcribe", fake_transcribe)
     monkeypatch.setattr(listener.recorder, "_stream", object())
     monkeypatch.setattr(listener.recorder, "snapshot", lambda: np.full(16000, 0.1, np.float32))
-    monkeypatch.setattr(listener.recorder, "start", lambda: None)
+    monkeypatch.setattr(listener.recorder, "start", lambda *_a: None)
     listener.on_press()
     time.sleep(0.5)
     listener.cancel()                      # released: the loop stops
@@ -260,7 +260,7 @@ def test_captions_lock_in_settled_speech(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(listener.transcriber, "transcribe", fake)
     monkeypatch.setattr(listener.recorder, "_stream", object())
     monkeypatch.setattr(listener.recorder, "snapshot", snapshot)
-    monkeypatch.setattr(listener.recorder, "start", lambda: None)
+    monkeypatch.setattr(listener.recorder, "start", lambda *_a: None)
     listener.on_press()
     time.sleep(0.6)
     listener.cancel()
@@ -343,3 +343,27 @@ def test_truncated_command_is_rejected(listener: VoiceCommandListener, monkeypat
     listener._pool.shutdown(wait=True)
     assert errors[-1] == "error"
     assert not commands
+
+
+def test_preroll_is_longer_but_skips_skyfalls_own_voice(monkeypatch) -> None:  # noqa: ANN001
+    vi = voice_input
+    cfg = SkyfallConfig(USE_GPU=False)
+    assert cfg.AUDIO_PREROLL_MS == 600
+    rec = vi.AudioRecorder(cfg)
+    ramp = np.arange(cfg.AUDIO_PREROLL_MS * 16, dtype=np.float32) / 1e5          # 0.6 s, oldest first
+    for i in range(0, ramp.size, 320):
+        rec._callback(ramp[i:i + 320].reshape(-1, 1), 320, None, None)
+    rec.start(0.3)
+    kept = rec.stop()
+    assert kept.size == 4800 and kept[-1] == ramp[-1]                   # the newest 0.3 s only
+    lst = vi.VoiceCommandListener.__new__(vi.VoiceCommandListener)
+    lst.cfg = cfg
+    now = time.monotonic()
+    lst._sound_at = lambda: now - 0.05                                  # Skyfall just spoke
+    assert lst._preroll_limit() == vi.SHORT_PREROLL_S
+    lst._sound_at = lambda: now - 0.6                                   # quiet for a little while
+    assert vi.SHORT_PREROLL_S < lst._preroll_limit() < 0.6
+    lst._sound_at = lambda: now - 30                                    # quiet: the full 0.6 s
+    assert lst._preroll_limit() is None
+    lst._sound_at = None
+    assert lst._preroll_limit() is None

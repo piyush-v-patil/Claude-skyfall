@@ -264,10 +264,12 @@ class AudioRecorder:
     def available(self) -> bool:
         return self._stream is not None
 
-    def start(self) -> None:
+    def start(self, max_preroll_s: float | None = None) -> None:
         with self._lock:
             # Seed the buffer with the pre-roll, oldest sample first.
             pre = np.concatenate((self._preroll[self._preroll_pos:], self._preroll[:self._preroll_pos]))
+            if max_preroll_s is not None:
+                pre = pre[len(pre) - min(len(pre), int(max_preroll_s * self.sr)):]
             self._buf[:len(pre)] = pre
             self._preroll.fill(0)  # Never replay the previous command's lead-in.
             self.truncated = False
@@ -288,6 +290,8 @@ class AudioRecorder:
         return audio
 
 
+SHORT_PREROLL_S = 0.3        # the pre-roll right after Skyfall has spoken (what it always was before)
+SPEAKER_TAIL_S = 0.15        # sound still leaving the speakers after the last write
 PARAKEET_MAX_S = 20.0                          # the ONNX export handles ~20-30 s per call
 
 
@@ -511,7 +515,10 @@ class VoiceCommandListener:
         on_state: Callable[[str, dict], None],
         on_level: Callable[[float], None],
         on_caption: Callable[[str], None] | None = None,
+        sound_at: Callable[[], float] | None = None,
     ) -> None:
+        # When Skyfall's own voice last played (time.monotonic()), so the pre-roll can leave it out.
+        self._sound_at = sound_at
         self.cfg = cfg
         self._on_caption = on_caption if cfg.LIVE_CAPTIONS else None
         self._caption_gen = 0
@@ -607,7 +614,7 @@ class VoiceCommandListener:
                 self._pool.submit(self.transcriber.restore_gpu)
             if self._should_duck():
                 self.ducker.duck()
-            self.recorder.start()
+            self.recorder.start(self._preroll_limit())
             self._phase = "recording"
             if self.cfg.QUICK_COMMANDS:
                 # Route locally first. The agent captures a current frame if it needs one.
@@ -620,6 +627,18 @@ class VoiceCommandListener:
                 self._caption_gen += 1
                 threading.Thread(target=self._caption_loop, args=(self._caption_gen,), name="live-captions",
                                  daemon=True).start()
+
+    def _preroll_limit(self) -> float | None:
+        """The full pre-roll catches words started before the press. Right after Skyfall has spoken,
+        keep only the short one it always had, so its own voice isn't heard as the start of yours."""
+        if self._sound_at is None:
+            return None
+        try:
+            quiet_for = time.monotonic() - self._sound_at() - SPEAKER_TAIL_S
+        except Exception:  # noqa: BLE001
+            return None
+        full = self.cfg.AUDIO_PREROLL_MS / 1000
+        return None if quiet_for >= full else max(SHORT_PREROLL_S, quiet_for)
 
     def _caption_loop(self, gen: int) -> None:
         """Live captions, like dictation in a chat app: what has settled is locked in, only the newest

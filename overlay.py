@@ -221,7 +221,9 @@ class OverlayWindow(QWidget):
         self._fade.finished.connect(self._after_fade)
 
         self._ticker = QTimer(self)
-        self._ticker.setInterval(34)
+        # 60 fps while something moves (listening, working). It stops by itself when nothing does, so
+        # this costs nothing at rest; at 30 fps the waveform, spinner and glow looked choppy.
+        self._ticker.setInterval(16)
         self._ticker.timeout.connect(self._tick)
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
@@ -774,7 +776,7 @@ class OverlayWindow(QWidget):
         self.update()
 
     def _step_bars(self) -> None:
-        """Ease each waveform bar toward its target so the motion stays smooth at 30 fps."""
+        """Ease each waveform bar toward its target so the motion stays smooth at 60 fps."""
         t = self.phase
         loud = _clamp01(self.level * 1.7)
         for i in range(N_BARS):

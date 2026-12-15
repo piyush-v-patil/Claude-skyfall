@@ -61,7 +61,9 @@ class SkyfallConfig:
     SPEECH_VOCAB: str = ""
     AUDIO_SAMPLE_RATE: int = 16000
     AUDIO_MAX_SECONDS: int = 30
-    AUDIO_PREROLL_MS: int = 300
+    # Audio kept from just before the talk key goes down. People often start a word a moment before
+    # the press registers: at 300 ms a start 0.5 s early lost its first words in a third of tests.
+    AUDIO_PREROLL_MS: int = 600
     # Keep listening this long after the talk key is released (people let go on the last word).
     AUDIO_POSTROLL_MS: int = 300
     AUDIO_MIN_MS: int = 250

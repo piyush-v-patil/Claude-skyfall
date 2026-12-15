@@ -142,7 +142,8 @@ class SkyfallApp:
         if cfg.ENABLE_VOICE:
             self.voice = VoiceCommandListener(
                 cfg, speculative_capture=self._speculative_capture, on_command=self._on_voice_command,
-                on_state=self.ui.state, on_level=self.ui.level, on_caption=self.ui.caption)
+                on_state=self.ui.state, on_level=self.ui.level, on_caption=self.ui.caption,
+                sound_at=lambda: self.speaker.sound_at)
             self.voice.start()
         self._talk_spec = cfg.HOTKEY_VOICE
         self._wire_mic_switch(cfg.HOTKEY_VOICE)

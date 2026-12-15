@@ -198,6 +198,7 @@ class Speaker:
         self._audio: queue.Queue[tuple[int, np.ndarray | None]] = queue.Queue(maxsize=4)
         self._stopped = threading.Event()
         self._closing = False
+        self.sound_at = 0.0             # time.monotonic() of the last sound sent to the speakers
         threading.Thread(target=self._synth_loop, name="tts-synth", daemon=True).start()
         threading.Thread(target=self._play_loop, name="tts-play", daemon=True).start()
 
@@ -313,6 +314,7 @@ class Speaker:
                         close(True)
                         break
                     out.write(samples[i:i + block].reshape(-1, 1))
+                    self.sound_at = time.monotonic()
                 last = time.monotonic()
             except Exception as exc:  # noqa: BLE001 - no output device
                 log.warning("could not play speech: %s", exc)
