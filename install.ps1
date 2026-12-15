@@ -97,7 +97,8 @@ function Invoke-Native([string]$Exe, [string[]]$Arguments, [string]$What, [switc
 # ----------------------------------------------------------------------------- python discovery
 function Get-PyVersion([string]$Exe, [string[]]$PreArgs) {
     try {
-        $out = & $Exe @PreArgs -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>$null
+        # No double quotes in the code: Windows PowerShell 5.1 strips them from native arguments.
+        $out = & $Exe @PreArgs -c 'import sys; print(*sys.version_info[:3], sep=chr(46))' 2>$null
         if ($LASTEXITCODE -eq 0 -and $out) { return [version]($out | Select-Object -First 1).Trim() }
     } catch { }
     return $null
