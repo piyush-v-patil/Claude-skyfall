@@ -86,6 +86,8 @@ arguments on to `main.py`.
 | Claude account | Shows whether Skyfall is connected and lets you sign in again or switch to an API key. |
 | Voice input | Hold-to-talk on or off. Off: type commands only. |
 | Microphone | Which microphone to listen to. **Windows default** follows your sound settings. |
+| Test microphone | Records 4 seconds through the same path as a voice command and shows what Skyfall heard, whether your voice is too quiet or distorted, and whether audio was dropped. **Play** lets you hear the recording. |
+| Custom words | Names, apps and jargon Skyfall should recognise, separated by commas (for example `Figma, Jira`). |
 | Echo cancellation | Removes your PC's own sound from the microphone, so you can talk over videos, music and calls. Skyfall listens to the speaker mix (Windows loopback) and subtracts it with the WebRTC echo canceller. Nothing is recorded or sent anywhere. |
 | While you talk | What happens to PC sound while you hold the talk key. **Automatic** (default) mutes it only when echo cancellation is not running; **Mute PC sound**, **Lower PC sound** or **Leave it** always apply. Sound comes back when you let go. |
 | Filter background sound | Ignores music, videos and other non-speech audio the microphone picks up. |
@@ -284,6 +286,7 @@ These tests run on any OS. They cover:
 | `Not signed in` | Open Skyfall from its shortcut and it will offer to sign you in, or run `install.bat -SignIn`. |
 | Windows shows a security warning when you open `install.bat` | Files from a downloaded ZIP are marked as coming from the internet. Choose **Run**, or right-click the ZIP, choose **Properties**, tick **Unblock**, then extract it again. The installer unblocks the extracted files itself. |
 | Installer says Python is missing and `winget` is unavailable | Install Python 3.12 from python.org and tick **Add python.exe to PATH**, then run `install.bat` again. |
+| Skyfall hears similar-sounding words | Open Settings and use **Test microphone**. It tells you if the right microphone is selected, if your voice is too quiet, if audio is dropped, and if the slower CPU speech model is in use. Add names and app names you use to **Custom words**. Keep holding the talk key until you finish the last word (Skyfall listens 0.3 s longer to help). |
 | Voice commands are missed or garbled while the PC is playing sound | Turn on **Echo cancellation** and **Filter background sound** in Settings. If it is still unreliable at high volume, set **While you talk** to **Mute PC sound**. Headphones stop the problem completely. If your PC is still quiet after using Skyfall, open Skyfall again: it restores the sound level it changed. |
 | Games stutter while Skyfall is running | Update Skyfall: since this version it no longer captures the screen or repaints while idle. Keep **Game mode** on. If a game still stutters, turn off **Resting handle**. |
 | Installed on CPU, then got a GPU or a newer NVIDIA driver | Run `install.bat` again. It detects the GPU and switches the shortcut to the GPU pipeline. |

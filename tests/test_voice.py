@@ -5,14 +5,18 @@ from __future__ import annotations
 import dataclasses
 import os
 import sys
+import time
+from concurrent.futures import Future
 
+import numpy as np
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import audio_duck as ad
 from config import SkyfallConfig
-from voice_input import is_hallucination
+from settings_window import describe_mic_test
+from voice_input import VoiceCommandListener, is_hallucination, normalise_level, vocabulary_prompt
 
 
 @pytest.mark.parametrize(
@@ -106,3 +110,62 @@ def test_ducker_is_inert_when_off_or_not_windows() -> None:
 def test_invalid_duck_mode_is_rejected() -> None:
     with pytest.raises(ValueError):
         dataclasses.replace(SkyfallConfig(), AUDIO_DUCK_MODE="loud").validate()
+
+
+def test_quiet_speech_is_brought_up_but_silence_is_left_alone() -> None:
+    t = np.linspace(0, 1, 16000, dtype=np.float32)
+    quiet = (0.03 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+    louder = normalise_level(quiet)
+    assert 0.45 < float(np.percentile(np.abs(louder), 99.5)) <= 0.51
+    faint = (0.001 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+    assert float(np.max(np.abs(normalise_level(faint)))) <= 0.0201     # gain is capped at 20x
+    silence = np.zeros(16000, dtype=np.float32)
+    assert np.array_equal(normalise_level(silence), silence)
+    loud = (0.8 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
+    assert np.array_equal(normalise_level(loud), loud)          # never turned down
+
+
+def test_a_key_click_does_not_set_the_gain() -> None:
+    voice = (0.02 * np.random.default_rng(0).standard_normal(16000)).astype(np.float32)
+    voice[100] = 0.9                                               # one sharp click
+    assert float(np.percentile(np.abs(normalise_level(voice)), 99.5)) > 0.3
+
+
+def test_vocabulary_prompt() -> None:
+    assert vocabulary_prompt("") == ""
+    assert vocabulary_prompt(" Figma, Jira ,,Grafana ") == "Figma, Jira, Grafana."
+
+
+def test_mic_test_verdicts() -> None:
+    ok = describe_mic_test({"text": "open chrome", "level": 0.3, "dropped": 0, "device": "cuda:x"})
+    assert ok == "Heard: “open chrome”"
+    weak = describe_mic_test({"text": "", "level": 0.002, "dropped": 3, "device": "cpu:small.en"})
+    assert "Heard nothing" in weak and "Almost no sound" in weak
+    assert "dropped 3" in weak and "CPU speech model" in weak
+
+
+def test_recording_continues_briefly_after_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = dataclasses.replace(SkyfallConfig(), ECHO_CANCEL=False, AUDIO_DUCK_MODE="off", AUDIO_POSTROLL_MS=200)
+    commands: list[str] = []
+    done = Future()
+    listener = VoiceCommandListener(
+        cfg, speculative_capture=lambda: None,
+        on_command=lambda text, _spec, _meta: (commands.append(text), done.set_result(True)),
+        on_state=lambda *_: None, on_level=lambda _v: None)
+    events: list[tuple[str, float]] = []
+    monkeypatch.setattr(listener.recorder, "_stream", object())          # pretend the mic is open
+    monkeypatch.setattr(listener.recorder, "start", lambda: events.append(("start", time.perf_counter())))
+    monkeypatch.setattr(listener.recorder, "stop", lambda: (events.append(("stop", time.perf_counter())),
+                                                             np.ones(16000, np.float32) * 0.1)[1])
+    monkeypatch.setattr(listener.transcriber, "transcribe", lambda _a: "open notepad")
+
+    listener.on_press()
+    time.sleep(0.3)
+    released = time.perf_counter()
+    listener.on_release()
+    listener.on_press()                   # pressed again during the post-roll: ignored
+    assert done.result(timeout=3)
+    assert commands == ["open notepad"]
+    assert [e for e, _ in events] == ["start", "stop"]
+    assert events[1][1] - released >= 0.19
+    listener.stop()

@@ -62,6 +62,28 @@ def is_hallucination(text: str) -> bool:
     return _normalise(text) in HALLUCINATIONS
 
 
+def normalise_level(audio: np.ndarray, target: float = 0.5, max_gain: float = 20.0) -> np.ndarray:
+    """Bring quiet speech up to a steady level, as browser dictation's auto-gain does.
+
+    Uses the 99.5th percentile rather than the peak, so a key click doesn't set the gain.
+    """
+    if audio.size == 0:
+        return audio
+    level = float(np.percentile(np.abs(audio), 99.5))
+    if level < 1e-4:
+        return audio                       # silence: nothing to bring up
+    gain = min(max_gain, target / level)
+    if gain <= 1.0:
+        return audio
+    return np.clip(audio * gain, -1.0, 1.0).astype(np.float32)
+
+
+def vocabulary_prompt(words: str) -> str:
+    """Whisper prompt from the user's custom words: biases recognition toward their spelling."""
+    items = [w.strip() for w in words.replace("\n", ",").split(",") if w.strip()]
+    return ", ".join(items[:60]) + "." if items else ""
+
+
 def list_input_devices() -> list[str]:
     """Microphone names for the Settings window (same host API as the Windows default input)."""
     try:
@@ -116,10 +138,11 @@ class AudioRecorder:
         self._on_level = on_level
         self._device_name = cfg.AUDIO_INPUT_DEVICE
         self.error: str | None = None
+        self.overflows = 0          # audio blocks Windows dropped during the current recording
 
     def _callback(self, indata, frames, time_info, status) -> None:  # noqa: ANN001 - sounddevice API
         if status and status.input_overflow:
-            log.debug("audio input overflow")
+            self.overflows += 1
         mono = indata[:, 0] if indata.ndim > 1 else indata
         if self.echo is not None:
             try:
@@ -155,7 +178,9 @@ class AudioRecorder:
         try:
             self._stream = sd.InputStream(samplerate=self.sr, channels=1, dtype="float32",
                                           device=_resolve_input_device(self._device_name),
-                                          blocksize=int(self.sr * 0.02), latency="low",
+                                          # "high" = a bigger host buffer: a busy moment elsewhere in
+                                          # Skyfall can't make Windows drop pieces of speech.
+                                          blocksize=int(self.sr * 0.02), latency="high",
                                           callback=self._callback)
             self._stream.start()
         except Exception as exc:  # noqa: BLE001 - no mic / exclusive mode
@@ -182,6 +207,7 @@ class AudioRecorder:
             pre = np.concatenate((self._preroll[self._preroll_pos:], self._preroll[:self._preroll_pos]))
             self._buf[:len(pre)] = pre
             self._n = len(pre)
+            self.overflows = 0
             self._recording = True
 
     def stop(self) -> np.ndarray:
@@ -270,13 +296,17 @@ class Transcriber:
     def transcribe(self, audio: np.ndarray) -> str:
         if not self.ready.wait(timeout=60) or self._model is None:
             raise RuntimeError(f"speech model not available: {self.error}")
+        audio = normalise_level(audio)
+        prompt = vocabulary_prompt(self.cfg.SPEECH_VOCAB)
         with self._gpu_lock:
             self.restore_gpu()      # no-op unless game mode moved it off the GPU
             name = self.device.split(":", 1)[1].split("/", 1)[0]
             segments, _info = self._model.transcribe(
-                audio, beam_size=1, best_of=1, language=self._language(name),
+                audio, beam_size=self.cfg.WHISPER_BEAM_SIZE, best_of=1, language=self._language(name),
+                initial_prompt=prompt or None,
                 vad_filter=self.cfg.WHISPER_VAD,
-                vad_parameters={"threshold": 0.5, "min_silence_duration_ms": 400, "speech_pad_ms": 250},
+                # Gentle: on short commands a strict VAD trims soft word starts and endings.
+                vad_parameters={"threshold": 0.35, "min_silence_duration_ms": 1000, "speech_pad_ms": 400},
                 condition_on_previous_text=False, without_timestamps=True, temperature=0.0)
             kept = [s.text.strip() for s in segments
                     # Whisper's own "probably not speech" signal, e.g. music under the voice.
@@ -316,6 +346,7 @@ class VoiceCommandListener:
         self._pressed_at = 0.0
         self._spec_future: Future | None = None
         self._active = False
+        self._postroll = False
         self.enabled = True
 
     def start(self) -> None:
@@ -329,6 +360,28 @@ class VoiceCommandListener:
         self.ducker.close()
         self._pool.shutdown(wait=False, cancel_futures=True)
 
+    def test_microphone(self, seconds: float = 4.0) -> dict:
+        """Record through the exact voice-command path and report what Skyfall heard (Settings)."""
+        if self._active or self._postroll:
+            raise RuntimeError("busy - release the talk key first")
+        if not self.recorder.available:
+            raise RuntimeError(f"microphone unavailable: {self.recorder.error}")
+        self._active = True
+        try:
+            if self._should_duck():
+                self.ducker.duck()
+            self.recorder.start()
+            time.sleep(seconds)
+            audio = self.recorder.stop()
+            self.ducker.restore()
+        finally:
+            self._active = False
+        dropped = self.recorder.overflows
+        text = self.transcriber.transcribe(audio) if audio.size else ""
+        level = float(np.percentile(np.abs(audio), 99.5)) if audio.size else 0.0
+        return {"text": text, "audio": audio, "level": level, "dropped": dropped,
+                "echo": bool(self.echo is not None and self.echo.active), "device": self.transcriber.device}
+
     def _should_duck(self) -> bool:
         if self.cfg.AUDIO_DUCK_MODE != "auto":
             return True
@@ -337,7 +390,7 @@ class VoiceCommandListener:
 
     # ------------------------------------------------------------ hotkey side
     def on_press(self) -> None:
-        if not self.enabled or self._active:
+        if not self.enabled or self._active or self._postroll:
             return
         if not self.recorder.available:
             self._on_state("error", {"message": f"Microphone unavailable: {self.recorder.error}"})
@@ -357,18 +410,35 @@ class VoiceCommandListener:
         if not self._active:
             return
         self._active = False
-        audio = self.recorder.stop()
-        self.ducker.restore()
         held_ms = (time.perf_counter() - self._pressed_at) * 1000
         spec = self._spec_future
         self._spec_future = None
-        if held_ms < self.cfg.AUDIO_MIN_MS or audio.size < self.cfg.AUDIO_SAMPLE_RATE * 0.2:
+        if held_ms < self.cfg.AUDIO_MIN_MS:
+            self.recorder.stop()
+            self.ducker.restore()
             self._on_state("idle", {"message": "Hold the key while you speak"})
             return
         self._on_state("transcribing", {})
-        self._pool.submit(self._finish, audio, spec, held_ms)
+        self._postroll = True       # a new press waits until this recording is closed
+        self._pool.submit(self._finish, spec, held_ms)
 
-    def _finish(self, audio: np.ndarray, spec: Future | None, held_ms: float) -> None:
+    def _stop_after_postroll(self) -> np.ndarray:
+        try:
+            time.sleep(self.cfg.AUDIO_POSTROLL_MS / 1000)   # catch the last word: people let go early
+            audio = self.recorder.stop()
+            self.ducker.restore()
+        finally:
+            self._postroll = False
+        if self.recorder.overflows:
+            log.warning("microphone: Windows dropped %d audio block(s) during this command",
+                        self.recorder.overflows)
+        return audio
+
+    def _finish(self, spec: Future | None, held_ms: float) -> None:
+        audio = self._stop_after_postroll()
+        if audio.size < self.cfg.AUDIO_SAMPLE_RATE * 0.2:
+            self._on_state("idle", {"message": "Hold the key while you speak"})
+            return
         try:
             with Stopwatch() as sw:
                 text = self.transcriber.transcribe(audio)
@@ -382,5 +452,6 @@ class VoiceCommandListener:
         if spec is None:
             spec = Future()
             spec.set_result(None)
-        meta = {"stt_ms": sw.ms, "speech_ms": held_ms, "stt_device": self.transcriber.device}
+        meta = {"stt_ms": sw.ms, "speech_ms": held_ms, "stt_device": self.transcriber.device,
+                "mic_peak": round(float(np.max(np.abs(audio))), 3), "mic_dropped": self.recorder.overflows}
         self._on_command(text, spec, meta)

@@ -741,21 +741,24 @@ class SkyfallAgent:
         return final
 
     # ----------------------------------------------------------------- task
-    def _start_conversation(self, command: str, obs: Observation) -> _Conversation:
+    def _start_conversation(self, command: str, obs: Observation, spoken: bool = False) -> _Conversation:
         prev = self._conversation
+        label = "User command" if not spoken else (
+            "User command (spoken - speech recognition can swap similar-sounding words, so read it by "
+            "sound and by what is on screen, e.g. 'open crow' -> Chrome)")
         resume = (prev is not None and prev.ended_status in ("needs_user", "limit")
                   and time.monotonic() - prev.ended_at < 300)
         if resume:
             assert prev is not None
             turn = prev.turn_counter
             prev.messages.append({"role": "user", "content": [
-                {"type": "text", "text": f"User follow-up: {command}"},
+                {"type": "text", "text": f"{label.replace('User command', 'User follow-up')}: {command}"},
                 *observation_blocks(obs, turn),
             ]})
             prev.command = f"{prev.command} → {command}"
             prev.ended_status = ""
             return prev
-        intro = f"User command: {command}"
+        intro = f"{label}: {command}"
         if self._recent:
             recent = self._recent[-self.cfg.RECENT_COMMAND_MEMORY:]
             intro += "\nRecent commands (already finished): " + " | ".join(recent)
@@ -779,7 +782,7 @@ class SkyfallAgent:
         conv: _Conversation | None = None
         try:
             obs = initial_obs if initial_obs is not None else self.perception.observe()
-            conv = self._start_conversation(command, obs)
+            conv = self._start_conversation(command, obs, spoken=(meta or {}).get("source") == "voice")
             messages = conv.messages
             deadline = time.monotonic() + self.cfg.MAX_TASK_SECONDS
             turn = 0

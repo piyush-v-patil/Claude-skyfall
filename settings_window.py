@@ -114,6 +114,25 @@ def _button(text: str, kind: str = "") -> QPushButton:
     return b
 
 
+def describe_mic_test(result: dict) -> str:
+    """Plain-language verdict for the Settings microphone test."""
+    text = (result.get("text") or "").strip()
+    lines = [f"Heard: \u201c{text}\u201d" if text else "Heard nothing."]
+    level = float(result.get("level", 0.0))
+    if level < 0.01:
+        lines.append("Almost no sound reached Skyfall. Check the Microphone choice above, or that the mic "
+                     "isn't muted in Windows.")
+    elif level < 0.05:
+        lines.append("Your voice is quiet. Move closer, or raise the microphone level in Windows Sound settings.")
+    elif level > 0.95:
+        lines.append("Your voice is so loud it distorts. Lower the microphone level in Windows Sound settings.")
+    if result.get("dropped"):
+        lines.append(f"Windows dropped {result['dropped']} piece(s) of audio while recording.")
+    if str(result.get("device", "")).startswith("cpu"):
+        lines.append("Using the smaller CPU speech model. Turn on GPU acceleration for better accuracy.")
+    return "\n".join(lines)
+
+
 class ToggleSwitch(QAbstractButton):
     """An animated on/off switch."""
 
@@ -307,9 +326,11 @@ class SettingsWindow(QWidget):
     POSITIONS = (("bottom_center", "Bottom center"), ("top_center", "Top center"), ("bottom_right", "Bottom right"))
 
     def __init__(self, cfg: Any, on_restart: Callable[[], None], on_open_logs: Callable[[], None],
-                 icon: QIcon | None = None) -> None:
+                 icon: QIcon | None = None, on_mic_test: Callable[[], dict] | None = None) -> None:
         super().__init__(None)
         self.cfg = cfg
+        self._on_mic_test = on_mic_test
+        self._mic_audio: Any = None
         self._on_restart = on_restart
         self._icon = icon
         self.setObjectName("root")
@@ -351,6 +372,8 @@ class SettingsWindow(QWidget):
                              f"Hold {self._keys(cfg.HOTKEY_VOICE)} and speak. Off: type commands only.", True),
             self._combo_row("AUDIO_INPUT_DEVICE", "Microphone", "Which microphone Skyfall listens to.",
                             [("", "Windows default"), *((n, n) for n in self._microphones())]),
+            self._mic_test_row(),
+            self._vocab_row(),
             self._toggle_row("ECHO_CANCEL", "Echo cancellation",
                              "Remove your PC's own sound from the microphone, so you can talk over "
                              "videos and music.", True),
@@ -510,6 +533,64 @@ class SettingsWindow(QWidget):
         combo.setMaximumWidth(220)
         combo.currentIndexChanged.connect(lambda _i: self._save(field, combo.currentData(), True))
         return self._row(name, desc, combo)
+
+    # ------------------------------------------------------ microphone test
+    def _mic_test_row(self) -> QWidget:
+        self.mic_btn = _button("Test")
+        self.mic_play = _button("Play", "link")
+        self.mic_play.hide()
+        self.mic_btn.clicked.connect(self._start_mic_test)
+        self.mic_play.clicked.connect(self._play_mic_test)
+        row = self._row("Test microphone", "Press Test and say a command. Skyfall shows exactly what it heard.",
+                        self._wrap(self.mic_play, self.mic_btn))
+        self.mic_result = row.findChildren(QLabel)[-1]
+        if self._on_mic_test is None:
+            self.mic_btn.setEnabled(False)
+            self.mic_result.setText("Turn on Voice input (and restart) to test the microphone.")
+        return row
+
+    def _start_mic_test(self) -> None:
+        if self._on_mic_test is None:
+            return
+        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+        self.mic_btn.setEnabled(False)
+        self.mic_play.hide()
+        self.mic_result.setText("Listening for 4 seconds - say a command now...")
+        pool = ThreadPoolExecutor(max_workers=1)
+        future = pool.submit(self._on_mic_test)
+        pool.shutdown(wait=False)
+
+        def poll() -> None:
+            if not future.done():
+                QTimer.singleShot(100, poll)
+                return
+            self.mic_btn.setEnabled(True)
+            try:
+                result = future.result()
+            except Exception as exc:  # noqa: BLE001
+                self.mic_result.setText(f"Test failed: {exc}")
+                return
+            self._mic_audio = result.get("audio")
+            self.mic_play.setVisible(self._mic_audio is not None and len(self._mic_audio) > 0)
+            self.mic_result.setText(describe_mic_test(result))
+
+        QTimer.singleShot(4100, poll)
+
+    def _play_mic_test(self) -> None:
+        try:
+            import sounddevice as sd  # noqa: PLC0415
+
+            sd.play(self._mic_audio, int(self.cfg.AUDIO_SAMPLE_RATE))
+        except Exception as exc:  # noqa: BLE001
+            self.mic_result.setText(f"Couldn't play the recording: {exc}")
+
+    def _vocab_row(self) -> QWidget:
+        edit = QLineEdit(str(getattr(self.cfg, "SPEECH_VOCAB", "")))
+        edit.setPlaceholderText("e.g. Figma, Jira, Grafana")
+        edit.setFixedWidth(220)
+        edit.editingFinished.connect(lambda: self._save("SPEECH_VOCAB", edit.text().strip(), True))
+        return self._row("Custom words", "Names and words Skyfall should recognise, separated by commas.", edit)
 
     def _spin_row(self, field: str, name: str, desc: str, lo: int, hi: int, suffix: str) -> QWidget:
         sp = QSpinBox()

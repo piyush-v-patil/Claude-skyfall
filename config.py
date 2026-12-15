@@ -53,9 +53,14 @@ class SkyfallConfig:
     WHISPER_MODEL_CPU: str = "small.en"
     WHISPER_COMPUTE_CPU: str = "int8"
     WHISPER_LANGUAGE: str = "en"
+    WHISPER_BEAM_SIZE: int = 1            # beam 5 measured no better on large-v3-turbo, and slower
+    # Extra words to recognise (names, apps, jargon), comma separated - Settings > Custom words.
+    SPEECH_VOCAB: str = ""
     AUDIO_SAMPLE_RATE: int = 16000
     AUDIO_MAX_SECONDS: int = 30
     AUDIO_PREROLL_MS: int = 300
+    # Keep listening this long after the talk key is released (people let go on the last word).
+    AUDIO_POSTROLL_MS: int = 300
     AUDIO_MIN_MS: int = 250
     # Microphone name as Windows lists it ("" = the Windows default input device).
     AUDIO_INPUT_DEVICE: str = ""

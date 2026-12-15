@@ -341,7 +341,8 @@ class SkyfallApp:
         if self._settings_window is None:
             self._settings_window = SettingsWindow(
                 self.cfg, on_restart=self.restart, on_open_logs=self.open_logs,
-                icon=self.ui.tray.icon())
+                icon=self.ui.tray.icon(),
+                on_mic_test=self.voice.test_microphone if self.voice is not None else None)
         win = self._settings_window
         win.show()
         win.raise_()
