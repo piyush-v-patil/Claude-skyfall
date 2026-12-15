@@ -62,7 +62,7 @@ The installer does everything else and is safe to run again; every step is idemp
 | GPU | Detects your NVIDIA GPU and driver. On driver 570+ (needed for RTX 50-series / Blackwell sm_120) it installs PyTorch with CUDA 12.8; with no NVIDIA GPU it sets up the CPU pipeline and skips the 3 GB download. |
 | Dependencies | `pip install -r requirements.txt` |
 | Verify | Runs `tools/check_install.py`: imports every package, checks the GPU path, monitors and microphone, then downloads and warms up the Whisper speech model. |
-| Credentials | Keeps an existing `ANTHROPIC_API_KEY` or `ant auth login` sign-in. Otherwise you can paste an API key (input is hidden). It is saved only to your Windows user environment, never to a file in this folder. |
+| Connect to Claude | Keeps an existing `ANTHROPIC_API_KEY` or browser sign-in. Otherwise it downloads the Anthropic CLI and signs you in with your browser, or lets you paste an API key (input hidden; saved to your Windows user environment, never to a file). This needs a Claude Console account (platform.claude.com). A Claude.ai or Claude Code subscription can't be used by other apps. If you skip this step, the Skyfall shortcut asks you to sign in when it starts. |
 | Shortcuts | Adds **Claude-Skyfall** to the Desktop and the Start menu, then offers to launch it. |
 
 After that, start Skyfall from the shortcut or with **`run.bat`**. `run.bat` passes extra arguments on to `main.py`.
@@ -242,7 +242,7 @@ These tests run on any OS. They cover:
 | `faster-whisper ... on cuda failed` | CTranslate2 could not load CUDA 12 / cuDNN 9 or lacks Blackwell kernels. Skyfall falls back to CPU INT8 automatically. Upgrade `ctranslate2` for GPU speech. |
 | Clicks land in the wrong place | Run with `--debug-frames` and inspect the annotated frames. Check the banner's `dpi awareness` reads `per-monitor-v2`. |
 | `SendInput injected 0/…` | The target is elevated or a UAC prompt is up. Run Skyfall elevated, or handle the prompt yourself. |
-| `Not signed in` | Run `ant auth login` or set `ANTHROPIC_API_KEY`. |
+| `Not signed in` | Open Skyfall from its shortcut and it will offer to sign you in, or run `install.bat -SignIn`. |
 | Windows shows a security warning when you open `install.bat` | Files from a downloaded ZIP are marked as coming from the internet. Choose **Run**, or right-click the ZIP, choose **Properties**, tick **Unblock**, then extract it again. The installer unblocks the extracted files itself. |
 | Installer says Python is missing and `winget` is unavailable | Install Python 3.12 from python.org and tick **Add python.exe to PATH**, then run `install.bat` again. |
 | Installed on CPU, then got a GPU or a newer NVIDIA driver | Run `install.bat` again. It detects the GPU and switches the shortcut to the GPU pipeline. |

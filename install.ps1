@@ -9,7 +9,8 @@
        (CUDA 12.8 wheels for RTX 50-series / Blackwell sm_120), or the CPU pipeline.
     4. Installs requirements.txt.
     5. Pre-downloads the speech model and verifies every component.
-    6. Sets up Anthropic credentials (keeps existing ones; otherwise asks for an API key).
+    6. Connects to Claude: keeps an existing sign-in, otherwise downloads the Anthropic CLI
+       and signs you in with your browser (or takes an API key).
     7. Creates Desktop + Start-menu shortcuts and offers to launch.
 
     Re-running is safe: every step is idempotent. Double-click install.bat instead
@@ -20,6 +21,7 @@
     .\install.ps1 -Cpu            # force the CPU pipeline
     .\install.ps1 -Yes            # accept defaults, no questions
     .\install.ps1 -DryRun         # show what would happen, change nothing
+    .\install.ps1 -SignIn         # only connect Skyfall to Claude (run.bat uses this)
     .\install.ps1 -Uninstall      # remove .venv and shortcuts
 #>
 [CmdletBinding()]
@@ -31,11 +33,14 @@ param(
     [switch]$NoShortcut,
     [switch]$NoLaunch,
     [switch]$DryRun,
+    [switch]$SignIn,
     [switch]$Uninstall
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+# Windows PowerShell 5.1 may default to TLS 1.0, which GitHub refuses.
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $Root = $PSScriptRoot
 $Venv = Join-Path $Root '.venv'
 $IsWin = ($env:OS -eq 'Windows_NT')
@@ -46,6 +51,8 @@ if ($IsWin) {
 }
 $ArgsFile = Join-Path $Venv 'skyfall_args.txt'
 $AppName = 'Claude-Skyfall'
+$AntDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs\ant' } else { Join-Path $Root '.ant' }
+$AntFallbackUrl = 'https://github.com/anthropics/anthropic-cli/releases/download/v2.20.0/ant_2.20.0_windows_{0}.zip'
 $TotalSteps = 7
 $script:Step = 0
 
@@ -173,6 +180,124 @@ function Update-SessionPath {
     $env:Path = "$machine;$user"
 }
 
+# ----------------------------------------------------------------------------- Claude sign-in
+function Find-Ant {
+    $local = Join-Path $AntDir 'ant.exe'
+    if (Test-Path $local) { return $local }
+    $cmd = Get-Command ant -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+# Downloads the Anthropic CLI (ant) to %LOCALAPPDATA%\Programs\ant and puts it on PATH.
+function Install-Ant {
+    $arch = 'amd64'
+    if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { $arch = 'arm64' }
+    $url = $AntFallbackUrl -f $arch
+    try {
+        $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/anthropics/anthropic-cli/releases/latest' -UseBasicParsing -TimeoutSec 20
+        $asset = $rel.assets | Where-Object { $_.name -like "*_windows_$arch.zip" } | Select-Object -First 1
+        if ($asset) { $url = $asset.browser_download_url }
+    } catch { }
+    Write-Info "downloading the Anthropic CLI: $url"
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('ant-' + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmp | Out-Null
+    try {
+        $zip = Join-Path $tmp 'ant.zip'
+        Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+        Expand-Archive -Path $zip -DestinationPath $tmp -Force
+        $exe = Get-ChildItem -Path $tmp -Recurse -Filter 'ant.exe' | Select-Object -First 1
+        if (-not $exe) { throw 'ant.exe was not in the download' }
+        New-Item -ItemType Directory -Path $AntDir -Force | Out-Null
+        Copy-Item -Path $exe.FullName -Destination (Join-Path $AntDir 'ant.exe') -Force
+    } finally {
+        Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if (-not $userPath) { $userPath = '' }
+    if (($userPath -split ';') -notcontains $AntDir) {
+        [Environment]::SetEnvironmentVariable('Path', ($userPath.TrimEnd(';') + ';' + $AntDir).TrimStart(';'), 'User')
+    }
+    if (($env:Path -split ';') -notcontains $AntDir) { $env:Path = "$env:Path;$AntDir" }
+    return (Join-Path $AntDir 'ant.exe')
+}
+
+# Returns how Skyfall will authenticate ('api_key', 'profile', ...) or $null.
+# `ant auth status` exits 0 even when signed out, so read the credential it reports.
+function Get-ClaudeCredential {
+    if ($env:ANTHROPIC_API_KEY -or [Environment]::GetEnvironmentVariable('ANTHROPIC_API_KEY', 'User')) { return 'api_key' }
+    $ant = Find-Ant
+    if (-not $ant) { return $null }
+    $c = $null
+    try { $c = & $ant auth status --transform credential --raw-output 2>$null | Select-Object -First 1 } catch { }
+    if ($c -and $c.Trim() -and $c.Trim() -ne 'null') { return $c.Trim() }
+    return $null
+}
+
+function Read-ApiKey {
+    Write-Info 'Create a key at https://platform.claude.com/settings/keys'
+    $secure = Read-Host '      Paste your API key (input hidden, Enter to cancel)' -AsSecureString
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    try { $key = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+    if ([string]::IsNullOrWhiteSpace($key)) { return }
+    $key = $key.Trim()
+    if (-not $key.StartsWith('sk-ant-')) {
+        Write-Warn 'that does not look like an Anthropic API key (sk-ant-...) - not saved'
+        return
+    }
+    [Environment]::SetEnvironmentVariable('ANTHROPIC_API_KEY', $key, 'User')
+    $env:ANTHROPIC_API_KEY = $key
+    Write-Ok 'API key saved to your Windows user environment (never to a file)'
+}
+
+# Connects Skyfall to Claude. Call it as a statement (not `$x = ...`) so the
+# browser sign-in's output reaches the console. Sets $script:Signedin.
+function Invoke-SignIn {
+    $script:Signedin = Get-ClaudeCredential
+    if ($script:Signedin) {
+        Write-Ok "connected to Claude ($($script:Signedin))"
+        return
+    }
+    if ($Yes -or $DryRun) {
+        Write-Warn 'not connected to Claude yet - Skyfall will ask you to sign in the first time it starts'
+        return
+    }
+    Write-Info 'Skyfall needs a Claude Console account (platform.claude.com). That is separate from a'
+    Write-Info 'Claude.ai / Claude Code subscription, which other apps cannot use. API usage is billed per token.'
+    Write-Host ''
+    Write-Host '        1  Sign in with your browser   (recommended)' -ForegroundColor White
+    Write-Host '        2  Paste an API key' -ForegroundColor White
+    Write-Host '        3  Skip for now' -ForegroundColor White
+    $choice = Read-Host '      Choose [1]'
+    if ([string]::IsNullOrWhiteSpace($choice)) { $choice = '1' }
+    switch ($choice.Trim()) {
+        '1' {
+            $ant = Find-Ant
+            if (-not $ant) {
+                try { $ant = Install-Ant } catch {
+                    Write-Warn "could not download the Anthropic CLI ($($_.Exception.Message))"
+                    Read-ApiKey
+                    $script:Signedin = Get-ClaudeCredential
+                    return
+                }
+            }
+            Write-Info 'Your browser will open. Sign in, pick your organization, then come back here.'
+            Write-Info 'If Claude Code ever says its /login is expiring, run /login in Claude Code first, or it may'
+            Write-Info 'switch to this Console sign-in and bill your Claude Code use there.'
+            try { & $ant auth login } catch { Write-Warn "sign-in failed: $($_.Exception.Message)" }
+        }
+        '2' { Read-ApiKey }
+        default { }
+    }
+    $script:Signedin = Get-ClaudeCredential
+    if ($script:Signedin) {
+        Write-Ok "connected to Claude ($($script:Signedin))"
+    } else {
+        Write-Warn 'not connected yet - Skyfall will ask again the next time it starts'
+    }
+}
+
 # ----------------------------------------------------------------------------- uninstall
 function Invoke-Uninstall {
     Write-Banner
@@ -202,6 +327,13 @@ function Invoke-Uninstall {
 }
 
 if ($Uninstall) { Invoke-Uninstall }
+if ($SignIn) {
+    Write-Banner
+    Write-Host 'Connect Claude-Skyfall to Claude' -ForegroundColor Cyan
+    Invoke-SignIn
+    if ($script:Signedin) { exit 0 }
+    exit 1
+}
 if ($Cpu -and $Gpu) { Fail 'Use either -Cpu or -Gpu, not both.' }
 
 Write-Banner
@@ -312,7 +444,17 @@ if (-not $Cpu) {
         Write-Info 'no NVIDIA GPU detected'
     }
 }
-if ($useGpu) {
+$torchReady = $false
+if ($useGpu -and -not $DryRun -and (Test-Path $VenvPython)) {
+    try {
+        & $VenvPython -c 'import sys, torch; sys.exit(0 if torch.cuda.is_available() else 1)' 2>$null | Out-Null
+        $torchReady = ($LASTEXITCODE -eq 0)
+    } catch { $torchReady = $false }
+}
+if ($useGpu -and $torchReady) {
+    Write-Ok "PyTorch (CUDA) already installed for $gpuName - skipping the download"
+    $runArgs = ''
+} elseif ($useGpu) {
     Write-Info "installing PyTorch with CUDA from $torchIndex (about 3 GB, this can take a while)..."
     Invoke-Native $VenvPython @('-m', 'pip', 'install', '--disable-pip-version-check', '--upgrade', 'torch',
         '--index-url', $torchIndex) 'Installing CUDA PyTorch' | Out-Null
@@ -347,38 +489,8 @@ if ($code -ne 0) {
 }
 
 # ============================================================================= 7. credentials + shortcuts
-Write-Step 'Anthropic credentials and shortcuts'
-$haveKey = [bool]$env:ANTHROPIC_API_KEY -or [bool]([Environment]::GetEnvironmentVariable('ANTHROPIC_API_KEY', 'User'))
-$antOk = $false
-if (Get-Command ant -ErrorAction SilentlyContinue) {
-    try {
-        & ant auth status *> $null
-        $antOk = ($LASTEXITCODE -eq 0)
-    } catch { $antOk = $false }
-}
-if ($haveKey) {
-    Write-Ok 'ANTHROPIC_API_KEY is already set'
-} elseif ($antOk) {
-    Write-Ok 'signed in with the ant CLI'
-} elseif ($Yes -or $DryRun) {
-    Write-Warn 'no credentials found - set ANTHROPIC_API_KEY or run "ant auth login" before using Skyfall'
-} else {
-    Write-Info 'No Anthropic credentials found. Create an API key at https://platform.claude.com/settings/keys'
-    $secure = Read-Host '      Paste your API key (input hidden, Enter to skip)' -AsSecureString
-    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
-    try { $key = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
-    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
-    if ([string]::IsNullOrWhiteSpace($key)) {
-        Write-Warn 'skipped - set ANTHROPIC_API_KEY or run "ant auth login" before using Skyfall'
-    } elseif (-not $key.Trim().StartsWith('sk-ant-')) {
-        Write-Warn 'that does not look like an Anthropic API key (sk-ant-...) - not saved'
-    } else {
-        [Environment]::SetEnvironmentVariable('ANTHROPIC_API_KEY', $key.Trim(), 'User')
-        $env:ANTHROPIC_API_KEY = $key.Trim()
-        Write-Ok 'API key saved to your user environment (ANTHROPIC_API_KEY)'
-    }
-    $key = $null
-}
+Write-Step 'Connecting to Claude and creating shortcuts'
+Invoke-SignIn
 
 if (-not $NoShortcut -and $IsWin) {
     $runBat = Join-Path $Root 'run.bat'

@@ -638,8 +638,8 @@ class SkyfallAgent:
                 self.client.models.retrieve(self.cfg.FAST_MODEL)
                 print_event(f"API connection warm in {sw.ms:.0f} ms")
             except anthropic.AuthenticationError:
-                print_event("Anthropic credentials missing or invalid - run `ant auth login` "
-                            "(or set ANTHROPIC_API_KEY).", style="bold red")
+                print_event("Not connected to Claude - close Skyfall and run install.bat -SignIn "
+                            "(or `ant auth login`).", style="bold red")
                 return
             except anthropic.APIError as exc:
                 print_event(f"API warm-up failed: {exc}", style="yellow")
@@ -895,7 +895,7 @@ class SkyfallAgent:
             status, message = "stopped", "Stopped."
             self.executor.input.release_all()
         except anthropic.AuthenticationError:
-            status, message = "error", "Not signed in: run `ant auth login` (or set ANTHROPIC_API_KEY)."
+            status, message = "error", "Not signed in: run install.bat -SignIn (or `ant auth login`)."
         except anthropic.RateLimitError:
             status, message = "error", "Rate limited by the API - try again in a moment."
         except anthropic.BadRequestError as exc:
