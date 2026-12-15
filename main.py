@@ -326,8 +326,11 @@ class SkyfallApp:
                 return True
         except Exception:
             self.log.exception("instant command check failed")
-            self.ui.state("error", {"message": "Could not check the local command. Please try again."})
-            return True
+            if self._is_personal(text):
+                # Your own shortcuts and corrections stay on this PC: never hand them to Claude.
+                self.ui.state("error", {"message": "Could not check the local command. Please try again."})
+                return True
+            return False                        # anything else: Claude handles it as usual
         if plan is None:
             return self._try_open_then(text, source)
         target = self.perception.target_window()
@@ -356,6 +359,18 @@ class SkyfallApp:
         threading.Thread(target=run, name="quick-command", daemon=True).start()
         return True
 
+    def _is_personal(self, text: str) -> bool:
+        """Is this one of the user's own shortcuts or learned corrections?"""
+        try:
+            from quick_commands import normalise, parse  # noqa: PLC0415
+
+            if normalise(text) in self.quick.shortcuts:
+                return True
+            spoken = parse(text)
+            return bool(spoken and spoken.kind == "open" and spoken.target in self.quick.corrections)
+        except Exception:  # noqa: BLE001 - when in doubt, keep it local
+            return True
+
     def _try_open_then(self, text: str, source: str) -> bool:
         """"open Spotify and play focus music": open Spotify here at once, and let Claude do the rest
         while it starts. Saves Claude a whole look-and-act round just to open the app."""
@@ -363,8 +378,7 @@ class SkyfallApp:
             split = self.quick.match_open_then(text)
         except Exception:
             self.log.exception("instant command check failed")
-            self.ui.state("error", {"message": "Could not check the local command. Please try again."})
-            return True
+            return False                        # Claude does the whole command instead
         if split is None:
             return False
         plan, _rest = split

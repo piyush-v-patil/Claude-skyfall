@@ -32,6 +32,9 @@ class FakeInput:
 
     def _sleep(self, ms: float) -> None: ...
 
+    def held_modifiers(self) -> set[str]:
+        return set()
+
     def click(self, x: int, y: int, **kw: Any) -> None:
         self.log.append(("click", (x, y)))
 
@@ -229,3 +232,61 @@ def test_claude_is_told_what_was_already_opened() -> None:
     conv = agent._start_conversation("open notepad and type hi", _obs(), done_already="Opened Notepad")
     intro = conv.messages[0]["content"][1]["text"]
     assert "Already done by Skyfall before you were asked: Opened Notepad" in intro
+
+
+class SwitchUI(agent_mod.NullUI):
+    def __init__(self, allow: bool = True) -> None:
+        self.events: list[Any] = []
+        self.allow = allow
+
+    def input_active(self, on: bool) -> None:
+        self.events.append(on)
+
+    def confirm(self, title: str, detail: str, timeout_s: float) -> bool:
+        self.events.append("confirm")
+        return self.allow
+
+
+def test_capsule_lets_clicks_through_only_while_a_batch_runs() -> None:
+    ex, _ = _executor(HitInfo("Edit", "Search"))
+    ex.ui = SwitchUI()
+    ex.run(_batch({"type": "click", "element_id": "e1"}, {"type": "type", "text": "hi"}), _obs())
+    assert ex.ui.events == [True, False]
+
+
+def test_confirm_buttons_are_clickable_mid_batch() -> None:
+    ex, _ = _executor(HitInfo("Pane", ""))
+    ex.cfg = SkyfallConfig(USE_GPU=False, CONFIRM_DESTRUCTIVE=True)
+    ex.ui = SwitchUI(allow=False)
+    results = ex.run(_batch({"type": "hotkey", "keys": ["shift", "delete"]}), _obs())
+    assert not results[0].ok
+    assert ex.ui.events == [True, False, "confirm", True, False]
+
+
+def _quick_app(quick: QuickCommands) -> tuple[Any, list[Any], list[Any]]:
+    tasks: list[Any] = []
+    states: list[Any] = []
+    app = types.SimpleNamespace(
+        quick=quick, cfg=types.SimpleNamespace(QUICK_COMMANDS=True), _busy=threading.Lock(),
+        log=types.SimpleNamespace(exception=lambda *a, **k: None),
+        ui=types.SimpleNamespace(state=lambda name, info: states.append((name, info.get("message")))),
+        start_task=lambda text, spec, meta: tasks.append(text))
+    app._is_personal = lambda text: main.SkyfallApp._is_personal(app, text)
+    app._try_open_then = lambda text, source: main.SkyfallApp._try_open_then(app, text, source)
+    return app, tasks, states
+
+
+def test_a_broken_local_check_hands_the_command_to_claude(monkeypatch: pytest.MonkeyPatch) -> None:
+    quick = QuickCommands(FakePC(), shortcuts={"work mode": ("notepad",)})
+
+    def boom(*a: Any, **k: Any) -> None:
+        raise RuntimeError("bad cache")
+
+    monkeypatch.setattr(quick, "local_plan", boom)
+    app, _tasks, states = _quick_app(quick)
+    assert main.SkyfallApp._try_quick(app, "summarise this page", "text") is False      # Claude takes it
+    assert states == []
+    assert main.SkyfallApp._try_quick(app, "work mode", "voice") is True                # personal: stays local
+    assert states and states[0][0] == "error"
+    monkeypatch.setattr(quick, "match_open_then", boom)
+    assert main.SkyfallApp._try_open_then(app, "open notepad and type hi", "voice") is False

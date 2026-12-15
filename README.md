@@ -244,6 +244,7 @@ pip install torch --index-url https://download.pytorch.org/whl/cu128
 pip install -r requirements.txt
 # Optional for Parakeet on NVIDIA. Keep CUDA separate from Whisper's CPU ONNX package.
 python -m pip install --target .venv\ort-cuda --upgrade --no-deps onnxruntime-gpu==1.23.2
+python -m pip install "nvidia-cuda-runtime-cu12~=12.0" "nvidia-cufft-cu12~=11.0"   # its CUDA runtime DLLs
 
 # 3. Claude credentials
 ant auth login          # browser sign-in (recommended); or: setx ANTHROPIC_API_KEY sk-ant-...
@@ -368,8 +369,9 @@ a fresh screenshot and the reason, and tries again from what is really on screen
 - **No duplicates.** Text that is already in the field is not typed again; it is only submitted. An Enter step
   straight after text that already ends with Enter is skipped.
 - **No covered targets.** A control is not clicked when another app's window now covers it.
-- **The overlay stays out of the way.** The Skyfall capsule lets clicks pass through while a task runs, since
-  Claude can't see it in screenshots.
+- **The overlay stays out of the way.** While Skyfall is clicking and typing, clicks pass through the capsule,
+  since Claude can't see it in screenshots. The rest of the time it stays clickable, so Stop, Allow / Deny and
+  the result buttons work.
 
 ### Image pruning and thinking blocks
 

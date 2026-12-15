@@ -492,12 +492,16 @@ class OverlayWindow(QWidget):
             self._click_through = on
             osc.set_click_through(self.hwnd, on)
 
+    def set_input_active(self, on: bool) -> None:
+        """While Skyfall clicks and types, the capsule must not catch its clicks: Claude can't see it
+        (it is kept out of screenshots), so whatever is underneath has to get them. The rest of the
+        time (thinking, looking, results) it stays clickable, so Stop and the result buttons work.
+        A plain Win32 style change, safe to call from the agent thread."""
+        self._set_click_through(on)
+
     def set_state(self, state: str, info: dict[str, Any]) -> None:
         self._hide_timer.stop()
         prev = self.state
-        # While Skyfall works, the capsule must never catch one of its own clicks: Claude can't see it
-        # (it is kept out of screenshots), so anything underneath has to stay clickable.
-        self._set_click_through(state in BUSY_STATES or state in ("listening", "transcribing"))
         if state not in ("listening", "transcribing") or (state == "listening" and prev != "listening"):
             self.caption = ""
             self._caption_stable = 0
@@ -1607,6 +1611,10 @@ class OverlayController(QObject):
 
     def level(self, value: float) -> None:
         self._sig_level.emit(float(value))
+
+    def input_active(self, on: bool) -> None:
+        """Skyfall is (or stops) sending clicks and keys: let them pass through the capsule."""
+        self.window.set_input_active(on)
 
     def confirm(self, title: str, detail: str, timeout_s: float) -> bool:
         """Blocks the calling (agent) thread until Allow / Deny / timeout."""

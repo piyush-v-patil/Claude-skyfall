@@ -293,6 +293,7 @@ class AgentUI(Protocol):
     def plan(self, labels: list[str]) -> None: ...
     def step(self, index: int, status: str) -> None: ...
     def confirm(self, title: str, detail: str, timeout_s: float) -> bool: ...
+    def input_active(self, on: bool) -> None: ...
 
 
 class NullUI:
@@ -310,6 +311,9 @@ class NullUI:
 
     def confirm(self, title: str, detail: str, timeout_s: float) -> bool:
         return False
+
+    def input_active(self, on: bool) -> None:
+        return None
 
 
 # =============================================================================
@@ -556,14 +560,28 @@ class ActionExecutor:
         verdict = assess_risk(step, target_name, target_type, obs.window_title, focused_type, held)
         if verdict is None:
             return True
-        return self.ui.confirm(verdict.title, verdict.detail, self.cfg.CONFIRM_TIMEOUT_SEC)
+        self._input_active(False)              # the Allow / Deny buttons must take the user's click
+        try:
+            return self.ui.confirm(verdict.title, verdict.detail, self.cfg.CONFIRM_TIMEOUT_SEC)
+        finally:
+            self._input_active(True)
+
+    def _input_active(self, on: bool) -> None:
+        hook = getattr(self.ui, "input_active", None)
+        if hook is not None:
+            try:
+                hook(on)
+            except Exception:  # cosmetic: never fail a batch over the overlay
+                log.debug("overlay input_active failed", exc_info=True)
 
     def run(self, batch: ActionBatch, obs: Observation) -> list[StepResult]:
+        self._input_active(True)
         try:
             return self._run_batch(batch, obs)
         finally:
             # Never leave keys held while waiting for another model response.
             self.input.release_all()
+            self._input_active(False)
 
     def _run_batch(self, batch: ActionBatch, obs: Observation) -> list[StepResult]:
         results: list[StepResult] = []

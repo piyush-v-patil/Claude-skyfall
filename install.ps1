@@ -485,6 +485,11 @@ if ($useGpu) {
             '--target', $ortDir, '--upgrade', '--no-deps', 'onnxruntime-gpu==1.23.2') 'Parakeet CUDA runtime' -AllowFail
         if ($ortCode -ne 0) { Write-Warn 'Parakeet will use the CPU. Whisper GPU is unaffected.' }
     }
+    # onnxruntime-gpu also loads the CUDA runtime and cuFFT on Windows; cuBLAS and cuDNN come from
+    # requirements.txt. Without these it quietly falls back to the CPU.
+    $cudaCode = Invoke-Native $VenvPython @('-m', 'pip', 'install', '--disable-pip-version-check',
+        'nvidia-cuda-runtime-cu12~=12.0', 'nvidia-cufft-cu12~=11.0') 'CUDA runtime for Parakeet' -AllowFail
+    if ($cudaCode -ne 0) { Write-Warn 'Parakeet will use the CPU. Whisper GPU is unaffected.' }
 }
 # Older versions passed --cpu through this file; the app now picks GPU/CPU itself (and in Settings).
 $oldArgs = Join-Path $Venv 'skyfall_args.txt'
