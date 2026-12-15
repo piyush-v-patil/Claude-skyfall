@@ -227,6 +227,7 @@ class FrameGrabber:
         self._dx_failed_until = 0.0
         self._dx_available = True
         self._wake = threading.Event()
+        self._need_fresh = False      # just woke from idle: publish a current frame even if nothing moved
         self.backend = "none"
 
     # ---------------------------------------------------------------- control
@@ -258,6 +259,7 @@ class FrameGrabber:
                 # Frames left over from the last task may be minutes old: never serve them.
                 with self._cond:
                     self._buf.clear()
+                self._need_fresh = True
             self._active_refs += 1
         self._wake.set()
 
@@ -286,6 +288,21 @@ class FrameGrabber:
                 if remaining <= 0:
                     return None
                 self._cond.wait(remaining)
+
+    def grab_now(self, monitor: osc.Monitor) -> CapturedFrame | None:
+        """One-off GDI screenshot on the calling thread: the fallback when the capture loop has nothing."""
+        try:
+            import mss  # noqa: PLC0415
+
+            r = monitor.rect
+            with mss.mss() as m:
+                shot = m.grab({"left": r.left, "top": r.top, "width": r.width, "height": r.height})
+            bgra = np.frombuffer(shot.raw, dtype=np.uint8).reshape(shot.height, shot.width, 4)
+            self._push(np.ascontiguousarray(bgra[:, :, 2::-1]), monitor, "mss")
+        except Exception as exc:  # noqa: BLE001 - secure desktop, monitor gone
+            log.warning("fallback screenshot failed: %s", exc)
+            return None
+        return self.latest_for(monitor, 0.0)
 
     # ------------------------------------------------------------------ loop
     def _push(self, rgb: np.ndarray, monitor: osc.Monitor, backend: str) -> None:
@@ -398,7 +415,17 @@ class FrameGrabber:
                     mss_inst = None
                     frame = None
 
+            if frame is None and self._need_fresh:
+                # DXGI (and the mss check) say nothing changed since our last grab of this
+                # monitor, so that frame is still exactly what is on screen: publish it.
+                frame = last_frame_for.get(monitor.device)
+                if frame is None and backend == "dxgi" and use_dx:
+                    try:
+                        frame = self._camera_for(monitor).grab(copy=True, new_frame_only=False)
+                    except Exception:  # noqa: BLE001 - next loop retries
+                        frame = None
             if frame is not None:
+                self._need_fresh = False
                 last_frame_for[monitor.device] = frame
                 self.backend = backend
                 self._push(frame, monitor, backend)
@@ -830,6 +857,9 @@ class Perception:
             else:
                 # Capture is off while idle, so the first frame can take a moment (DXGI start-up).
                 frame = self.grabber.latest_for(monitor, 1.5)
+            if frame is None:
+                log.warning("capture loop produced no frame - taking a direct screenshot")
+                frame = self.grabber.grab_now(monitor)
             settle_ms = sw_settle.ms
             if frame is None:
                 raise RuntimeError("no screen frame available (capture backend down?)")
