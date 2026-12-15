@@ -6,6 +6,15 @@ Skyfall captures the screen while you are still talking, transcribes your speech
 the screenshot, the Windows UI Automation element table and your command in one request. It then executes the
 returned action batch with exact, DPI-correct clicks.
 
+**Install in one line.** Open PowerShell on Windows 10 2004+ / 11 and paste:
+
+```powershell
+irm https://raw.githubusercontent.com/piyush-v-patil/claude-skyfall/main/get.ps1 | iex
+```
+
+It sets up Python, the GPU or CPU pipeline, credentials and a desktop shortcut. Run it again to update.
+For other ways to install, see [Install](#install-windows-10-2004--windows-11).
+
 ![Overlay states](docs/overlay_states.png)
 
 | Hotkey | Action |
