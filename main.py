@@ -478,9 +478,8 @@ GAME_GPU_RELEASE_S = 20.0   # full-screen this long -> move the speech model to 
 
 
 def _hint(voice: str, text: str) -> str:
-    talk = osc.talk_binding_label(voice)
-    verb = "Press" if osc.parse_talk_binding(voice)[0] == "micswitch" else "Hold"
-    return f"{verb} {talk} to talk  \u00b7  {_key_label(text)} to type"
+    """Hover hint on the resting handle. Generic on purpose: the user may have several shortcuts."""
+    return "Push to talk  \u00b7  click to type"
 
 
 def _key_label(hotkey: str) -> str:
@@ -543,7 +542,8 @@ def main() -> int:
     banner["vision ops"] = skyfall.perception.ops.name
     banner["logs"] = str(skyfall.session.dir)
     print_banner(banner)
-    print_event("Hold Ctrl+Shift+Space and speak · Ctrl+Shift+Enter to type · Esc Esc to stop", style="bold")
+    print_event(f"Push to talk: {osc.talk_binding_label(cfg.HOTKEY_VOICE)} · "
+                f"{_key_label(cfg.HOTKEY_TEXT)} to type · Esc Esc to stop", style="bold")
 
     # Let Python handle Ctrl+C while Qt's event loop runs.
     signal.signal(signal.SIGINT, lambda *_: app.quit())
@@ -554,7 +554,7 @@ def main() -> int:
     if args.run:
         QTimer.singleShot(1200, lambda: skyfall.start_task(args.run, None, {"source": "cli"}))
     else:
-        skyfall.ui.state("ready", {"message": "Skyfall ready · hold Ctrl+Shift+Space"})
+        skyfall.ui.state("ready", {"message": "Skyfall ready · push to talk"})
 
     return app.exec()
 

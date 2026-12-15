@@ -152,7 +152,7 @@ class OverlayWindow(QWidget):
         self.accent = QColor(accent)
         ACCENTS["default"] = (accent, ACCENTS["default"][1], ACCENTS["default"][2])
         self.idle_handle = idle_handle
-        self.hint = hint or "Hold Ctrl+Shift+Space to talk  ·  click to type"
+        self.hint = hint or "Push to talk  ·  click to type"
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
                             | Qt.WindowType.Tool | Qt.WindowType.NoDropShadowWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -1313,7 +1313,7 @@ class OverlayController(QObject):
         self.tray = QSystemTrayIcon(QIcon(make_tray_icon_pixmap()))
         self.tray.setToolTip("Claude-Skyfall")
         menu = QMenu()
-        act_cmd = QAction("Type a command…   Ctrl+Shift+Enter", menu)
+        act_cmd = QAction("Type a command…", menu)
         act_cmd.triggered.connect(lambda: self.open_command_bar(osc.foreground_window()))
         act_stop = QAction("Stop current task   Esc Esc", menu)
         act_stop.triggered.connect(on_stop)

@@ -533,7 +533,7 @@ class VoiceCommandListener:
         if held_ms < self.cfg.AUDIO_MIN_MS:
             self.recorder.stop()
             self.ducker.restore()
-            self._on_state("idle", {"message": "Hold the key while you speak"})
+            self._on_state("idle", {"message": "Keep holding push to talk while you speak"})
             return
         self._on_state("transcribing", {})
         self._postroll = True       # a new press waits until this recording is closed
@@ -573,7 +573,7 @@ class VoiceCommandListener:
     def _finish(self, spec: Future | None, held_ms: float, postroll: bool = True) -> None:
         audio = self._stop_after_postroll(postroll)
         if audio.size < self.cfg.AUDIO_SAMPLE_RATE * 0.2:
-            self._on_state("idle", {"message": "Hold the key while you speak"})
+            self._on_state("idle", {"message": "Keep holding push to talk while you speak"})
             return
         try:
             with Stopwatch() as sw:

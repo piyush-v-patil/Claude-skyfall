@@ -1,7 +1,7 @@
 # Claude-Skyfall
 
 A low-latency, voice-or-text desktop agent for Windows 11, powered by Claude.
-Hold **Ctrl+Shift+Space** and say *"open Edge and check the weather in Pune"*.
+Hold **push to talk** (Ctrl+Shift+Space by default, or your own button) and say *"open Edge and check the weather in Pune"*.
 Skyfall captures the screen while you are still talking, transcribes your speech on your GPU, and sends Claude
 the screenshot, the Windows UI Automation element table and your command in one request. It then executes the
 returned action batch with exact, DPI-correct clicks.
@@ -19,7 +19,7 @@ For other ways to install, see [Install](#install-windows-10-2004--windows-11).
 
 | Hotkey | Action |
 |---|---|
-| **Ctrl+Shift+Space** (hold) | Talk. Release to send. |
+| **Push to talk** (hold; Ctrl+Shift+Space by default, any key, mouse button or mic switch in Settings) | Talk. Release to send. |
 | **Ctrl+Shift+Enter** | Open the command bar and type a command. |
 | **Esc Esc** (within 400 ms) | Kill switch: stops the task immediately and releases any held keys or buttons. |
 | **Enter / Esc** | Allow / deny while a confirmation card is showing. |
