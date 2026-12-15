@@ -81,6 +81,9 @@ arguments on to `main.py`.
 
 <p align="center"><img alt="Settings window" src="docs/settings.png" width="420"></p>
 
+<p align="center"><img alt="Glass effect preview: the capsule and Settings over a busy desktop" src="docs/glass_preview.png" width="760"><br>
+<sub>Glass effect preview. The blur is simulated here; on Windows the compositor draws it live.</sub></p>
+
 | Setting | What it does |
 |---|---|
 | Claude account | Shows whether Skyfall is connected and lets you sign in again or switch to an API key. |
@@ -95,10 +98,12 @@ arguments on to `main.py`.
 | Filter background sound | Ignores music, videos and other non-speech audio the microphone picks up. |
 | Ask before risky actions | Confirmation card before deletes, closing unsaved windows and similar actions. |
 | Replies | **Brief** (default): when a task is done Skyfall just says "Done."; it only answers in words when you asked a question or asked it to find, read or check something. Questions it needs to ask you and reasons it can't do something are always given. **Say what was done**: one sentence about what it did. |
+| Notifications | A Windows notification when a task finishes (your command, or the answer if you asked a question), when Skyfall needs your answer, and when it is waiting for your OK on a risky action. It also says a short line aloud: the answer, the question, or "Permanently delete? Press Enter to allow, or Escape to deny." Click a notification to see the full result again. Tasks you stopped yourself are not announced. |
 | Read results aloud | Skyfall speaks what it did, or its question, with a local Kokoro voice. Pressing the talk key, Esc Esc or starting a new command stops it. Long answers: the start is read, the rest stays on screen. |
 | Voice, Speed | Seven English voices (US and British) and four speeds. **Preview** plays a sample. These apply immediately. |
 | GPU acceleration | Use the NVIDIA GPU for vision and speech. Shows which GPU is active, or that Skyfall fell back to the CPU. |
 | Game mode | While a full-screen game or video is in front, the resting handle is hidden, and after 20 seconds the speech model moves from GPU memory to system memory. Hotkeys keep working; the model returns while you speak. |
+| Glass effect | Frosted acrylic capsule and Settings window: the desktop behind shows through, blurred, under a smoky tint that keeps text readable on white pages. Needs Windows' **Transparency effects** on (Settings > Personalization > Colors); the capsule needs Windows 10 1803+, the Settings window Windows 11 22H2+. Otherwise Skyfall keeps its solid look. |
 | Position, Resting handle | Where the capsule appears, and the slim handle that waits at the screen edge (hover for the hotkeys, click to type). |
 | Steps / Time per task | Limits for a single task. |
 | Start with Windows | Launch Skyfall in the background when you sign in to Windows. |

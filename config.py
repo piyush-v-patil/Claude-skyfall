@@ -70,6 +70,8 @@ class SkyfallConfig:
     # What Skyfall says when it finishes: "brief" = "Done." unless you asked a question,
     # "detailed" = a sentence about what it did.
     REPLY_STYLE: str = "brief"
+    # A Windows notification when a task finishes or Skyfall needs your answer / OK.
+    NOTIFY_TOASTS: bool = True
     # Speaking: read results aloud with a local Kokoro voice.
     SPEAK_RESULTS: bool = True
     TTS_VOICE: str = "af_heart"
@@ -142,6 +144,7 @@ class SkyfallConfig:
     OVERLAY_POSITION: str = "bottom_center"
     OVERLAY_ACCENT: str = "#FF8A4C"
     OVERLAY_AUTOHIDE_SEC: float = 4.0
+    GLASS_EFFECT: bool = True             # frosted acrylic capsule and Settings (if Windows allows)
     OVERLAY_IDLE_HANDLE: bool = True      # slim resting handle at the screen edge while idle
 
     # -------------------------------------------------------------- logging

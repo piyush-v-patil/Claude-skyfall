@@ -321,8 +321,16 @@ class SignInDialog(QDialog):
 
 
 # ----------------------------------------------------------------------------- settings window
+GLASS_WINDOW_TINT = QColor(13, 13, 17, 204)
+GLASS_STYLE = """
+QFrame#card { background: rgba(255, 255, 255, 0.055); border: 1px solid rgba(255, 255, 255, 0.10); }
+QComboBox, QSpinBox, QLineEdit { background: rgba(255, 255, 255, 0.07); }
+"""
+
+
 class SettingsWindow(QWidget):
     """Tray -> Settings. `cfg` is the configuration the running app loaded."""
+
 
     POSITIONS = (("bottom_center", "Bottom center"), ("top_center", "Top center"), ("bottom_right", "Bottom right"))
 
@@ -342,7 +350,13 @@ class SettingsWindow(QWidget):
         if icon is not None:
             self.setWindowIcon(icon)
         self.setFont(_font())
-        self.setStyleSheet(STYLE)
+        import glass  # noqa: PLC0415
+
+        # Glass: Windows 11's acrylic backdrop behind a see-through window (set before the window exists).
+        self._glass = bool(getattr(cfg, "GLASS_EFFECT", True)) and glass.window_backdrop_supported()
+        if self._glass:
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setStyleSheet(STYLE + (GLASS_STYLE if self._glass else ""))
         self.resize(540, 720)
         self.setMinimumWidth(480)
         self._pending = False
@@ -351,8 +365,10 @@ class SettingsWindow(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.viewport().setAutoFillBackground(False)
+        scroll.viewport().setStyleSheet("background: transparent;")
         body = QWidget()
-        body.setObjectName("root")
+        body.setObjectName("root" if not self._glass else "body")
         scroll.setWidget(body)
         outer.addWidget(scroll)
         lay = QVBoxLayout(body)
@@ -420,6 +436,9 @@ class SettingsWindow(QWidget):
         combo.currentIndexChanged.connect(lambda _i: self._save("OVERLAY_POSITION", combo.currentData(), True))
         lay.addWidget(self._section("APPEARANCE", [
             self._row("Position", "Where the capsule appears on screen.", combo),
+            self._toggle_row("GLASS_EFFECT", "Glass effect",
+                             "Frosted, see-through capsule and Settings. Needs Windows transparency effects on.",
+                             True),
             self._toggle_row("OVERLAY_IDLE_HANDLE", "Resting handle",
                              "A slim handle stays at the screen edge while idle. Hover for hotkeys, click to type.",
                              True),
@@ -472,9 +491,26 @@ class SettingsWindow(QWidget):
         # Show what the user chose, not the CPU fallback the hardware check may have applied.
         return bool(us.load_settings().get("USE_GPU", True))
 
+    def paintEvent(self, event) -> None:  # noqa: ANN001, N802 - Qt override
+        if self._glass:
+            # Smoky tint over the acrylic backdrop (Qt won't paint stylesheet backgrounds on a
+            # see-through window). Dark enough to stay readable over a white page behind.
+            p = QPainter(self)
+            p.fillRect(self.rect(), GLASS_WINDOW_TINT)
+            p.end()
+        super().paintEvent(event)
+
     def showEvent(self, event) -> None:  # noqa: ANN001, N802 - Qt override
         super().showEvent(event)
         _dark_title_bar(self)
+        if self._glass:
+            import glass  # noqa: PLC0415
+
+            if not glass.set_window_backdrop(int(self.winId())):
+                self._glass = False                       # Windows said no: solid look
+                self.setStyleSheet(STYLE)
+                self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+                self.update()
         self._refresh_account()
 
     def _section(self, title: str, rows: list[QWidget]) -> QWidget:
@@ -718,6 +754,9 @@ class SettingsWindow(QWidget):
             self._combo_row("REPLY_STYLE", "Replies",
                             "Brief: Skyfall just says \u201cDone\u201d unless you asked a question.",
                             [("brief", "Brief"), ("detailed", "Say what was done")]),
+            self._toggle_row("NOTIFY_TOASTS", "Notifications",
+                             "A Windows notification when a task finishes or Skyfall needs your answer or OK.",
+                             True),
             self._row("Read results aloud", "Skyfall says what it did, or asks its question, in a natural voice. "
                       "Pressing the talk key stops it.", switch),
             self._row("Voice", "Runs on your PC. The first use downloads it (120 MB).", self._wrap(preview, voice)),

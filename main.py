@@ -26,6 +26,7 @@ from typing import Any
 
 # os_control must be imported first: it sets Per-Monitor-V2 DPI awareness
 # before Qt, dxcam or anything else creates a window or queries the screen.
+import glass
 import os_control as osc
 
 
@@ -118,14 +119,16 @@ class SkyfallApp:
             on_open_logs=self.open_logs,
             confirm_flag=self.hotkeys.confirm_pending, idle_handle=cfg.OVERLAY_IDLE_HANDLE,
             hint=_hint(cfg.HOTKEY_VOICE, cfg.HOTKEY_TEXT),
-            on_settings=self.open_settings, on_update=lambda: self.check_for_updates(interactive=True))
+            on_settings=self.open_settings, on_update=lambda: self.check_for_updates(interactive=True),
+            glass_effect=cfg.GLASS_EFFECT and glass.overlay_glass_supported())
         self._settings_window: Any = None
 
         from speech_output import Speaker  # noqa: PLC0415
 
         self.speaker = Speaker(cfg.SPEAK_RESULTS, cfg.TTS_VOICE, cfg.TTS_SPEED)
         self.speaker.preload()
-        self.ui.on_result = lambda _state, message: self.speaker.say(message)
+        # Task finished or Skyfall needs the user: a Windows notification plus a short spoken line.
+        self.ui.on_confirm_needed = self._announce_confirm
         self.perception.ignore_hwnds.add(self.ui.window.hwnd)
 
         self.agent = SkyfallAgent(cfg, self.perception, self.ui, self.session)
@@ -240,7 +243,8 @@ class SkyfallApp:
                     obs = None  # screen moved on while the user was talking/typing
                 if obs is not None:
                     meta["speculative_capture"] = True
-                self.agent.run_task(command, obs, meta)
+                outcome = self.agent.run_task(command, obs, meta)
+                self._announce_outcome(outcome.status, outcome.message, command)
             except Exception:
                 self.log.exception("task failed")
             finally:
@@ -251,6 +255,25 @@ class SkyfallApp:
         self._task_thread = threading.Thread(target=_worker, name="agent-task", daemon=True)
         self._task_thread.start()
         return True
+
+    # ------------------------------------------------------ notifications
+    def _announce_outcome(self, status: str, message: str, command: str = "") -> None:
+        """When a task ends: say it and show a Windows notification (not for tasks you stopped)."""
+        kind = OUTCOME_KIND.get(status)
+        if kind is None or not message:
+            return
+        self.speaker.say(message)
+        if self.cfg.NOTIFY_TOASTS:
+            # A bare "Done." says nothing in a notification: show which command finished instead.
+            bare = message.strip().rstrip(".!").lower() in ("done", "ok", "all done")
+            body = f"\u201c{command.strip()}\u201d" if bare and command.strip() else message
+            self.ui.notify(TOAST_TITLES[kind], body, kind)
+
+    def _announce_confirm(self, title: str, detail: str) -> None:
+        """Skyfall is waiting for Allow / Deny on a risky action."""
+        self.speaker.say(f"{title} Press Enter to allow, or Escape to deny.")
+        if self.cfg.NOTIFY_TOASTS:
+            self.ui.notify("Skyfall needs your OK", f"{title} {detail}\nEnter allows, Esc denies.", "confirm")
 
     # -------------------------------------------------------- talk button
     def _wire_mic_switch(self, spec: str) -> None:
@@ -448,6 +471,10 @@ class SkyfallApp:
         self.session.close()
 
 
+OUTCOME_KIND = {"done": "done", "needs_user": "question", "limit": "question", "impossible": "failed",
+                "refusal": "failed", "error": "error"}             # "stopped": you did that, so no notice
+TOAST_TITLES = {"done": "Done", "question": "Skyfall needs your answer", "failed": "Skyfall couldn't do that",
+                "error": "Something went wrong"}
 GAME_GPU_RELEASE_S = 20.0   # full-screen this long -> move the speech model to system RAM
 
 
