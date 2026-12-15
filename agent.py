@@ -586,6 +586,21 @@ def prune_history(messages: list[dict[str, Any]], max_images: int) -> int:
     return pruned
 
 
+def attach_observation(tool_results: list[dict[str, Any]], blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The user turn after an action batch: tool results plus the new screenshot and UI context.
+
+    The observation normally goes inside the last tool_result. The API only accepts text inside a
+    tool_result marked is_error, so when the batch failed, its text stays inside and the screenshot
+    follows the tool results in the same message (tool_result blocks must come first).
+    """
+    last = tool_results[-1]
+    if not last.get("is_error"):
+        last["content"].extend(blocks)
+        return tool_results
+    last["content"].extend(b for b in blocks if b.get("type") == "text")
+    return [*tool_results, *(b for b in blocks if b.get("type") != "text")]
+
+
 def tool_result(tool_use_id: str, text: str, is_error: bool = False) -> dict[str, Any]:
     """Tool results always carry list content so an observation can be appended."""
     return {"type": "tool_result", "tool_use_id": tool_use_id, "is_error": is_error,
@@ -904,8 +919,8 @@ class SkyfallAgent:
                                   escalate_flag=batch_for_routing.escalate_to_sonnet)
                 m.screen_changed = new_obs.changed
                 obs_extra = {"screen_changed": new_obs.changed, "settled": new_obs.settled}
-                tool_results[-1]["content"].extend(observation_blocks(new_obs, conv.turn_counter, obs_extra))
-                messages.append({"role": "user", "content": tool_results})
+                messages.append({"role": "user", "content": attach_observation(
+                    tool_results, observation_blocks(new_obs, conv.turn_counter, obs_extra))})
                 prune_history(messages, self.cfg.MAX_HISTORY_IMAGES)
                 obs = new_obs
                 self._finish_row(m, rows)

@@ -197,3 +197,54 @@ def test_reasoning_route_sends_fallbacks(monkeypatch: Any) -> None:
     assert seen[0]["fallbacks"] == "default"
     assert "server-side-fallback-2026-07-01" in hdrs[0]
     assert seen[0]["output_config"] == {"effort": "medium"}
+
+
+def _check_api_rules(body: dict[str, Any]) -> None:
+    """Rules the Messages API enforces on user turns that carry tool results."""
+    for n, msg in enumerate(body["messages"]):
+        if msg["role"] != "user" or not isinstance(msg["content"], list):
+            continue
+        kinds = [b["type"] for b in msg["content"]]
+        if "tool_result" in kinds:
+            first_other = next((i for i, k in enumerate(kinds) if k != "tool_result"), len(kinds))
+            assert all(k != "tool_result" for k in kinds[first_other:]), \
+                f"messages.{n}: tool_result after other content"
+        for b in msg["content"]:
+            if b["type"] == "tool_result" and b.get("is_error"):
+                assert all(c["type"] == "text" for c in b["content"]), \
+                    f"messages.{n}: is_error tool_result must hold text only, got {[c['type'] for c in b['content']]}"
+
+
+class FailingExecutor(FakeExecutor):
+    def run(self, batch: agent_mod.ActionBatch, obs: Observation) -> list[agent_mod.StepResult]:
+        self.batches.append(batch)
+        return [agent_mod.StepResult(0, batch.actions[0].type, False, "element not found", None, None)]
+
+
+def test_failed_batch_keeps_the_screenshot_out_of_the_error_result(monkeypatch: Any) -> None:
+    cfg = SkyfallConfig(USE_GPU=False, PREWARM_CACHE=False, MAX_HISTORY_IMAGES=2)
+    requests: list[dict[str, Any]] = []
+    turn1 = _message(cfg.FAST_MODEL, [{"type": "tool_use", "id": "toolu_1", "name": "execute_actions", "input": {
+        "actions": [{"type": "click", "element_id": "e1"}], "stop_condition": "menu open"}}], "tool_use")
+    turn2 = _message(cfg.FAST_MODEL, [{"type": "tool_use", "id": "toolu_2", "name": "finish",
+                                       "input": {"status": "done", "message": "Done."}}], "tool_use")
+    responses = [turn1, turn2]
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        requests.append(body)
+        _check_api_rules(body)
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=responses.pop(0))
+
+    ag = agent_mod.SkyfallAgent(cfg, FakePerception(), RecordingUI(), FakeSession())  # type: ignore[arg-type]
+    ag.client = anthropic.Anthropic(api_key="test", http_client=httpx2.Client(transport=httpx2.MockTransport(handler)),
+                                    max_retries=0)
+    ag.executor = FailingExecutor()  # type: ignore[assignment]
+
+    outcome = ag.run_task("open the menu")
+
+    assert outcome.status == "done", outcome
+    last = requests[1]["messages"][-1]["content"]
+    assert last[0]["type"] == "tool_result" and last[0]["is_error"] is True
+    assert [c["type"] for c in last[0]["content"]] == ["text", "text"]           # result + screen context
+    assert [b["type"] for b in last[1:]] == ["image"]                            # the screenshot still goes
