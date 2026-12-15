@@ -17,7 +17,13 @@ import audio_duck as ad
 import voice_input
 from config import SkyfallConfig
 from settings_window import describe_mic_test
-from voice_input import VoiceCommandListener, is_hallucination, normalise_level, vocabulary_prompt
+from voice_input import (
+    VoiceCommandListener,
+    is_hallucination,
+    normalise_level,
+    still_speaking,
+    vocabulary_prompt,
+)
 
 
 @pytest.mark.parametrize(
@@ -210,3 +216,12 @@ def test_captions_off_in_settings() -> None:
                                     on_state=lambda *_: None, on_level=lambda _v: None, on_caption=print)
     assert listener._on_caption is None
     listener.stop()
+
+
+def test_still_speaking_at_release() -> None:
+    sr = 16000
+    voice = (0.2 * np.sin(np.arange(sr * 2) / 7) * (1 + 0.5 * np.sin(np.arange(sr * 2) / 900))).astype(np.float32)
+    hiss = (np.random.default_rng(1).standard_normal(int(sr * 0.4)) * 0.002).astype(np.float32)
+    assert still_speaking(voice, sr)                                   # let go mid-word: wait for it
+    assert not still_speaking(np.concatenate([voice, hiss]), sr)       # stopped first: no wait
+    assert still_speaking(voice[:1000], sr)                            # too short to judge: wait
