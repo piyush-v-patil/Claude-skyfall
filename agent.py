@@ -28,6 +28,7 @@ import urllib.request
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Literal, Protocol
 
 import anthropic
@@ -234,6 +235,11 @@ SYSTEM_PROMPT = """You are Claude-Skyfall, a fast desktop agent operating the us
 2. source "uia" with x/y copied verbatim from an element's c. Never invent uia coordinates.
 3. source "vision" with x/y measured in the screenshot you were shown (origin top-left, absolute pixels, not percentages). Use this for web page content, canvases, games and anything missing from uia_elements.
 Never mix the two coordinate spaces.
+
+## Questions: answer, don't browse
+- If the command is a question you can answer without touching the PC, answer it straight away with finish: from your own knowledge when the answer doesn't change over time (facts, definitions, maths, how-tos), or with web_search when it is current (weather, news, prices, scores, opening hours, exchange rates, anything about today). Never open a browser just to look something up.
+- Use the screen only when the question is about what is on it ("what does this error mean") or the user asks you to do something on their PC.
+- The answer is read aloud: lead with the answer itself, with numbers and units, in one or two short sentences. Use the local time and location given with the command for "today", "tomorrow" and "near me".
 
 ## Batching (this is what makes you fast)
 - Put every step you can predict into ONE execute_actions call: e.g. [click e4, type "weather in Pune", hotkey ["enter"]].
@@ -622,6 +628,13 @@ def final_batch_succeeded(batch: ActionBatch, actions_ok: bool, changed: bool | 
     return (changed is not False) if batch.expect_change else True
 
 
+def local_context(location: str = "") -> str:
+    """Local date/time (and the user's location if set) for time- and place-relative questions."""
+    now = datetime.now().astimezone()
+    where = f"; user's location: {location}" if location.strip() else ""
+    return f"Local time: {now:%A %d %B %Y, %H:%M} ({now.tzname()}){where}"
+
+
 def attach_observation(tool_results: list[dict[str, Any]], blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The user turn after an action batch: tool results plus the new screenshot and UI context.
 
@@ -661,6 +674,35 @@ class _Conversation:
     ended_status: str = ""
     ended_at: float = 0.0
     turn_counter: int = 0
+    container_id: str | None = None    # web search's code container (dynamic filtering), kept for the conversation
+
+
+def web_search_tool(location: str = "") -> dict[str, Any]:
+    """Claude's server-side web search: at most two searches per request, localised if we know where."""
+    tool: dict[str, Any] = {"type": "web_search_20260318", "name": "web_search", "max_uses": 2}
+    loc = parse_location(location)
+    if loc:
+        tool["user_location"] = {"type": "approximate", **loc}
+    return tool
+
+
+def parse_location(text: str) -> dict[str, str]:
+    """'Pune, IN' / 'Pune, Maharashtra, IN' / 'Pune' -> city, region, country (two-letter code)."""
+    parts = [p.strip() for p in text.split(",") if p.strip()]
+    if not parts:
+        return {}
+    out: dict[str, str] = {}
+    if len(parts) > 1 and len(parts[-1]) == 2 and parts[-1].isalpha():
+        out["country"] = parts.pop().upper()
+    out["city"] = parts[0][:60]
+    if len(parts) > 1:
+        out["region"] = parts[1][:60]
+    return out
+
+
+def _is_web_tool_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return "web_search" in text or "user_location" in text or "max_uses" in text
 
 
 def _build_http_client(log_http2: bool = True) -> anthropic.DefaultHttpxClient:
@@ -697,6 +739,7 @@ class SkyfallAgent:
         self._current_stream: Any = None
         self._conversation: _Conversation | None = None
         self._recent: list[str] = []
+        self._web_disabled = False
         self._ttl = cfg.STATIC_CACHE_TTL
 
     # ----------------------------------------------------------- lifecycle
@@ -728,6 +771,12 @@ class SkyfallAgent:
                     print_event(f"cache pre-warmed for {model}: "
                                 f"{(u.cache_creation_input_tokens or 0) + (u.cache_read_input_tokens or 0)} "
                                 f"static tokens")
+                except anthropic.BadRequestError as exc:
+                    if self._tools() is not TOOLS and _is_web_tool_error(exc):
+                        log.warning("web search rejected at warm-up, turning it off: %s", exc)
+                        self._web_disabled = True
+                    else:
+                        log.info("cache pre-warm skipped for %s: %s", model, exc)
                 except anthropic.APIError as exc:
                     log.info("cache pre-warm skipped for %s: %s", model, exc)
 
@@ -750,7 +799,13 @@ class SkyfallAgent:
             pass
 
     # -------------------------------------------------------------- request
-    def _request_params(self, model: str, messages: list[dict[str, Any]]) -> dict[str, Any]:
+    def _tools(self) -> list[dict[str, Any]]:
+        if self.cfg.WEB_ANSWERS and not self._web_disabled:
+            return [*TOOLS, web_search_tool(self.cfg.USER_LOCATION)]
+        return TOOLS
+
+    def _request_params(self, model: str, messages: list[dict[str, Any]],
+                        container_id: str | None = None) -> dict[str, Any]:
         is_reasoning = model == self.cfg.REASONING_MODEL
         effort = self.cfg.REASONING_EFFORT if is_reasoning else self.cfg.FAST_EFFORT
         betas = [THINKING_BINDING_BETA]
@@ -759,7 +814,7 @@ class SkyfallAgent:
             "max_tokens": self.cfg.MAX_OUTPUT_TOKENS,
             "system": [{"type": "text", "text": system_prompt(self.cfg.REPLY_STYLE),
                         "cache_control": {"type": "ephemeral", "ttl": self._ttl}}],
-            "tools": TOOLS,
+            "tools": self._tools(),
             "messages": messages,
             # Automatic caching of the growing conversation (5 min TTL) on top of the static prefix.
             "cache_control": {"type": "ephemeral"},
@@ -772,10 +827,25 @@ class SkyfallAgent:
             betas.append(FALLBACK_BETA)
             params["fallbacks"] = "default"
         params["betas"] = betas
+        if container_id:
+            params["container"] = container_id
         return params
 
-    def _call(self, model: str, messages: list[dict[str, Any]], metrics: TurnMetrics) -> Any:
-        params = self._request_params(model, messages)
+    def _call(self, model: str, messages: list[dict[str, Any]], metrics: TurnMetrics,
+              container_id: str | None = None) -> Any:
+        try:
+            return self._call_once(model, messages, metrics, container_id)
+        except anthropic.BadRequestError as exc:
+            # Never let the optional web search break a task: drop it for this session and retry once.
+            if self._tools() is TOOLS or not _is_web_tool_error(exc):
+                raise
+            log.warning("web search rejected by the API, turning it off for this session: %s", exc)
+            self._web_disabled = True
+            return self._call_once(model, messages, metrics, container_id)
+
+    def _call_once(self, model: str, messages: list[dict[str, Any]], metrics: TurnMetrics,
+                   container_id: str | None) -> Any:
+        params = self._request_params(model, messages, container_id)
         sw = Stopwatch()
         first_visible: float | None = None
         with self.client.beta.messages.stream(**params) as stream:
@@ -830,7 +900,7 @@ class SkyfallAgent:
             prev.command = f"{prev.command} → {command}"
             prev.ended_status = ""
             return prev
-        intro = f"{label}: {command}"
+        intro = f"{label}: {command}\n{local_context(self.cfg.USER_LOCATION)}"
         if self._recent:
             recent = self._recent[-self.cfg.RECENT_COMMAND_MEMORY:]
             intro += "\nRecent commands (already finished): " + " | ".join(recent)
@@ -879,10 +949,17 @@ class SkyfallAgent:
                 m.model, m.route_reason = model, reason
                 self.ui.state("thinking", {"model": model, "reason": reason, "turn": m.turn,
                                            "command": command if turn == 0 else ""})
-                final = self._call(model, messages, m)
+                final = self._call(model, messages, m, conv.container_id)
                 messages.append({"role": "assistant", "content": final.content})
                 conv.turn_counter += 1
                 turn += 1
+                container = getattr(final, "container", None)
+                if container is not None and getattr(container, "id", None):
+                    conv.container_id = container.id
+                if final.stop_reason == "pause_turn":
+                    # A web search still running server-side: send the paused turn back as-is to resume it.
+                    self._finish_row(m, rows)
+                    continue
 
                 if final.stop_reason == "refusal":
                     status, message = "refusal", "Claude declined this request."

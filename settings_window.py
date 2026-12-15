@@ -381,6 +381,10 @@ class SettingsWindow(QWidget):
                             [("parakeet", "Parakeet (2.4 GB)"),
                              ("parakeet-int8", "Parakeet compact (630 MB)"),
                              ("whisper", "Whisper (GPU)")]),
+            self._toggle_row("WEB_ANSWERS", "Answer questions directly",
+                             "Questions are answered and spoken without opening a browser. Current things like the "
+                             "weather use a web search (about 1 cent each).", True),
+            self._location_row(),
             self._toggle_row("QUICK_COMMANDS", "Instant commands",
                              "Open or switch apps, close windows, pause music, change the volume and search the "
                              "web straight away, without waiting for Claude. Anything else still goes to Claude.",
@@ -750,6 +754,14 @@ class SettingsWindow(QWidget):
             self._row("Voice", "Runs on your PC. The first use downloads it (120 MB).", self._wrap(preview, voice)),
             self._row("Speed", "How fast Skyfall talks.", speed),
         ]
+
+    def _location_row(self) -> QWidget:
+        edit = QLineEdit(str(getattr(self.cfg, "USER_LOCATION", "")))
+        edit.setPlaceholderText("e.g. Pune, IN")
+        edit.setFixedWidth(220)
+        edit.editingFinished.connect(lambda: self._save("USER_LOCATION", edit.text().strip(), True))
+        return self._row("Your location", "Optional. For the weather and \u201cnear me\u201d questions: city and a "
+                         "two-letter country code.", edit)
 
     def _vocab_row(self) -> QWidget:
         edit = QLineEdit(str(getattr(self.cfg, "SPEECH_VOCAB", "")))

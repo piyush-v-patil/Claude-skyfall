@@ -78,6 +78,11 @@ class SkyfallConfig:
     SPEAK_RESULTS: bool = True
     TTS_VOICE: str = "af_heart"
     TTS_SPEED: float = 1.05
+    # Questions are answered directly (Claude's knowledge, or a web search for current things like the
+    # weather) instead of driving the browser. A search costs about 1 cent; at most two per question.
+    WEB_ANSWERS: bool = True
+    # Optional, for weather and "near me": "City, Region, CC" (CC = two-letter country code).
+    USER_LOCATION: str = ""
     # Everyday commands (open/switch apps, close windows, media, volume, web search) done on the PC
     # at once, without Claude. Anything else still goes to Claude.
     QUICK_COMMANDS: bool = True
