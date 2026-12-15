@@ -476,6 +476,16 @@ Write-Step 'Installing Claude-Skyfall dependencies'
 Invoke-Native $VenvPython @('-m', 'pip', 'install', '--disable-pip-version-check', '-r',
     (Join-Path $Root 'requirements.txt')) 'Installing requirements.txt' | Out-Null
 Write-Ok 'requirements.txt installed'
+# faster-whisper requires the CPU distribution. Keep the CUDA package in its own directory
+# because both distributions export the same onnxruntime module.
+if ($useGpu) {
+    $ortDir = Join-Path $Venv 'ort-cuda'
+    if (-not (Test-Path (Join-Path $ortDir 'onnxruntime_gpu-1.23.2.dist-info'))) {
+        $ortCode = Invoke-Native $VenvPython @('-m', 'pip', 'install', '--disable-pip-version-check',
+            '--target', $ortDir, '--upgrade', '--no-deps', 'onnxruntime-gpu==1.23.2') 'Parakeet CUDA runtime' -AllowFail
+        if ($ortCode -ne 0) { Write-Warn 'Parakeet will use the CPU. Whisper GPU is unaffected.' }
+    }
+}
 # Older versions passed --cpu through this file; the app now picks GPU/CPU itself (and in Settings).
 $oldArgs = Join-Path $Venv 'skyfall_args.txt'
 if ((Test-Path $oldArgs) -and -not $DryRun) { Remove-Item $oldArgs -Force }

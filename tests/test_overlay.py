@@ -16,6 +16,8 @@ from PySide6.QtGui import QGuiApplication, QMouseEvent
 from PySide6.QtWidgets import QApplication
 
 import overlay as ov
+import settings_window as sw
+from config import SkyfallConfig
 
 LONG = " ".join(["Pune is 24 degrees and sunny with a light breeze from the west."] * 4)
 
@@ -186,3 +188,77 @@ def test_capsule_lets_clicks_through_while_skyfall_works(win: ov.OverlayWindow,
     win.set_state("confirm", {})
     win.set_state("idle", {})
     assert calls == [True, False]           # only flips when it changes; clickable again for results
+
+
+def test_result_toolbar_and_static_paint(window: ov.OverlayWindow) -> None:
+    window.set_state("done", {"message": LONG, "command": "Check weather"})
+    window._tick()
+    assert not window._ticker.isActive()
+    window._set_toast_hover(True)
+    window._on_anim(1.0)
+    assert window.retry_btn.isVisible() and not window.reply_btn.isVisible()
+    window.copy_btn.click()
+    assert QGuiApplication.clipboard().text() == LONG
+    window.pin_btn.click()
+    window._set_toast_hover(False)
+    assert window.pinned and not window._hide_timer.isActive()
+    normal_width = window._desired_size()[0]
+    window.expand_btn.click()
+    assert window._desired_size()[0] > normal_width
+    window.close_btn.click()
+    assert window.state == "idle" and not window.pinned and not window.expanded
+    assert all(button.isHidden() for button in window.tools)
+
+
+def test_retry_requires_review_and_reply_is_blank(window: ov.OverlayWindow, monkeypatch: pytest.MonkeyPatch) -> None:
+    submitted = []
+    window.command_submitted.connect(submitted.append)
+    monkeypatch.setattr(ov.osc, "foreground_window", lambda: 17)
+    monkeypatch.setattr(ov.osc, "focus_window", lambda _: True)
+    monkeypatch.setattr(ov.osc, "set_no_activate", lambda *_: None)
+    window.set_state("error", {"command": "Open Claude", "message": "Timeout"})
+    window._set_toast_hover(True)
+    window._on_anim(1.0)
+    window.retry_btn.click()
+    assert window.state == "command" and window.input.selectedText() == "Open Claude"
+    window.set_state("question", {"message": "Which file?"})
+    window._set_toast_hover(True)
+    window._on_anim(1.0)
+    assert window.reply_btn.isVisible() and window.retry_btn.isHidden()
+    window.reply_btn.click()
+    assert window.state == "command" and window.input.text() == ""
+    assert not submitted
+
+
+def test_progress_controls(window: ov.OverlayWindow) -> None:
+    stopped = []
+    window.stop_requested.connect(lambda: stopped.append(True))
+    window.set_state("thinking", {"command": "Search"})
+    window.set_plan(["Open", "Search"])
+    window.set_state("acting", {})
+    window.set_step(0, "done")
+    window.set_step(1, "running")
+    window._on_anim(1.0)
+    assert window.stop_btn.isVisible()
+    window.stop_btn.click()
+    assert stopped == [True]
+    window.set_state("stopped", {})
+    assert window.stop_btn.isHidden()
+
+
+def test_settings_navigation_and_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    _app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(sw.us, "credential_status", lambda: None)
+    monkeypatch.setattr(sw.us, "start_with_windows", lambda: False)
+    monkeypatch.setattr(sw.SettingsWindow, "_microphones", staticmethod(list))
+    status = ["Loading…"]
+    w = sw.SettingsWindow(SkyfallConfig(USE_GPU=False), lambda: None, lambda: None, speech_status=lambda: status[0])
+    w.show()
+    assert w.speech_label.text() == "Loading…"
+    status[0] = "Whisper small.en · CPU"
+    for index, button in enumerate(w.navigation):
+        button.click()
+        assert w.pages.currentIndex() == index
+        assert sum(item.isChecked() for item in w.navigation) == 1
+    assert w.speech_label.text() == status[0]
+    w.close()

@@ -300,3 +300,40 @@ def test_tool_schema_offers_final() -> None:
     schema = next(t for t in agent_mod.TOOLS if t["name"] == "execute_actions")["input_schema"]
     assert {"final", "final_message"} <= set(schema["properties"])
     assert "Finishing in the same step" in agent_mod.system_prompt("brief")
+
+
+def test_denial_stops_remaining_tool_calls(monkeypatch: Any) -> None:
+    cfg = SkyfallConfig(USE_GPU=False, PREWARM_CACHE=False)
+    ui = RecordingUI()
+    ag = agent_mod.SkyfallAgent(cfg, FakePerception(), ui, FakeSession())
+    calls = []
+    released = []
+    monkeypatch.setattr(ag.executor.input, "release_all", lambda: released.append(True))
+    monkeypatch.setattr(ag.executor.input, "hotkey", calls.append)
+
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        body = _message(cfg.FAST_MODEL, [
+            {"type": "tool_use", "id": f"toolu_{i}", "name": "execute_actions",
+             "input": {"actions": [{"type": "hotkey", "keys": keys}], "stop_condition": "done"}}
+            for i, keys in enumerate([["alt", "f4"], ["enter"]])
+        ], "tool_use")
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+    ag.client = anthropic.Anthropic(api_key="test", http_client=httpx2.Client(transport=httpx2.MockTransport(handler)))
+    out = ag.run_task("close this window")
+    assert out.status == "stopped"
+    assert len(ui.plans) == 1
+    assert not calls
+    assert released == [True]
+
+
+def test_abort_during_initial_capture_is_preserved() -> None:
+    perception = FakePerception()
+    ag = agent_mod.SkyfallAgent(SkyfallConfig(USE_GPU=False), perception, RecordingUI(), FakeSession())
+    try:
+        ag.abort()
+        assert ag.run_task("open Claude").status == "stopped"
+        assert perception.calls == 0
+    finally:
+        osc.ABORT_EVENT.clear()
+        ag.close()

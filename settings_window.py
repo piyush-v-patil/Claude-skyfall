@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -47,11 +48,20 @@ ACCENT = "#FF8A4C"
 STYLE = """
 QWidget#root, QDialog { background: #0E0E11; }
 QLabel { color: #F0F0F3; }
+QFrame#sidebar { background: #151519; border-right: 1px solid #26262D; }
+QLabel[role="brand"] { color: #FFA16B; font-weight: 700; font-size: 15pt; }
+QPushButton[kind="nav"] { text-align: left; background: transparent; border: none;
+    padding: 11px 13px; border-radius: 9px; color: #B8B8C4; font-size: 10pt; }
+QPushButton[kind="nav"]:hover { background: #212127; color: white; }
+QPushButton[kind="nav"]:checked { background: #35251E; color: #FFAA79; font-weight: 600; }
+QPushButton[kind="nav"]:focus { border: 1px solid #85563F; }
+QLabel[role="keys"] { color: #D7D7DF; background: #24242B; padding: 5px 9px; border-radius: 6px; }
+
 QLabel[role="title"] { font-size: 17pt; font-weight: 600; }
-QLabel[role="sub"] { color: #8A8A96; }
-QLabel[role="section"] { color: #8A8A96; font-size: 8pt; font-weight: 600; letter-spacing: 1px; }
+QLabel[role="sub"] { color: #A3A3B1; }
+QLabel[role="section"] { color: #A3A3B1; font-size: 8pt; font-weight: 600; letter-spacing: 1px; }
 QLabel[role="name"] { font-size: 10pt; }
-QLabel[role="desc"] { color: #8A8A96; font-size: 8.5pt; }
+QLabel[role="desc"] { color: #A3A3B1; font-size: 8.5pt; }
 QLabel[role="status-ok"] { color: #34D399; }
 QLabel[role="status-bad"] { color: #FBBF24; }
 QFrame#card { background: #16161A; border: 1px solid rgba(255,255,255,0.07); border-radius: 14px; }
@@ -64,7 +74,7 @@ QPushButton:hover { background: rgba(255,255,255,0.12); }
 QPushButton:disabled { color: #5A5A66; }
 QPushButton[kind="primary"] { background: #F0F0F3; color: #111114; border: 1px solid #F0F0F3; font-weight: 600; }
 QPushButton[kind="primary"]:hover { background: #FFFFFF; border-color: #FFFFFF; }
-QPushButton[kind="link"] { background: transparent; border: none; color: #8A8A96; padding: 6px 8px; }
+QPushButton[kind="link"] { background: transparent; border: none; color: #A3A3B1; padding: 6px 8px; }
 QPushButton[kind="link"]:hover { color: #F0F0F3; }
 QComboBox, QSpinBox, QLineEdit { color: #F0F0F3; background: #1D1D22; border: 1px solid rgba(255,255,255,0.10);
               border-radius: 8px; padding: 5px 10px; min-height: 20px; font-size: 9.5pt; }
@@ -74,7 +84,7 @@ QComboBox QAbstractItemView { background: #1D1D22; color: #F0F0F3; border: 1px s
               selection-background-color: rgba(255,138,76,0.35); outline: none; }
 QSpinBox::up-button, QSpinBox::down-button { width: 0; border: none; }
 QScrollArea { border: none; background: transparent; }
-QScrollBar:vertical { background: transparent; width: 8px; margin: 4px; }
+QScrollBar:vertical { background: transparent; width: 8px; margin: 0; }
 QScrollBar::handle:vertical { background: rgba(255,255,255,0.14); border-radius: 3px; min-height: 30px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 """
@@ -129,7 +139,10 @@ def describe_mic_test(result: dict) -> str:
     if result.get("dropped"):
         lines.append(f"Windows dropped {result['dropped']} piece(s) of audio while recording.")
     device = str(result.get("device", ""))
-    if device.startswith("cpu") and "parakeet" not in device:     # Whisper's small fallback model
+    if "parakeet" in device:
+        hardware = "GPU" if device.startswith("cuda") else "CPU"
+        lines.append(f"NVIDIA Parakeet TDT V2 on {hardware}")
+    elif device.startswith("cpu"):
         lines.append("Using the smaller CPU speech model. Turn on GPU acceleration for better accuracy.")
     return "\n".join(lines)
 
@@ -328,12 +341,15 @@ class SettingsWindow(QWidget):
 
     def __init__(self, cfg: Any, on_restart: Callable[[], None], on_open_logs: Callable[[], None],
                  icon: QIcon | None = None, on_mic_test: Callable[[], dict] | None = None,
-                 speaker: Any = None, talk_button: Any = None) -> None:
+                 speaker: Any = None, talk_button: Any = None,
+
+                 speech_status: Callable[[], str] | None = None) -> None:
         super().__init__(None)
         self.cfg = cfg
         self._speaker = speaker
         self._talk = talk_button           # the app: detect_talk_button / set_talk_button / talk_button
         self._on_mic_test = on_mic_test
+        self._speech_status = speech_status
         self._mic_audio: Any = None
         self._on_restart = on_restart
         self._icon = icon
@@ -343,44 +359,56 @@ class SettingsWindow(QWidget):
             self.setWindowIcon(icon)
         self.setFont(_font())
         self.setStyleSheet(STYLE)
-        self.resize(540, 720)
-        self.setMinimumWidth(480)
+        self.resize(826, 664)
+        self.setMinimumSize(706, 430)
         self._pending = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        body = QWidget()
-        body.setObjectName("root")
-        scroll.setWidget(body)
-        outer.addWidget(scroll)
-        lay = QVBoxLayout(body)
-        lay.setContentsMargins(28, 26, 28, 18)
-        lay.setSpacing(8)
-
-        lay.addWidget(_label("Settings", "title"))
-        lay.addWidget(_label("Changes are saved as you make them.", "sub"))
+        outer.setSpacing(0)
+        split = QHBoxLayout()
+        split.setSpacing(0)
+        outer.addLayout(split, 1)
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(184)
+        split.addWidget(sidebar)
+        nav = QVBoxLayout(sidebar)
+        nav.setContentsMargins(14, 26, 14, 22)
+        nav.setSpacing(5)
+        nav.addWidget(_label("  Skyfall", "brand"))
+        nav.addSpacing(22)
+        self.pages = QStackedWidget()
+        split.addWidget(self.pages, 1)
+        self.navigation = []
+        general = self._page(nav, "General", "Account, startup and keyboard shortcuts")
+        voice = self._page(nav, "Voice & audio", "Choose how Skyfall hears your commands.")
+        performance = self._page(nav, "Performance", "Manage GPU use and task limits.")
+        appearance = self._page(nav, "Appearance", "Choose where Skyfall appears on your desktop.")
+        safety = self._page(nav, "Safety & logs", "Control confirmations and local diagnostics.")
+        self.navigation[0].setChecked(True)
+        nav.addStretch()
+        nav.addWidget(_label("  Saved automatically", "sub"))
 
         # Connection
         self.account_status = QLabel()
         self.account_btn = _button("Sign in...")
         self.account_btn.clicked.connect(self._sign_in)
-        lay.addWidget(self._section("CONNECTION", [
+        general.addWidget(self._section("CONNECTION", [
             self._row("Claude account", "", self._wrap(self.account_status, self.account_btn))]))
         self._refresh_account()
 
         # Input & safety
-        lay.addWidget(self._section("INPUT", [
+        voice.addWidget(self._section("INPUT", [
             self._toggle_row("ENABLE_VOICE", "Voice input", "Talk to Skyfall. Off: type commands only.", True),
             self._talk_button_row(),
             self._combo_row("AUDIO_INPUT_DEVICE", "Microphone", "Which microphone Skyfall listens to.",
                             [("", "Windows default"), *((n, n) for n in self._microphones())]),
             self._combo_row("STT_ENGINE", "Speech recognition",
-                            "Parakeet makes the fewest mistakes and runs on the CPU. Compact is a smaller download.",
+                            "Parakeet uses GPU or CPU. Compact runs on CPU.",
                             [("parakeet", "Parakeet (2.4 GB)"),
                              ("parakeet-int8", "Parakeet compact (630 MB)"),
-                             ("whisper", "Whisper (GPU)")]),
+                             ("whisper", "Whisper (GPU or CPU)")]),
             self._toggle_row("WEB_ANSWERS", "Answer questions directly",
                              "Questions are answered and spoken without opening a browser. Current things like the "
                              "weather use a web search (about 1 cent each).", True),
@@ -393,6 +421,8 @@ class SettingsWindow(QWidget):
                              "Show your words in Skyfall while you talk. Uses a little CPU while you speak.", True),
             self._mic_test_row(),
             self._vocab_row(),
+        ]))
+        voice.addWidget(self._section("BACKGROUND AUDIO", [
             self._toggle_row("ECHO_CANCEL", "Echo cancellation",
                              "Remove your PC's own sound from the microphone, so you can talk over "
                              "videos and music.", True),
@@ -402,20 +432,28 @@ class SettingsWindow(QWidget):
                              ("off", "Leave it")]),
             self._toggle_row("WHISPER_VAD", "Filter background sound",
                              "Ignore music, videos and noise around your voice.", True),
+        ]))
+        safety.addWidget(self._section("CONFIRMATIONS", [
             self._toggle_row("CONFIRM_DESTRUCTIVE", "Ask before risky actions",
                              "Confirm deletes, closing unsaved windows and similar actions.", True),
         ]))
 
         # Speaking
-        lay.addWidget(self._section("SPEAKING", self._speaking_rows()))
+        voice.addWidget(self._section("SPEAKING", self._speaking_rows()))
 
         # Performance
-        gpu_note = (f"Active on {cfg.GPU_NAME}." if cfg.USE_GPU and cfg.GPU_NAME else
-                    "Not active - running on the CPU." if not cfg.USE_GPU else "Active.")
-        lay.addWidget(self._section("PERFORMANCE", [
+        self.speech_label = _label("", "keys")
+        self.navigation[2].clicked.connect(self._refresh_speech)
+        refresh = _button("Refresh", "link")
+        refresh.clicked.connect(self._refresh_speech)
+        performance.addWidget(self._section("CURRENT SESSION", [
+            self._row("Speech model", "", self._wrap(self.speech_label, refresh)),
+            self._row("Screen processing", "", _label(cfg.GPU_NAME or "GPU" if cfg.USE_GPU else "CPU", "keys")),
+        ]))
+        performance.addWidget(self._section("HARDWARE", [
             self._toggle_row("USE_GPU", "GPU acceleration",
-                             "Use your NVIDIA GPU for screen processing and the Whisper engine. "
-                             f"{gpu_note}", True, value=self._saved_gpu()),
+                             "Prefer your NVIDIA GPU for vision and speech when available.", True,
+                             value=self._saved_gpu()),
             self._toggle_row("GAME_MODE", "Game mode",
                              "While a full-screen game or video is in front, hide Skyfall and free its GPU "
                              "memory. Hotkeys keep working.", True),
@@ -428,7 +466,29 @@ class SettingsWindow(QWidget):
         combo.setCurrentIndex(max(0, [k for k, _ in self.POSITIONS].index(cfg.OVERLAY_POSITION)
                                   if cfg.OVERLAY_POSITION in dict(self.POSITIONS) else 0))
         combo.currentIndexChanged.connect(lambda _i: self._save("OVERLAY_POSITION", combo.currentData(), True))
-        lay.addWidget(self._section("APPEARANCE", [
+        preview = QFrame()
+        preview.setObjectName("card")
+        preview.setFixedHeight(184)
+        desktop = QVBoxLayout(preview)
+        desktop.setContentsMargins(14, 14, 14, 14)
+        capsule = QLabel("  ●   Skyfall   ")
+        capsule.setStyleSheet("background:#30231D; color:#FFAC79; border:1px solid #7C4930;"
+                              "border-radius:15px; font-weight:600;")
+        capsule.setFixedSize(104, 32)
+        capsule.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        desktop.addWidget(capsule)
+
+        def position_preview() -> None:
+            position = combo.currentData()
+            align = Qt.AlignmentFlag
+            horizontal = align.AlignRight if position == "bottom_right" else align.AlignHCenter
+            vertical = align.AlignTop if position == "top_center" else align.AlignBottom
+            desktop.setAlignment(capsule, horizontal | vertical)
+
+        combo.currentIndexChanged.connect(position_preview)
+        position_preview()
+        appearance.addWidget(preview)
+        appearance.addWidget(self._section("OVERLAY", [
             self._row("Position", "Where the capsule appears on screen.", combo),
             self._combo_row("OVERLAY_STYLE", "Style", "How Skyfall looks while it listens, works and answers.",
                             [("refined", "Refined"), ("glow", "Glow ring"), ("edge", "Screen-edge glow"),
@@ -439,7 +499,7 @@ class SettingsWindow(QWidget):
         ]))
 
         # Limits
-        lay.addWidget(self._section("TASK LIMITS", [
+        performance.addWidget(self._section("TASK LIMITS", [
             self._spin_row("MAX_TURNS", "Steps per task", "Stop a task after this many screen updates.",
                            5, 100, ""),
             self._spin_row("MAX_TASK_SECONDS", "Time per task", "Stop a task that runs longer than this.",
@@ -451,8 +511,15 @@ class SettingsWindow(QWidget):
         startup.toggled.connect(us.set_start_with_windows)
         logs = _button("Open logs")
         logs.clicked.connect(on_open_logs)
-        lay.addWidget(self._section("SYSTEM", [
+        general.addWidget(self._section("STARTUP", [
             self._row("Start with Windows", "Launch Skyfall in the background when you sign in.", startup),
+        ]))
+        general.addWidget(self._section("KEYBOARD SHORTCUTS", [
+            self._row("Hold to talk", "", _label(self._keys(cfg.HOTKEY_VOICE), "keys")),
+            self._row("Type a command", "", _label(self._keys(cfg.HOTKEY_TEXT), "keys")),
+            self._row("Stop task", "Press twice in quick succession.", _label("Esc   Esc", "keys")),
+        ]))
+        safety.addWidget(self._section("DIAGNOSTICS", [
             self._toggle_row("SHARE_WINDOW_CONTEXT", "Share open windows and web address",
                              "Tell Claude which other windows are open (their titles) and the address of the page "
                              "you're on, so it can switch to the right one. Off: only the screenshot.", True),
@@ -460,7 +527,8 @@ class SettingsWindow(QWidget):
                              "Keep an annotated screenshot of every step in the logs folder.", True),
             self._row("Logs", "Per-session timings and traces (last 5 sessions).", logs),
         ]))
-        lay.addStretch(1)
+        for page in (general, voice, performance, appearance, safety):
+            page.addStretch(1)
 
         # Restart bar
         self.restart_bar = QFrame()
@@ -480,6 +548,26 @@ class SettingsWindow(QWidget):
         outer.addWidget(wrap)
 
     # --------------------------------------------------------------- helpers
+    def _page(self, nav: QVBoxLayout, title: str, description: str) -> QVBoxLayout:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        body.setObjectName("root")
+        scroll.setWidget(body)
+        index = self.pages.addWidget(scroll)
+        button = _button(title.replace("&", "&&"), "nav")
+        button.setCheckable(True)
+        button.setAutoExclusive(True)
+        button.clicked.connect(lambda: self.pages.setCurrentIndex(index))
+        self.navigation.append(button)
+        nav.addWidget(button)
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(26, 24, 26, 20)
+        layout.setSpacing(6)
+        layout.addWidget(_label(title, "title"))
+        layout.addWidget(_label(description, "sub"))
+        return layout
+
     @staticmethod
     def _keys(hotkey: str) -> str:
         return "+".join(p.strip().capitalize() for p in hotkey.split("+"))
@@ -492,6 +580,10 @@ class SettingsWindow(QWidget):
         super().showEvent(event)
         _dark_title_bar(self)
         self._refresh_account()
+        self._refresh_speech()
+
+    def _refresh_speech(self) -> None:
+        self.speech_label.setText(self._speech_status() if self._speech_status else "Voice off")
 
     def _section(self, title: str, rows: list[QWidget]) -> QWidget:
         box = QWidget()

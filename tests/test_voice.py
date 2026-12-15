@@ -6,6 +6,7 @@ import dataclasses
 import os
 import sys
 import time
+from collections.abc import Iterator
 from concurrent.futures import Future
 
 import numpy as np
@@ -200,7 +201,7 @@ def test_live_captions_while_talking(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(listener.recorder, "start", lambda: None)
     listener.on_press()
     time.sleep(0.5)
-    listener._active = False                      # released: the loop stops
+    listener.cancel()                      # released: the loop stops
     time.sleep(0.15)
     assert captions[:3] == ["open", "open note", "open notepad"]
     assert len(captions) == len(set(captions))   # an unchanged caption isn't re-sent
@@ -260,8 +261,83 @@ def test_captions_lock_in_settled_speech(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(listener.recorder, "start", lambda: None)
     listener.on_press()
     time.sleep(0.6)
-    listener._active = False
+    listener.cancel()
     time.sleep(0.1)
     listener.stop()
     assert max(lengths) < 2.0 + 1.0                                 # no pass re-reads the whole recording
     assert any(len(c.split()) >= 2 for c in captions)               # locked-in words stay in front
+
+
+def test_preroll_does_not_replay_previous_audio() -> None:
+    from voice_input import AudioRecorder  # noqa: PLC0415
+
+    recorder = AudioRecorder(SkyfallConfig(AUDIO_PREROLL_MS=20))
+    samples = np.ones(320, np.float32)
+    recorder._callback(samples, 320, None, None)
+    recorder.start()
+    assert np.array_equal(recorder.stop(), samples)
+    recorder.start()
+    assert not recorder.stop().any()
+
+
+@pytest.fixture
+def listener(monkeypatch: pytest.MonkeyPatch) -> Iterator[VoiceCommandListener]:
+    cfg = SkyfallConfig(ECHO_CANCEL=False, AUDIO_DUCK_MODE="off", AUDIO_MIN_MS=0,
+                        AUDIO_MAX_SECONDS=1, AUDIO_POSTROLL_MS=0, AUDIO_PREROLL_MS=0)
+    voice = VoiceCommandListener(cfg, lambda: None, lambda *_: None, lambda *_: None, lambda _: None)
+    monkeypatch.setattr(voice.recorder, "_stream", object())
+    yield voice
+    voice.stop()
+
+
+def test_mic_test_cannot_dispatch_a_command(listener: VoiceCommandListener, monkeypatch: pytest.MonkeyPatch) -> None:
+    commands = []
+    monkeypatch.setattr(listener, "_on_command", lambda *args: commands.append(args))
+    monkeypatch.setattr(listener.transcriber, "transcribe", lambda _: "open Claude")
+    original = listener.recorder.start
+
+    def simulate_hotkey() -> None:
+        original()
+        listener.recorder._callback(np.ones(8000, np.float32), 8000, None, None)
+        listener.on_press()
+        listener.on_release()
+
+    monkeypatch.setattr(listener.recorder, "start", simulate_hotkey)
+    assert listener.test_microphone(0)["text"] == "open Claude"
+    assert not commands
+
+
+def test_cancel_pending_transcript(listener: VoiceCommandListener, monkeypatch: pytest.MonkeyPatch) -> None:
+    started, release = Future(), Future()
+    commands = []
+
+    def decode(_audio: np.ndarray) -> str:
+        started.set_result(True)
+        return release.result(timeout=3)
+
+    monkeypatch.setattr(listener.transcriber, "transcribe", decode)
+    monkeypatch.setattr(listener, "_on_command", lambda *args: commands.append(args))
+    listener.on_press()
+    listener.recorder._callback(np.ones(8000, np.float32), 8000, None, None)
+    listener.on_release()
+    assert started.result(timeout=3)
+    listener.cancel()
+    release.set_result("open Claude")
+    listener._pool.shutdown(wait=True)
+    assert not commands
+
+
+def test_truncated_command_is_rejected(listener: VoiceCommandListener, monkeypatch: pytest.MonkeyPatch) -> None:
+    errors = []
+    commands = []
+    monkeypatch.setattr(listener, "_on_state", lambda state, _: errors.append(state))
+    monkeypatch.setattr(listener, "_on_command", lambda *args: commands.append(args))
+    monkeypatch.setattr(listener.transcriber, "transcribe", lambda _: "partial")
+    samples = np.ones(16001, np.float32)
+    listener.recorder._callback(samples, len(samples), None, None)
+    listener.on_press()
+    listener.recorder._callback(samples, len(samples), None, None)
+    listener.on_release()
+    listener._pool.shutdown(wait=True)
+    assert errors[-1] == "error"
+    assert not commands

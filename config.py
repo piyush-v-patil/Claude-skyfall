@@ -48,7 +48,7 @@ class SkyfallConfig:
     PREWARM_CACHE: bool = True
 
     # ------------------------------------------------------------------- whisper
-    # Speech to text: "parakeet" (NVIDIA Parakeet TDT 0.6B v2, CPU, most accurate), "parakeet-int8"
+    # Speech to text: "parakeet" (NVIDIA Parakeet TDT 0.6B v2, CUDA or CPU), "parakeet-int8"
     # (smaller download, slightly less accurate) or "whisper" (faster-whisper, below).
     STT_ENGINE: str = "parakeet"
     WHISPER_MODEL_GPU: str = "large-v3-turbo"
@@ -201,7 +201,10 @@ class SkyfallConfig:
         need(0 <= self.ACTION_STEP_DELAY_MS <= 2000, "ACTION_STEP_DELAY_MS must be 0..2000")
         need(self.TYPE_CHUNK_CHARS >= 1, "TYPE_CHUNK_CHARS must be >= 1")
         need(self.MAX_TURNS >= 1 and self.MAX_TASK_SECONDS >= 5, "task limits too small")
-        need(self.AUDIO_SAMPLE_RATE == 16000, "faster-whisper expects AUDIO_SAMPLE_RATE = 16000")
+        need(self.AUDIO_SAMPLE_RATE == 16000, "speech models expect AUDIO_SAMPLE_RATE = 16000")
+        need(self.AUDIO_MAX_SECONDS > 0 and 0 <= self.AUDIO_MIN_MS < self.AUDIO_MAX_SECONDS * 1000,
+             "invalid recording duration limits")
+        need(self.AUDIO_PREROLL_MS >= 0 and self.AUDIO_POSTROLL_MS >= 0, "audio padding cannot be negative")
         need(self.KEEP_SESSIONS >= 1, "KEEP_SESSIONS must be >= 1")
         need(self.STT_ENGINE in ("parakeet", "parakeet-int8", "whisper"),
              "STT_ENGINE must be parakeet, parakeet-int8 or whisper")
@@ -230,7 +233,7 @@ class SkyfallConfig:
             "backend": f"GPU ({self.GPU_NAME})" if self.USE_GPU else "CPU",
             "fast_model": f"{self.FAST_MODEL} (effort {self.FAST_EFFORT})",
             "reasoning_model": f"{self.REASONING_MODEL} (effort {self.REASONING_EFFORT})",
-            "speech": ("Parakeet TDT 0.6B v2" + (" int8" if self.STT_ENGINE == "parakeet-int8" else "") + " (CPU)"
+            "speech": ("Parakeet TDT 0.6B v2" + (" int8" if self.STT_ENGINE == "parakeet-int8" else "")
                        if self.STT_ENGINE.startswith("parakeet") else
                        f"Whisper {self.WHISPER_MODEL_GPU} / {self.WHISPER_COMPUTE_GPU}" if self.USE_GPU
                        else f"Whisper {self.WHISPER_MODEL_CPU} / {self.WHISPER_COMPUTE_CPU}"),

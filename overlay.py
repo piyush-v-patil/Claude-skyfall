@@ -33,7 +33,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from PySide6.QtCore import (
-    QAbstractAnimation,
     QEasingCurve,
     QObject,
     QPointF,
@@ -81,7 +80,7 @@ MAX_STEPS_SHOWN = 6
 HANDLE_W, HANDLE_H = 44.0, 7.0
 N_BARS = 15
 TOAST_MAX_W = 520.0  # long results wrap onto more lines at this width
-COPY_CHIP_W = 58.0
+TOOLS_H = 44
 
 BODY = QColor(7, 7, 10, 246)          # OLED: as close to black as reads as a surface
 HAIRLINE = QColor(255, 255, 255, 24)
@@ -119,7 +118,7 @@ def _text_layout(text: str, font: QFont, width: float,
 
     ``formats`` (colour ranges) must be given here: Qt discards a layout's lines if they are set later.
     """
-    layout = QTextLayout(text, font)
+    layout = QTextLayout(text.replace("\n", "\u2028"), font)
     if formats:
         layout.setFormats(formats)
     opt = QTextOption()
@@ -147,6 +146,7 @@ class StepView:
 
 class OverlayWindow(QWidget):
     command_submitted = Signal(str)
+    stop_requested = Signal()
     confirm_resolved = Signal(bool)
 
     def __init__(self, accent: str, position: str, autohide_s: float,
@@ -190,7 +190,9 @@ class OverlayWindow(QWidget):
         self._hwnd = 0
         self._saved_text = ("", "")
         self._scroll = 0.0
-        self._copied_at = 0.0
+        self.pinned = False
+        self.expanded = False
+        self._result_command = ""
         self.last_result: tuple[str, str] | None = None
 
         self._pill_w, self._pill_h = HANDLE_W, HANDLE_H
@@ -216,7 +218,7 @@ class OverlayWindow(QWidget):
         self._fade.finished.connect(self._after_fade)
 
         self._ticker = QTimer(self)
-        self._ticker.setInterval(16)
+        self._ticker.setInterval(34)
         self._ticker.timeout.connect(self._tick)
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
@@ -238,9 +240,63 @@ class OverlayWindow(QWidget):
         self.btn_deny.clicked.connect(lambda: self.confirm_resolved.emit(False))
         self.btn_allow.clicked.connect(lambda: self.confirm_resolved.emit(True))
 
+        self.copy_btn = self._action("Copy", self._copy)
+        self.pin_btn = self._action("Pin", self._pin)
+        self.expand_btn = self._action("Expand", self._expand)
+        self.retry_btn = self._action("Edit & retry", self._retry)
+        self.reply_btn = self._action("Reply", self._reply)
+        self.close_btn = self._action("Close", lambda: self.set_state("idle", {}))
+        self.tools = [self.copy_btn, self.pin_btn, self.expand_btn, self.retry_btn, self.reply_btn, self.close_btn]
+        self.stop_btn = self._action("Stop", self.stop_requested.emit)
+        self.stop_btn.setToolTip("Stop this task (Esc twice)")
+        self._copy_timer = QTimer(self)
+        self._copy_timer.setSingleShot(True)
+        self._copy_timer.timeout.connect(lambda: self.copy_btn.setText("Copy"))
+
         self.setWindowOpacity(0.0)
 
     # ------------------------------------------------------------- widgets
+    def _action(self, name: str, handler: Callable[[], None]) -> QPushButton:
+        button = QPushButton(name.replace("&", "&&"), self)
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.setFont(_font(9, QFont.Weight.DemiBold))
+        button.setStyleSheet(
+            "QPushButton {color:#E1E1EB;background:#26262E;border:0;border-radius:9px;}"
+            "QPushButton:hover {background:#393942;color:white;}"
+            "QPushButton:pressed {background:#53382C;color:#FFAF80;}")
+        button.clicked.connect(handler)
+        button.hide()
+        return button
+
+    def _copy(self) -> None:
+        QGuiApplication.clipboard().setText(self.headline)
+        self.copy_btn.setText("Copied")
+        self._copy_timer.start(1500)
+
+    def _pin(self) -> None:
+        self.pinned = not self.pinned
+        self.pin_btn.setText("Unpin" if self.pinned else "Pin")
+        self._set_toast_hover(self.hover)
+
+    def _expand(self) -> None:
+        self.expanded = not self.expanded
+        self.expand_btn.setText("Compact" if self.expanded else "Expand")
+        self._scroll = 0.0
+        self._set_toast_hover(self.hover)
+
+    def _reply(self) -> None:
+        self.open_command_bar(osc.foreground_window())
+
+    def _retry(self) -> None:
+        command = self._result_command
+        self._reply()
+        self.input.setText(command)
+        self.input.selectAll()
+
+    def _tools_visible(self) -> bool:
+        return self._is_toast() and (self.hover or self.pinned or self.expanded)
+
     def _make_button(self, text: str, key: str, primary: bool) -> QPushButton:
         b = QPushButton(f"{text}   {key}", self)
         b.setFont(_font(9, QFont.Weight.DemiBold))
@@ -311,23 +367,23 @@ class OverlayWindow(QWidget):
             return 440.0, 124.0
         if st in ("acting", "observing") and self.steps:
             n = min(len(self.steps), MAX_STEPS_SHOWN)
-            return 440.0, PILL_H + n * STEP_ROW + 12.0
+            return 464.0, PILL_H + n * STEP_ROW + 16.0
         w, _text_w, text_h, line_h = self._text_box()
         pad = (PILL_H - line_h) / 2
         h = PILL_H if text_h <= line_h + 1 else min(text_h + 2 * pad, CANVAS_H - 2 * MARGIN - 12)
+        if self._tools_visible():
+            return max(456.0, w), min(h + TOOLS_H, CANVAS_H - 2 * MARGIN - 12)
         return w, float(h)
 
     def _is_toast(self) -> bool:
         return self.state in TERMINAL_STATES and self.state != "ready"
 
     def _text_font(self) -> QFont:
-        return _font(10, QFont.Weight.Medium if self.headline else QFont.Weight.Normal)
+        return _font(12 if self.expanded else 10, QFont.Weight.Medium if self.headline else QFont.Weight.Normal)
 
     def _chip_w(self) -> float:
         if self.state == "thinking" and self.model_chip:
             return self._text_w(self.model_chip, 7.5, QFont.Weight.DemiBold) + 26
-        if self._is_toast() and self.hover:
-            return COPY_CHIP_W
         return 0.0
 
     def _text_box(self) -> tuple[float, float, float, float]:
@@ -338,6 +394,10 @@ class OverlayWindow(QWidget):
         chip = self._chip_w()
         one_line = fm.horizontalAdvance(text)
         w = 44 + one_line + 22 + chip
+        if self.expanded or "\n" in text:
+            width = 576.0 if self.expanded else TOAST_MAX_W
+            _, height, line = _text_layout(text, font, width - 60 - chip)
+            return width, width - 60 - chip, height, line
         if w <= TOAST_MAX_W or (self.state in ("acting", "observing") and self.steps):
             return float(max(150.0, min(TOAST_MAX_W, w))), one_line + 2, fm.height(), fm.height()
         text_w = TOAST_MAX_W - 40 - 18 - chip
@@ -374,6 +434,24 @@ class OverlayWindow(QWidget):
 
     def _place_children(self) -> None:
         r = self._pill_rect()
+        progress = self.state in ("acting", "observing") and bool(self.steps)
+        self.stop_btn.setVisible(progress and r.width() > 320 and r.height() >= PILL_H)
+        if progress:
+            self.stop_btn.setGeometry(int(r.right() - 69), int(r.top() + 7), 58, 26)
+        visible = self._tools_visible() and r.width() >= 445 and r.height() >= PILL_H + TOOLS_H - 2
+        x = int(r.left() + 14)
+        for button, width in zip(self.tools, (68, 60, 82, 103, 66, 64), strict=True):
+            show = visible
+            if button is self.retry_btn:
+                show = show and bool(self._result_command) and self.state != "question"
+            if button is self.reply_btn:
+                show = show and self.state == "question"
+            button.setVisible(show)
+            if show:
+                if button is self.close_btn:
+                    x = int(r.right() - width - 14)
+                button.setGeometry(x, int(r.bottom() - 36), width, 27)
+                x += width + 7
         if self.state == "command":
             self.input.setGeometry(int(r.left() + 40), int(r.top() + (r.height() - 26) / 2),
                                    int(r.width() - 112), 26)
@@ -423,7 +501,18 @@ class OverlayWindow(QWidget):
                     self.edges.show()
             elif self.edges.visible:
                 self.edges.hide()
+
+
+        self.pinned = self.expanded = self.hover = False
+        self._copy_timer.stop()
+        self.copy_btn.setText("Copy")
+        self.pin_btn.setText("Pin")
+        self.expand_btn.setText("Expand")
+        for button in self.tools:
+            button.hide()
+        self.stop_btn.hide()
         if state == "idle":
+            self._ticker.stop()
             self.input.hide()
             self._hide_confirm()
             self.headline = self.subline = ""
@@ -476,13 +565,14 @@ class OverlayWindow(QWidget):
             if prev == "confirm":
                 self.headline, self.subline = self._saved_text
         elif state == "observing":
-            self.subline = "Looking…"
+            self.headline, self.subline = "", "Checking the screen…"
         elif state in TERMINAL_STATES:
             self.headline = msg or {"done": "Done", "stopped": "Stopped"}.get(state, state.capitalize())
             self.subline = ""
             self.steps = []
             self._hide_confirm()
             if state != "ready":
+                self._result_command = info.get("command", "")
                 self.last_result = (state, self.headline)
             self._hide_timer.start(self._reading_ms())
 
@@ -504,9 +594,9 @@ class OverlayWindow(QWidget):
         return int(min(ms, 60_000.0))
 
     def show_last_result(self) -> None:
-        if self.last_result is not None:
+        if self.last_result is not None and (self._is_toast() or self.state in ("idle", "ready")):
             state, text = self.last_result
-            self.set_state(state, {"message": text})
+            self.set_state(state, {"message": text, "command": self._result_command})
 
     def set_suppressed(self, on: bool) -> None:
         """Game mode: hide the resting handle while a full-screen app is in front."""
@@ -529,6 +619,8 @@ class OverlayWindow(QWidget):
     # ---------------------------------------------------------- idle handle
     def enterEvent(self, event) -> None:  # noqa: ANN001, N802 - Qt override
         super().enterEvent(event)
+        if self._is_toast():
+            self._set_toast_hover(True)
         if self.state == "idle" and self.idle_handle:
             self.hover = True
             self._relayout()
@@ -536,6 +628,8 @@ class OverlayWindow(QWidget):
 
     def leaveEvent(self, event) -> None:  # noqa: ANN001, N802 - Qt override
         super().leaveEvent(event)
+        if self._is_toast():
+            self._set_toast_hover(False)
         if self.hover and self.state == "idle":
             self.hover = False
             self._relayout()
@@ -544,7 +638,7 @@ class OverlayWindow(QWidget):
     def _set_toast_hover(self, on: bool) -> None:
         """Hovering a result keeps it on screen (and offers Copy); leaving lets it go."""
         self.hover = on
-        if on:
+        if on or self.pinned or self.expanded:
             self._hide_timer.stop()
         else:
             self._hide_timer.start(1500)
@@ -557,9 +651,7 @@ class OverlayWindow(QWidget):
             return
         if self._is_toast():
             if event.button() == Qt.MouseButton.LeftButton:
-                QGuiApplication.clipboard().setText(self.headline)
-                self._copied_at = time.perf_counter()
-                self.update()
+                self._copy()
             elif event.button() == Qt.MouseButton.RightButton:
                 self.set_state("idle", {})
             return
@@ -575,7 +667,7 @@ class OverlayWindow(QWidget):
 
     def _max_scroll(self) -> float:
         _w, _tw, text_h, line_h = self._text_box()
-        visible = self._pill_h - (PILL_H - line_h)
+        visible = self._pill_h - (PILL_H - line_h) - (TOOLS_H if self._tools_visible() else 0)
         return max(0.0, text_h - visible)
 
     # -------------------------------------------------------- command bar
@@ -651,23 +743,20 @@ class OverlayWindow(QWidget):
     # ------------------------------------------------------------ animation
     def _tick(self) -> None:
         self.phase = time.perf_counter() - self._t0
-        if self._is_toast():
-            local = QPointF(self.mapFromGlobal(QCursor.pos()))
-            inside = self._pill_rect().adjusted(-4, -4, 4, 4).contains(local)
-            if inside != self.hover:
-                self._set_toast_hover(inside)
-        self._step_bars()
-        if self.state != "listening":
-            self.level *= 0.85
+        if self.state in ("listening", "transcribing"):
+            self._step_bars()
+            if self.state == "transcribing":
+                self.level *= 0.85
+        elif self.state not in BUSY_STATES:
+            # Hover, scrolling and copy feedback are event-driven.
+            self._ticker.stop()
+            return
         if self.edges is not None:
             self.edges.animate(self.phase, self.level, self.state == "listening")
         self.update()
-        if self.state == "idle" and self._fade.state() != QAbstractAnimation.State.Running:
-            # The resting handle is static: stop repainting (hover repaints on its own).
-            self._ticker.stop()
 
     def _step_bars(self) -> None:
-        """Ease each waveform bar toward its target so the motion stays smooth at 60 fps."""
+        """Ease each waveform bar toward its target so the motion stays smooth at 30 fps."""
         t = self.phase
         loud = _clamp01(self.level * 1.7)
         for i in range(N_BARS):
@@ -1072,10 +1161,10 @@ class OverlayWindow(QWidget):
         chip_w = 0.0
         if self.state == "thinking" and self.model_chip:
             chip_w = self._paint_chip(p, r, self.model_chip)
-        elif self._is_toast() and self.hover:
-            copied = time.perf_counter() - self._copied_at < 1.5
-            self._paint_chip(p, r, "COPIED" if copied else "COPY")
-            chip_w = COPY_CHIP_W
+        if self._tools_visible():
+            r = r.adjusted(0, 0, 0, -TOOLS_H)
+            p.setPen(QPen(HAIRLINE, 1))
+            p.drawLine(QPointF(r.left() + 16, r.bottom()), QPointF(r.right() - 16, r.bottom()))
         main = self.headline or self.subline
         is_dim = not self.headline
         font = self._text_font()
@@ -1094,7 +1183,17 @@ class OverlayWindow(QWidget):
 
         if self.state in ("acting", "observing") and self.steps:
             fm = QFontMetricsF(font)
-            avail = r.right() - 18 - text_left
+            count = sum(step.status == "done" for step in self.steps)
+            total = len(self.steps)
+            track = QRectF(r.left() + 16, r.top() + PILL_H, max(1, r.width() - 32), 3)
+            p.fillRect(track, QColor("#303037"))
+            p.fillRect(QRectF(track.x(), track.y(), track.width() * count / total, 3), self.accent)
+            p.setPen(TEXT_DIM)
+            p.setFont(_font(9, QFont.Weight.DemiBold))
+            p.drawText(QRectF(r.right() - 140, r.top(), 60, PILL_H), Qt.AlignmentFlag.AlignCenter, f"{count} / {total}")
+            p.setFont(font)
+            p.setPen(TEXT)
+            avail = max(0, r.right() - 145 - text_left)
             p.drawText(QRectF(text_left, r.top(), avail, PILL_H), Qt.AlignmentFlag.AlignVCenter,
                        fm.elidedText(main, Qt.TextElideMode.ElideRight, avail))
             self._paint_steps(p, r)
@@ -1171,8 +1270,8 @@ class OverlayWindow(QWidget):
         running = next((i for i, s in enumerate(steps) if s.status == "running"), None)
         if len(steps) > MAX_STEPS_SHOWN and running is not None:
             start = max(0, min(running - 2, len(steps) - MAX_STEPS_SHOWN))
-        p.setPen(QPen(QColor(255, 255, 255, 16), 1))
-        p.drawLine(QPointF(r.left() + 16, r.top() + PILL_H), QPointF(r.right() - 16, r.top() + PILL_H))
+        if running is None and len(steps) > MAX_STEPS_SHOWN:
+            start = max(0, sum(step.status == "done" for step in steps) - MAX_STEPS_SHOWN)
         for row, step in enumerate(steps[start:start + MAX_STEPS_SHOWN]):
             y = r.top() + PILL_H + 6 + row * STEP_ROW
             self._paint_step_icon(p, QPointF(r.left() + 22, y + STEP_ROW / 2), step.status)
@@ -1402,6 +1501,7 @@ class OverlayController(QObject):
         self._sig_caption.connect(self.window.set_caption)
         self._sig_confirm.connect(self.window.show_confirm)
         self._sig_command_bar.connect(self.window.open_command_bar)
+        self.window.stop_requested.connect(on_stop)
         self.window.command_submitted.connect(self._submitted)
         self.window.confirm_resolved.connect(self.resolve_confirm)
 

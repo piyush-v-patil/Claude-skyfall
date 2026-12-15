@@ -1,10 +1,10 @@
 # Claude-Skyfall
 
-A low-latency, voice-or-text desktop agent for Windows 11, powered by Claude.
-Hold **push to talk** (Ctrl+Shift+Space by default, or your own button) and say *"open Edge and check the weather in Pune"*.
-Skyfall captures the screen while you are still talking, transcribes your speech on your GPU, and sends Claude
-the screenshot, the Windows UI Automation element table and your command in one request. It then executes the
-returned action batch with exact, DPI-correct clicks.
+Claude-Skyfall lets you control Windows 10 and 11 by voice or text. Hold **Ctrl+Shift+Space**
+to speak or press **Ctrl+Shift+Enter** to type. A small overlay shows what Skyfall is doing
+and gives you the answer without switching away from your work.
+
+[See example commands and results](#example-commands-and-results) · [Install](#install-windows-10-2004--windows-11) · [Settings](#settings) · [Troubleshooting](#troubleshooting)
 
 **Install in one line.** Open PowerShell on Windows 10 2004+ / 11 and paste:
 
@@ -15,7 +15,65 @@ irm https://raw.githubusercontent.com/piyush-v-patil/claude-skyfall/main/get.ps1
 It sets up Python, the GPU or CPU pipeline, credentials and a desktop shortcut. Run it again to update.
 For other ways to install, see [Install](#install-windows-10-2004--windows-11).
 
+## Example commands and results
+
+These screenshots show Skyfall’s own overlay with sample responses. The weather example
+replays the [offline agent test](tests/test_agent_loop.py). The forecast is illustrative.
+
+### “What’s the weather in Pune?”
+
+This example uses Edge with direct web answers disabled. The green check marks the completed
+click. The orange ring shows Skyfall typing the query. Pressing Enter is still queued.
+
+<img src="docs/weather-progress.png" width="476" alt="Searching the weather. Address bar selected, typing weather in Pune, Enter pending.">
+
+The counter tracks finished actions in the current batch. Click **Stop** to interrupt the task.
+When the search finishes, the answer replaces the list of steps.
+
+<img src="docs/weather-result.png" width="226" alt="Pune is 24 °C and sunny.">
+
+### “Summarize the meeting notes on screen.”
+
+Open the notes and ask for a summary. Click the result to copy it into a message or document.
+
+<img src="docs/summary.png" width="532" alt="The team moved the launch to Friday. Maya will update the release notes by Thursday, and Sam will run the final checks on Friday morning.">
+
+Hover over the result to show its controls. **Pin** keeps it visible until you close it or start
+another task. **Expand** uses larger text and a wider card. Scroll with the mouse wheel to
+read long answers. Click **Close** or right-click the card to dismiss it. To bring one back, choose **Show last result** from the tray menu.
+
+### “Open my budget spreadsheet.”
+
+<img src="docs/question.png" width="468" alt="Which budget should I open, personal or project?">
+
+When Skyfall asks a question, speak or click **Reply** and type **“The project budget”** within five minutes
+to continue the same task. You don’t need to repeat the original request.
+
+### “Close Notepad.”
+
+<img src="docs/confirmation.png" width="452" alt="Close this window? Draft in Notepad has unsaved changes. Deny with Esc or allow with Enter.">
+
+With **Ask before risky actions** enabled, Skyfall pauses before sending **Alt+F4**.
+Press **Esc** to keep the draft open or **Enter** to allow the close action. If you
+don’t respond within 30 seconds, Skyfall denies the action.
+
+### “Edit the title in this shared document.”
+
+<img src="docs/unavailable.png" width="468" alt="This document is view-only. I can’t edit the title.">
+
+The red cross means Skyfall couldn’t complete the request. In this example, get edit
+access or open an editable copy before asking again. **Edit & retry** reopens your original
+command. Review it and press **Enter** to run it again.
+
+## Keyboard shortcuts
+
+<details>
+<summary>See the overlay states side by side</summary>
+
 ![Overlay states](docs/overlay_states.png)
+
+</details>
+
 
 | Hotkey | Action |
 |---|---|
@@ -23,10 +81,6 @@ For other ways to install, see [Install](#install-windows-10-2004--windows-11).
 | **Ctrl+Shift+Enter** | Open the command bar and type a command. |
 | **Esc Esc** (within 400 ms) | Kill switch: stops the task immediately and releases any held keys or buttons. |
 | **Enter / Esc** | Allow / deny while a confirmation card is showing. |
-
-**Results** show in full and wrap onto as many lines as they need. Long ones scroll with the mouse wheel. Hover over
-a result to keep it on screen. Click it to copy the text, or right-click it to dismiss it. Missed one? Use
-**Show last result** in the tray menu.
 
 ---
 
@@ -79,7 +133,11 @@ arguments on to `main.py`.
 
 ### Settings
 
-<p align="center"><img alt="Settings window" src="docs/settings.png" width="420"></p>
+Click the tray icon to open Settings. **Voice & audio** includes the microphone test.
+**Performance** shows the loaded speech model and processor separately from your GPU preference.
+Click **Refresh** to check again after a download. **Appearance** previews the overlay position.
+
+<p align="center"><img alt="Settings window" src="docs/settings.png" width="826"></p>
 
 <p align="center"><img alt="The five styles: listening, thinking and answering" src="docs/styles.png" width="760"></p>
 
@@ -91,7 +149,7 @@ arguments on to `main.py`.
 | Voice input | Hold-to-talk on or off. Off: type commands only. |
 | Talk button | What you hold to talk. **Detect** learns your push-to-talk button: press and hold it and Skyfall recognises a key or key combo (USB mic buttons, foot pedals and Stream Decks usually send one, often F13-F24), a mouse button (4, 5 or middle), or a microphone's own push-to-talk switch, which only mutes the mic (Skyfall then starts when sound arrives from the mic and runs the command when it goes silent). **Reset** returns to Ctrl+Shift+Space. Applies at once. |
 | Microphone | Which microphone to listen to. **Windows default** follows your sound settings. |
-| Speech recognition | **Parakeet** (default): NVIDIA Parakeet TDT 0.6B v2 on the CPU, 2.4 GB. **Parakeet compact**: 630 MB, slightly less accurate. **Whisper**: large-v3-turbo on the GPU. If Parakeet can't load, Skyfall uses Whisper. |
+| Speech recognition | **Parakeet** (default): NVIDIA Parakeet TDT 0.6B v2 on GPU or CPU, 2.4 GB. **Parakeet compact**: 630 MB, slightly less accurate. **Whisper**: large-v3-turbo on the GPU. If Parakeet can't load, Skyfall uses Whisper. |
 | Answer questions directly | Questions are answered and spoken without opening a browser: from Claude's own knowledge when the answer doesn't change (facts, definitions, maths), or with Claude's web search for current things (weather, news, prices, scores, opening hours). At most two searches per question; each search costs about 1 cent, more than the browser route (a step with a screenshot is about $0.0003 on Haiku) but much faster. Questions about what's on your screen still look at the screen. |
 | Your location | Optional, for the weather and "near me": city and two-letter country code, e.g. `Pune, IN`. Your local time is always included. |
 | Instant commands | Everyday commands run straight away on your PC, with no wait for Claude and no API cost: open or switch to an app or website ("open Spotify", "switch to Chrome", "go to github.com"), close or minimise a window or tab, show the desktop, play/pause/next/previous, volume up/down/set/mute, lock the PC, and search the web or YouTube. For a combined command ("open Spotify and play focus music"), Skyfall opens the app at once and hands the rest to Claude. Anything else, and any window with unsaved work, goes to Claude as usual. |
@@ -108,7 +166,7 @@ arguments on to `main.py`.
 | Read results aloud | Skyfall speaks what it did, or its question, with a local Kokoro voice. Pressing the talk key, Esc Esc or starting a new command stops it. Long answers: the start is read, the rest stays on screen. |
 | Voice, Speed | Seven English voices (US and British) and four speeds. **Preview** plays a sample. These apply immediately. |
 | GPU acceleration | Use the NVIDIA GPU for vision and speech. Shows which GPU is active, or that Skyfall fell back to the CPU. |
-| Game mode | While a full-screen game or video is in front, the resting handle is hidden, and after 20 seconds the speech model moves from GPU memory to system memory. Hotkeys keep working; the model returns while you speak. |
+| Game mode | While a full-screen game or video is in front, the resting handle is hidden, and after 20 seconds Skyfall releases speech GPU memory. Hotkeys keep working; the model returns while you speak. |
 | Style | How the capsule looks: **Refined** (graphite pill, default), **Glow ring** (a rainbow ring that turns faster as you speak), **Screen-edge glow** (the edges of your screen glow while you talk and while it works; click-through and never in Claude's screenshots), **Top island** (a black pill at the top of the screen with a spinner while working) or **Swarm** (coloured particles that swarm while you talk, gather while it works and settle round the answer). |
 | Position, Resting handle | Where the capsule appears, and the slim handle that waits at the screen edge (hover for the hotkeys, click to type). |
 | Steps / Time per task | Limits for a single task. |
@@ -119,7 +177,23 @@ arguments on to `main.py`.
 Settings are saved to `%APPDATA%\Claude-Skyfall\settings.json` as you change them, and updates keep them. Some
 settings need a restart: a **Restart now** bar appears when they do.
 
-Installer options, if you run it from a terminal:
+### Try NVIDIA Parakeet TDT V2
+
+1. Run `install.bat` from the updated Skyfall folder. The installer adds ONNX Runtime for CUDA on supported NVIDIA systems.
+2. Open **Settings → Voice & audio → Speech recognition**, choose **Parakeet (2.4 GB)** and select **Restart now**.
+3. Wait for the first model download, then use **Test microphone**. Say “Open Claude” and check both the transcript and the **GPU** or **CPU** label. The test does not run the command.
+
+| GPU acceleration | Parakeet behavior |
+|---|---|
+| On, CUDA available | Uses the NVIDIA GPU for the full model. |
+| Off, or CUDA fails during startup | Uses the same full model on CPU. Choose Parakeet compact for the separate INT8 CPU model. |
+
+Both versions transcribe English locally. Skyfall caches the
+[ONNX conversion of NVIDIA’s model](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx)
+from Hugging Face. Audio stays on your computer. Instant commands run locally. For desktop tasks handled by Claude, Skyfall sends the command text and screen context. **Filter background sound** works with both engines.
+The environment override is `SKYFALL_STT_ENGINE=parakeet`.
+
+### Installer options
 
 ```text
 install.bat -Cpu          # force the CPU pipeline even with an NVIDIA GPU
@@ -146,6 +220,8 @@ pip install torch --index-url https://download.pytorch.org/whl/cu128
 
 # 2. Everything else
 pip install -r requirements.txt
+# Optional for Parakeet on NVIDIA. Keep CUDA separate from Whisper's CPU ONNX package.
+python -m pip install --target .venv\ort-cuda --upgrade --no-deps onnxruntime-gpu==1.23.2
 
 # 3. Claude credentials
 ant auth login          # browser sign-in (recommended); or: setx ANTHROPIC_API_KEY sk-ant-...
@@ -157,7 +233,7 @@ python main.py
 
 </details>
 
-On first launch, faster-whisper downloads its speech model (`large-v3-turbo` on GPU, `small.en` on CPU). The
+When Whisper is selected, faster-whisper downloads its speech model (`large-v3-turbo` on GPU, `small.en` on CPU). The
 terminal prints a banner with the resolved backend, the detected monitors and the DPI mode.
 
 ```text
@@ -182,7 +258,7 @@ and reports it instead of failing silently.
  hotkey down ──► VoiceCommandListener ──► mic ring buffer (300 ms pre-roll, stream always open)
       │                                         │ release
       └─► speculative observe() ─────┐          ▼
-                                     │    faster-whisper (CUDA FP16 / CPU INT8)
+                                     │    Whisper or Parakeet (GPU / CPU)
                                      ▼          │ transcript
  FrameGrabber (dxcam 30 FPS ─► mss fallback)    ▼
       │ ring buffer            SkyfallAgent.run_task ─── HTTP/2 stream ──► Claude
@@ -197,7 +273,7 @@ and reports it instead of failing silently.
 | `config.py` | Frozen, validated `SkyfallConfig`; GPU auto-detection including the sm_120 wheel check; `SKYFALL_*` env overrides. |
 | `os_control.py` | Per-Monitor-V2 DPI awareness at import; 64-bit `SendInput` structs; virtual-desktop absolute coordinates (negative-coordinate monitors); window and focus helpers; the low-level keyboard hook for hotkeys and the Esc-Esc kill switch. |
 | `perception.py` | dxcam capture thread (30 FPS while a task or voice command runs, off while idle) with mss fallback during UAC / Ctrl+Alt+Del; motion settlement; CUDA (`F.interpolate`, pinned memory) or NumPy / Pillow resize; WebP encode; bounded UI Automation walk. |
-| `voice_input.py` | Always-open 16 kHz mic stream with pre-roll; hold-to-talk; speculative capture at t=0; faster-whisper with automatic GPU-to-CPU fallback. |
+| `voice_input.py` | Always-open 16 kHz mic stream with pre-roll; hold-to-talk; speculative capture at t=0; Whisper or Parakeet with GPU-to-CPU fallback at startup. |
 | `agent.py` | HTTP/2 client; prompt caching; rolling image pruning; Haiku/Sonnet routing; pydantic-validated action batches; UIA-first target resolution; confirmation of destructive actions. |
 | `overlay.py` | PySide6 capsule overlay: resting handle, voice-reactive waveform, action card, confirmations. Never takes focus and is excluded from screen capture. Includes the tray icon. |
 | `settings_window.py` | Tray **Settings** window and the **Connect to Claude** sign-in dialog. |
@@ -281,8 +357,10 @@ raise `MAX_HISTORY_IMAGES`.
 
 - Shift+Delete, Alt+F4, the Delete key outside text fields, clicks on controls named
   Delete / Remove / Uninstall / Format / Discard / Don't save / Reset, and Close on an unsaved window all pause
-  for **Allow (Enter) / Deny (Esc)** in the overlay. A denial is never retried. With no answer, the action is
-  denied after 30 s.
+  for **Allow (Enter) / Deny (Esc)** in the overlay. Denying an action or leaving the prompt unanswered
+  for 30 seconds stops the entire task. Skyfall releases held keys and mouse buttons after each action batch.
+- Press **Esc twice** to cancel a recording, pending transcription or running task. A voice command that
+  exceeds the recording limit (30 seconds by default) is discarded so a partial command cannot run.
 - Each command is limited to 25 turns and 3 minutes. Then Skyfall pauses and asks; saying "continue" resumes
   the same conversation.
 - Injection is held back while you still physically hold Ctrl/Shift/Alt/Win.

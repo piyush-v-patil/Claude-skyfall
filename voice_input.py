@@ -4,7 +4,7 @@ Timeline of one voice command::
 
     t=0      hotkey down  -> recording flag on (300 ms pre-roll already buffered)
                           -> speculative observe() starts on a worker thread
-    t=hold   hotkey up    -> recording off, audio handed to faster-whisper
+    t=hold   hotkey up    -> recording off, audio handed to the selected local engine
     t+~40ms  transcript   -> on_command(text, speculative_observation_future)
 
 The microphone stream is opened once at startup and never closed, so pressing
@@ -28,6 +28,7 @@ import numpy as np
 from audio_duck import AudioDucker
 from config import SkyfallConfig
 from echo_cancel import EchoCanceller
+from parakeet import Parakeet
 from telemetry import Stopwatch
 
 log = logging.getLogger("skyfall.voice")
@@ -158,7 +159,9 @@ class AudioRecorder:
                  echo: EchoCanceller | None = None) -> None:
         self.sr = cfg.AUDIO_SAMPLE_RATE
         self.echo = echo
-        self._max = cfg.AUDIO_MAX_SECONDS * self.sr
+        self._max = cfg.AUDIO_MAX_SECONDS * self.sr + int(
+            (cfg.AUDIO_PREROLL_MS + cfg.AUDIO_POSTROLL_MS) * self.sr / 1000)
+        self.truncated = False
         self._buf = np.zeros(self._max, dtype=np.float32)
         self._n = 0
         self._preroll_len = int(cfg.AUDIO_PREROLL_MS * self.sr / 1000)
@@ -178,8 +181,6 @@ class AudioRecorder:
         self._silent_run = 0.0
 
     def _callback(self, indata, frames, time_info, status) -> None:  # noqa: ANN001 - sounddevice API
-        if status and status.input_overflow:
-            self.overflows += 1
         mono = indata[:, 0] if indata.ndim > 1 else indata
         self._track_switch(mono, frames)
         if self.echo is not None:
@@ -190,11 +191,15 @@ class AudioRecorder:
             mono = self.echo.process(mono, capture_ms if capture_ms < 500 else 0.0)
         with self._lock:
             if self._recording:
+                if status and status.input_overflow:
+                    self.overflows += 1
                 take = min(frames, self._max - self._n)
+                if take < frames:
+                    self.truncated = True
                 if take > 0:
                     self._buf[self._n:self._n + take] = mono[:take]
                     self._n += take
-            else:
+            elif self._preroll_len and frames:
                 # Maintain the circular pre-roll buffer.
                 n = min(frames, self._preroll_len)
                 chunk = mono[-n:]
@@ -264,6 +269,8 @@ class AudioRecorder:
             # Seed the buffer with the pre-roll, oldest sample first.
             pre = np.concatenate((self._preroll[self._preroll_pos:], self._preroll[:self._preroll_pos]))
             self._buf[:len(pre)] = pre
+            self._preroll.fill(0)  # Never replay the previous command's lead-in.
+            self.truncated = False
             self._n = len(pre)
             self.overflows = 0
             self._recording = True
@@ -281,7 +288,6 @@ class AudioRecorder:
         return audio
 
 
-PARAKEET_MODEL = "nemo-parakeet-tdt-0.6b-v2"   # English; measured more accurate than Whisper turbo
 PARAKEET_MAX_S = 20.0                          # the ONNX export handles ~20-30 s per call
 
 
@@ -302,16 +308,11 @@ def split_long(audio: np.ndarray, sr: int = 16000, max_s: float = PARAKEET_MAX_S
 
 
 class Transcriber:
-    """Speech to text: NVIDIA Parakeet TDT (ONNX, CPU) by default, faster-whisper as the alternative.
-
-    Whisper runs CUDA FP16 large-v3-turbo, or CPU INT8 small.en. If Parakeet can't load,
-    Whisper is used instead.
-    """
+    """Local Whisper or Parakeet with GPU warm-up and CPU fallback."""
 
     def __init__(self, cfg: SkyfallConfig) -> None:
         self.cfg = cfg
         self._model = None
-        self._parakeet = None
         self.device = "unloaded"
         self.ready = threading.Event()
         self.error: str | None = None
@@ -320,28 +321,47 @@ class Transcriber:
         self._offloaded = False
 
     def load(self) -> None:
-        engine = self.cfg.STT_ENGINE
-        if engine.startswith("parakeet"):
-            quant = "int8" if engine == "parakeet-int8" else None
-            try:
-                import onnx_asr  # noqa: PLC0415 - heavy import
+        try:
+            _register_nvidia_dll_dirs()
+            if self.cfg.STT_ENGINE.startswith("parakeet"):
+                try:
+                    self._load_parakeet(self.cfg.USE_GPU and self.cfg.STT_ENGINE == "parakeet")
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Parakeet unavailable, using Whisper: %s", exc)
+                    self._load_whisper()
+            else:
+                self._load_whisper()
+        except Exception as exc:  # Report startup failures to the mic test.
+            self.error = str(exc)
+            log.exception("speech model failed to load")
+        finally:
+            self.ready.set()
 
-                # First run downloads the model from Hugging Face (2.4 GB full, 630 MB int8).
-                model = onnx_asr.load_model(PARAKEET_MODEL, quantization=quant)
-                model.recognize(np.zeros(self.cfg.AUDIO_SAMPLE_RATE // 2, dtype=np.float32),
-                                sample_rate=self.cfg.AUDIO_SAMPLE_RATE)        # warm-up
-                self._parakeet = model
-                self.device = f"cpu:parakeet-tdt-0.6b-v2/{quant or 'fp32'}"
-                log.info("speech model ready: %s", self.device)
-                self.ready.set()
-                return
-            except Exception as exc:  # noqa: BLE001 - missing package, download failed
-                log.warning("Parakeet failed to load (%s) - using Whisper instead", exc)
-                self.error = str(exc)
-        self._load_whisper()
+    def status(self) -> str:
+        """Describe the loaded model without waking a GPU released by game mode."""
+        if not self.ready.is_set():
+            return "Loading…"
+        if self.offloaded:
+            return "Paused for game mode"
+        if self._model is None:
+            return "Unavailable"
+        device, _, name = self.device.partition(":")
+        model = "Parakeet TDT V2" if "parakeet" in name else f"Whisper {name.split('/')[0]}"
+        return f"{model} · {'GPU' if device == 'cuda' else 'CPU'}"
+
+    def _load_parakeet(self, gpu: bool) -> None:
+        try:
+            self._model = Parakeet(gpu, compact=self.cfg.STT_ENGINE == "parakeet-int8")
+        except Exception as exc:
+            if not gpu:
+                raise
+            log.warning("Parakeet CUDA unavailable, trying CPU: %s", exc)
+        if self._model is None:
+            self._model = Parakeet(False)
+        self.device = self._model.device
+        log.info("speech model ready: %s", self.device)
 
     def _load_whisper(self) -> None:
-        _register_nvidia_dll_dirs()
         from faster_whisper import WhisperModel  # noqa: PLC0415 - heavy import
 
         cfg = self.cfg
@@ -363,12 +383,11 @@ class Transcriber:
                 self._model = model
                 self.device = f"{device}:{model_name}/{compute}"
                 log.info("speech model ready: %s", self.device)
-                self.ready.set()
+                self.error = None
                 return
             except Exception as exc:  # noqa: BLE001 - CUDA/cuDNN missing, no sm_120 kernels, ...
                 log.warning("faster-whisper %s/%s on %s failed: %s", model_name, compute, device, exc)
                 self.error = str(exc)
-        self.ready.set()
 
     @property
     def offloaded(self) -> bool:
@@ -381,7 +400,10 @@ class Transcriber:
             if model is None or not self.device.startswith("cuda") or self._offloaded:
                 return
             try:
-                model.model.unload_model(to_cpu=True)
+                if "parakeet" in self.device:
+                    self._model = None  # Release ONNX sessions. Reopen cached weights on demand.
+                else:
+                    model.model.unload_model(to_cpu=True)
                 self._offloaded = True
                 log.info("speech model moved off the GPU")
             except Exception as exc:  # noqa: BLE001
@@ -389,13 +411,18 @@ class Transcriber:
 
     def restore_gpu(self) -> None:
         with self._gpu_lock:
-            if not self._offloaded or self._model is None:
+            if not self._offloaded:
                 return
             try:
-                self._model.model.load_model()
-                log.info("speech model back on the GPU")
+                if "parakeet" in self.device:
+                    self._load_parakeet(True)
+                else:
+                    self._model.model.load_model()
+                log.info("speech model restored: %s", self.device)
             except Exception as exc:  # noqa: BLE001
                 log.warning("could not reload the speech model: %s", exc)
+                self.error = str(exc)
+                return
             self._offloaded = False
 
     def _language(self, model_name: str) -> str | None:
@@ -412,7 +439,7 @@ class Transcriber:
         concurrently (verified identical results for Parakeet; CTranslate2 queues internally).
         """
         if partial:
-            if not self.ready.is_set() or (self._model is None and self._parakeet is None) or self._offloaded:
+            if not self.ready.is_set() or self._model is None or self._offloaded:
                 return ""
             if not self._partial_lock.acquire(blocking=False):
                 return ""
@@ -420,18 +447,23 @@ class Transcriber:
                 return self._run(normalise_level(audio), partial=True)
             finally:
                 self._partial_lock.release()
-        if not self.ready.wait(timeout=60) or (self._model is None and self._parakeet is None):
+        if not self.ready.wait(timeout=60):
+            raise RuntimeError("Speech model is still loading")
+        if self._model is None and not self._offloaded:
             raise RuntimeError(f"speech model not available: {self.error}")
         with self._gpu_lock:
             self.restore_gpu()      # no-op unless game mode moved it off the GPU
             return self._run(normalise_level(audio), partial=False)
 
     def _run(self, audio: np.ndarray, partial: bool) -> str:
-        if self._parakeet is not None:
-            return self._transcribe_parakeet(audio, partial)
+        model = self._model
+        if isinstance(model, Parakeet):
+            return self._transcribe_parakeet(model, audio, partial)
+        if model is None:
+            raise RuntimeError(f"speech model unavailable: {self.error}")
         prompt = vocabulary_prompt(self.cfg.SPEECH_VOCAB)
         name = self.device.split(":", 1)[1].split("/", 1)[0]
-        segments, _info = self._model.transcribe(
+        segments, _info = model.transcribe(
             audio, beam_size=self.cfg.WHISPER_BEAM_SIZE, best_of=1, language=self._language(name),
             initial_prompt=prompt or None,
             vad_filter=self.cfg.WHISPER_VAD and not partial,
@@ -444,10 +476,10 @@ class Transcriber:
         text = " ".join(kept).strip()
         return "" if is_hallucination(text) else text
 
-    def _transcribe_parakeet(self, audio: np.ndarray, partial: bool = False) -> str:
+    def _transcribe_parakeet(self, model: Parakeet, audio: np.ndarray, partial: bool = False) -> str:
         if self.cfg.WHISPER_VAD and not partial and not has_speech(audio):
             return ""               # only music or noise: don't let it turn into words
-        parts = [str(self._parakeet.recognize(chunk, sample_rate=self.cfg.AUDIO_SAMPLE_RATE)).strip()
+        parts = [str(model.model.recognize(chunk, sample_rate=self.cfg.AUDIO_SAMPLE_RATE)).strip()
                  for chunk in split_long(audio, self.cfg.AUDIO_SAMPLE_RATE) if chunk.size]
         text = " ".join(p for p in parts if p).strip()
         return "" if is_hallucination(text) else text
@@ -469,7 +501,7 @@ SpeculativeCapture = Callable[[], object]
 
 
 class VoiceCommandListener:
-    """Glue between the hotkey hook, the recorder, Whisper and the agent."""
+    """Glue between the hotkey hook, the recorder, speech model and the agent."""
 
     def __init__(
         self,
@@ -498,15 +530,18 @@ class VoiceCommandListener:
         self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="voice")
         self._pressed_at = 0.0
         self._spec_future: Future | None = None
-        self._active = False
-        self._postroll = False
+        self._state_lock = threading.Lock()
+        self._phase = "idle"
+        self._pending: threading.Event | None = None
         self.enabled = True
 
     def start(self) -> None:
         self.recorder.open()
-        threading.Thread(target=self.transcriber.load, name="whisper-load", daemon=True).start()
+        threading.Thread(target=self.transcriber.load, name="speech-load", daemon=True).start()
 
     def stop(self) -> None:
+        self.enabled = False
+        self.cancel()
         self.recorder.close()
         if self.echo is not None:
             self.echo.stop()
@@ -515,25 +550,28 @@ class VoiceCommandListener:
 
     def test_microphone(self, seconds: float = 4.0) -> dict:
         """Record through the exact voice-command path and report what Skyfall heard (Settings)."""
-        if self._active or self._postroll:
-            raise RuntimeError("busy - release the talk key first")
-        if not self.recorder.available:
-            raise RuntimeError(f"microphone unavailable: {self.recorder.error}")
-        self._active = True
+        with self._state_lock:
+            if self._phase != "idle":
+                raise RuntimeError("busy - finish the voice command first")
+            if not self.recorder.available:
+                raise RuntimeError(f"microphone unavailable: {self.recorder.error}")
+            self._phase = "testing"
         try:
             if self._should_duck():
                 self.ducker.duck()
-            self.recorder.start()
-            time.sleep(seconds)
-            audio = self.recorder.stop()
-            self.ducker.restore()
+            try:
+                self.recorder.start()
+                time.sleep(seconds)
+                audio = self.recorder.stop()
+            finally:
+                self.ducker.restore()
+            text = self.transcriber.transcribe(audio) if audio.size else ""
+            level = float(np.percentile(np.abs(audio), 99.5)) if audio.size else 0.0
+            return {"text": text, "audio": audio, "level": level, "dropped": self.recorder.overflows,
+                    "echo": bool(self.echo is not None and self.echo.active), "device": self.transcriber.device}
         finally:
-            self._active = False
-        dropped = self.recorder.overflows
-        text = self.transcriber.transcribe(audio) if audio.size else ""
-        level = float(np.percentile(np.abs(audio), 99.5)) if audio.size else 0.0
-        return {"text": text, "audio": audio, "level": level, "dropped": dropped,
-                "echo": bool(self.echo is not None and self.echo.active), "device": self.transcriber.device}
+            with self._state_lock:
+                self._phase = "idle"
 
     def _should_duck(self) -> bool:
         if self.cfg.AUDIO_DUCK_MODE != "auto":
@@ -542,42 +580,41 @@ class VoiceCommandListener:
         return self.echo is None or not self.echo.active
 
     # ------------------------------------------------------------ hotkey side
-    def on_press(self) -> None:
-        if not self.enabled or self._active or self._postroll:
-            return
-        if not self.recorder.available:
-            self._on_state("error", {"message": f"Microphone unavailable: {self.recorder.error}"})
-            return
-        self._active = True
-        self._pressed_at = time.perf_counter()
-        if self.transcriber.offloaded:
-            self._pool.submit(self.transcriber.restore_gpu)   # reload while the user is still talking
-        if self._should_duck():
-            self.ducker.duck()      # quiet the speakers so they don't bleed into the mic
-        self.recorder.start()
-        # t = 0 ms: grab the screen + UIA tree while the user is still talking.
-        self._spec_future = self._pool.submit(self._capture)
-        if self._on_caption is not None:
-            self._caption_gen += 1
-            threading.Thread(target=self._caption_loop, args=(self._caption_gen,), name="live-captions",
-                             daemon=True).start()
-        self._on_state("listening", {})
+    def cancel(self) -> None:
+        """Invalidate the recording or decode before it can dispatch a command."""
+        with self._state_lock:
+            if self._phase in ("idle", "testing"):
+                return
+            if self._pending is not None:
+                self._pending.set()
+                self._pending = None
+            if self._phase in ("recording", "postroll"):
+                self.recorder.stop()
+                self.ducker.restore()
+            self._spec_future = None
+            self._phase = "idle"
+            self._on_state("stopped", {"message": "Stopped."})
 
-    def on_release(self, postroll: bool = True) -> None:
-        if not self._active:
-            return
-        self._active = False
-        held_ms = (time.perf_counter() - self._pressed_at) * 1000
-        spec = self._spec_future
-        self._spec_future = None
-        if held_ms < self.cfg.AUDIO_MIN_MS:
-            self.recorder.stop()
-            self.ducker.restore()
-            self._on_state("idle", {"message": "Keep holding push to talk while you speak"})
-            return
-        self._on_state("transcribing", {})
-        self._postroll = True       # a new press waits until this recording is closed
-        self._pool.submit(self._finish, spec, held_ms, postroll)
+    def on_press(self) -> None:
+        with self._state_lock:
+            if not self.enabled or self._phase != "idle":
+                return
+            if not self.recorder.available:
+                self._on_state("error", {"message": f"Microphone unavailable: {self.recorder.error}"})
+                return
+            self._pressed_at = time.perf_counter()
+            if self.transcriber.offloaded:
+                self._pool.submit(self.transcriber.restore_gpu)
+            if self._should_duck():
+                self.ducker.duck()
+            self.recorder.start()
+            self._phase = "recording"
+            self._spec_future = self._pool.submit(self._capture)
+            self._on_state("listening", {})
+            if self._on_caption is not None:
+                self._caption_gen += 1
+                threading.Thread(target=self._caption_loop, args=(self._caption_gen,), name="live-captions",
+                                 daemon=True).start()
 
     def _caption_loop(self, gen: int) -> None:
         """Live captions, like dictation in a chat app: what has settled is locked in, only the newest
@@ -585,10 +622,10 @@ class VoiceCommandListener:
         sr = self.cfg.AUDIO_SAMPLE_RATE
         committed, chunk_start, shown = "", 0, ""
         pause = CAPTION_EVERY_S
-        while self._active and gen == self._caption_gen:
+        while self._phase == "recording" and gen == self._caption_gen:
             time.sleep(pause)
             audio = self.recorder.snapshot()
-            if audio.size - chunk_start < sr * 0.6 or not (self._active and gen == self._caption_gen):
+            if audio.size - chunk_start < sr * 0.6 or not (self._phase == "recording" and gen == self._caption_gen):
                 continue
             t0 = time.perf_counter()
             try:
@@ -605,43 +642,65 @@ class VoiceCommandListener:
             # Keep the CPU free most of the time: wait at least as long as the pass took.
             pause = max(CAPTION_EVERY_S, CAPTION_DUTY * (time.perf_counter() - t0))
             text = f"{committed} {live}".strip()
-            if text and text != shown and self._active and gen == self._caption_gen:
+            if text and text != shown and self._phase == "recording" and gen == self._caption_gen:
                 shown = text
                 self._on_caption(text)
 
-    def _stop_after_postroll(self, postroll: bool = True) -> np.ndarray:
-        try:
-            # Catch the last word when the key was let go mid-word; most people stop first, so most
-            # commands skip the wait entirely.
-            if postroll and still_speaking(self.recorder.snapshot(), self.cfg.AUDIO_SAMPLE_RATE):
-                time.sleep(self.cfg.AUDIO_POSTROLL_MS / 1000)
+    def on_release(self, postroll: bool = True) -> None:
+        with self._state_lock:
+            if self._phase != "recording":
+                return
+            held_ms = (time.perf_counter() - self._pressed_at) * 1000
+            spec, self._spec_future = self._spec_future, None
+            if held_ms < self.cfg.AUDIO_MIN_MS or spec is None:
+                self.recorder.stop()
+                self.ducker.restore()
+                self._phase = "idle"
+                self._on_state("idle", {"message": "Hold the key while you speak"})
+                return
+            self._phase = "postroll"
+            self._pending = threading.Event()
+            self._on_state("transcribing", {})
+            self._pool.submit(self._finish, spec, held_ms, self._pending, postroll)
+
+    def _finish(self, spec: Future, held_ms: float, cancelled: threading.Event, postroll: bool) -> None:
+        if (postroll and still_speaking(self.recorder.snapshot(), self.cfg.AUDIO_SAMPLE_RATE)
+                and cancelled.wait(self.cfg.AUDIO_POSTROLL_MS / 1000)):
+            return
+        with self._state_lock:
+            if cancelled.is_set():
+                return
             audio = self.recorder.stop()
             self.ducker.restore()
-        finally:
-            self._postroll = False
-        if self.recorder.overflows:
-            log.warning("microphone: Windows dropped %d audio block(s) during this command",
-                        self.recorder.overflows)
-        return audio
-
-    def _finish(self, spec: Future | None, held_ms: float, postroll: bool = True) -> None:
-        audio = self._stop_after_postroll(postroll)
-        if audio.size < self.cfg.AUDIO_SAMPLE_RATE * 0.2:
-            self._on_state("idle", {"message": "Keep holding push to talk while you speak"})
-            return
+            dropped = self.recorder.overflows
+            if dropped:
+                log.warning("microphone: Windows dropped %d audio block(s) during this command", dropped)
+            if self.recorder.truncated or held_ms > self.cfg.AUDIO_MAX_SECONDS * 1000:
+                self._phase = "idle"
+                self._pending = None
+                limit = self.cfg.AUDIO_MAX_SECONDS
+                self._on_state("error", {"message": f"Command too long. Try under {limit} seconds."})
+                return
+            self._phase = "transcribing"
         try:
             with Stopwatch() as sw:
-                text = self.transcriber.transcribe(audio)
+                text = self.transcriber.transcribe(audio) if audio.size else ""
         except Exception as exc:
             log.exception("transcription failed")
-            self._on_state("error", {"message": f"Transcription failed: {exc}"})
+            with self._state_lock:
+                if not cancelled.is_set():
+                    self._phase = "idle"
+                    self._pending = None
+                    self._on_state("error", {"message": f"Transcription failed: {exc}"})
             return
-        if not text or not any(ch.isalnum() for ch in text):
-            self._on_state("idle", {"message": "Didn't catch that"})
-            return
-        if spec is None:
-            spec = Future()
-            spec.set_result(None)
-        meta = {"stt_ms": sw.ms, "speech_ms": held_ms, "stt_device": self.transcriber.device,
-                "mic_peak": round(float(np.max(np.abs(audio))), 3), "mic_dropped": self.recorder.overflows}
-        self._on_command(text, spec, meta)
+        with self._state_lock:
+            if cancelled.is_set():
+                return
+            self._phase = "idle"
+            self._pending = None
+            if not text or not any(ch.isalnum() for ch in text):
+                self._on_state("idle", {"message": "Didn't catch that"})
+                return
+            meta = {"stt_ms": sw.ms, "speech_ms": held_ms, "stt_device": self.transcriber.device,
+                    "mic_peak": round(float(np.max(np.abs(audio))), 3), "mic_dropped": dropped}
+            self._on_command(text, spec, meta)

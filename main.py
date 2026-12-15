@@ -105,6 +105,7 @@ class SkyfallApp:
         self.perception.start()
 
         self._busy = threading.Lock()
+        self._lifecycle = threading.Lock()  # Reset cancellation before accepting the next command.
         self._task_thread: threading.Thread | None = None
 
         self.hotkeys = osc.GlobalHotkeys(
@@ -124,6 +125,10 @@ class SkyfallApp:
 
         from speech_output import Speaker  # noqa: PLC0415
 
+        if cfg.USE_GPU and cfg.STT_ENGINE == "parakeet":
+            from parakeet import prefer_cuda_runtime  # noqa: PLC0415
+
+            prefer_cuda_runtime()
         self.speaker = Speaker(cfg.SPEAK_RESULTS, cfg.TTS_VOICE, cfg.TTS_SPEED, sounds=cfg.DONE_SOUND)
         self.speaker.preload()
         # Task finished or Skyfall needs the user: a Windows notification plus a short spoken line.
@@ -212,10 +217,12 @@ class SkyfallApp:
 
     def _on_kill(self) -> None:
         self.speaker.stop()
-        busy = self._busy.locked()
-        self.agent.abort()
-        if not busy:
-            osc.ABORT_EVENT.clear()
+        if self.voice is not None:
+            self.voice.cancel()
+        with self._lifecycle:
+            self.agent.abort()
+            if not self._busy.locked():
+                osc.ABORT_EVENT.clear()
         from telemetry import print_event  # noqa: PLC0415
 
         print_event("■ kill switch", style="bold red")
@@ -241,7 +248,9 @@ class SkyfallApp:
 
     def start_task(self, command: str, spec: Future | None, meta: dict) -> bool:
         self.speaker.stop()
-        if not self._busy.acquire(blocking=False):
+        with self._lifecycle:
+            accepted = self._busy.acquire(blocking=False)
+        if not accepted:
             self.ui.state("error", {"message": "Busy - press Esc twice to stop the current task"})
             return False
 
@@ -253,16 +262,14 @@ class SkyfallApp:
                         obs = spec.result(timeout=1.5)
                     except Exception:  # noqa: BLE001
                         obs = None
-                if obs is not None and self.perception.is_stale(obs):
-                    obs = None  # screen moved on while the user was talking/typing
-                if obs is not None:
-                    meta["speculative_capture"] = True
                 outcome = self.agent.run_task(command, obs, meta)
                 self._announce_outcome(outcome.status, outcome.message, command)
             except Exception:
                 self.log.exception("task failed")
             finally:
-                self._busy.release()
+                with self._lifecycle:
+                    osc.ABORT_EVENT.clear()
+                    self._busy.release()
                 if self.args.run:
                     self.app.quit()
 
@@ -298,7 +305,7 @@ class SkyfallApp:
                 self.start_task(text, None, {"source": source, "quick_fallback": plan.kind})
                 return
             self.agent.note_finished(text, "done")
-            self.ui.state("done", {"message": label})
+            self.ui.state("done", {"message": label, "command": text})
             self.speaker.say("", sound="done")
 
         threading.Thread(target=run, name="quick-command", daemon=True).start()
@@ -518,6 +525,7 @@ class SkyfallApp:
             self._settings_window = SettingsWindow(
                 self.cfg, on_restart=self.restart, on_open_logs=self.open_logs,
                 icon=self.ui.tray.icon(),
+                speech_status=self.voice.transcriber.status if self.voice is not None else None,
                 on_mic_test=self.voice.test_microphone if self.voice is not None else None,
                 speaker=self.speaker, talk_button=self)
         win = self._settings_window
@@ -541,10 +549,10 @@ class SkyfallApp:
     def shutdown(self) -> None:
         self.log.info("shutting down")
         self.speaker.close()
-        self.agent.abort()
         self.hotkeys.stop()
         if self.voice is not None:
             self.voice.stop()
+        self.agent.abort()
         if self._task_thread is not None:
             self._task_thread.join(timeout=3)
         self.perception.stop()

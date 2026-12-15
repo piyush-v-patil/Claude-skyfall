@@ -3,7 +3,7 @@
     python tools/check_install.py [--cpu] [--download-models]
 
 Checks Python, every dependency, the GPU path, the project modules, monitors and
-the microphone, and optionally downloads + warms up the Whisper model so the
+the microphone, and optionally downloads + warms up the selected speech model so the
 first launch does not wait for it. Exit code 0 when every required check passes.
 """
 
@@ -38,6 +38,7 @@ PACKAGES: list[tuple[str, str, bool]] = [
     ("dxcam", "dxcam", False),
     ("comtypes", "comtypes", IS_WINDOWS),
     ("sounddevice", "sounddevice", False),
+    ("onnx_asr", "onnx-asr", False),
     ("faster_whisper", "faster-whisper", False),
 ]
 
@@ -154,9 +155,7 @@ def download_models(cpu: bool) -> Callable[[], str]:
         from voice_input import Transcriber  # noqa: PLC0415
 
         cfg = load_config(USE_GPU=False) if cpu else load_config()
-        name = ("Parakeet TDT 0.6B v2" if cfg.STT_ENGINE.startswith("parakeet") else
-                cfg.WHISPER_MODEL_GPU if cfg.USE_GPU else cfg.WHISPER_MODEL_CPU)
-        print(f"              downloading/warming the speech model ({name}) - first time can take minutes...",
+        print(f"              downloading/warming {cfg.summary()['speech']} - first time can take minutes...",
               flush=True)
         t0 = time.perf_counter()
         tr = Transcriber(cfg)
@@ -170,10 +169,14 @@ def download_models(cpu: bool) -> Callable[[], str]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--cpu", action="store_true", help="verify the CPU pipeline only")
-    ap.add_argument("--download-models", action="store_true", help="download and warm up the Whisper model")
+    ap.add_argument("--download-models", action="store_true", help="download and warm up the selected speech model")
     args = ap.parse_args()
     logging.basicConfig(level=logging.WARNING, format="              %(levelname)s %(message)s")
 
+    if not args.cpu:
+        from parakeet import prefer_cuda_runtime  # noqa: PLC0415
+
+        prefer_cuda_runtime()
     r = Report()
     r.run("python", check_python)
     for module, pip_name, required in PACKAGES:

@@ -353,7 +353,9 @@ class FrameGrabber:
         last_frame_for: dict[str, np.ndarray] = {}
         idle_since: float | None = None
         while not self._stop.is_set():
-            if not self.active and self.cfg.CAPTURE_IDLE_FPS == 0:
+            # Sample once. The last active reference can disappear mid-iteration.
+            fps = self.cfg.CAPTURE_FPS if self.active else self.cfg.CAPTURE_IDLE_FPS
+            if not fps:
                 # Idle: capture nothing, and after a while hand the desktop-duplication
                 # handles back so full-screen games keep their fast presentation path.
                 now = time.monotonic()
@@ -374,7 +376,6 @@ class FrameGrabber:
             tick = time.perf_counter()
             with self._monitor_lock:
                 monitor = self._monitor
-            fps = self.cfg.CAPTURE_FPS if self.active else self.cfg.CAPTURE_IDLE_FPS
             period = 1.0 / fps
             if monitor is None:
                 time.sleep(period)
@@ -865,8 +866,8 @@ class Perception:
         except Exception:  # noqa: BLE001
             return True
         latest = self.grabber.latest_for(obs.monitor, 0.05)
-        if latest is None or latest.seq == obs.seq:
-            return False
+        if latest is None or latest.seq <= obs.seq or latest.rgb.shape != obs.frame.shape:
+            return True
         return self.ops.diff(obs.frame, latest.rgb) > self.cfg.CHANGE_THRESHOLD
 
     def wait_for_settle(self, monitor: osc.Monitor, start_ms: float,

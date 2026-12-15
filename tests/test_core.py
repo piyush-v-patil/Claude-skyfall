@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -28,7 +29,16 @@ from agent import (
     tool_result,
 )
 from config import SkyfallConfig, load_config
-from perception import CpuOps, Observation, UIElement, api_resized_size, encode_webp, fit_image_size
+from perception import (
+    CpuOps,
+    FrameGrabber,
+    Observation,
+    Perception,
+    UIElement,
+    api_resized_size,
+    encode_webp,
+    fit_image_size,
+)
 
 
 # ----------------------------------------------------------------- config
@@ -208,3 +218,35 @@ def test_cpu_ops() -> None:
     small = ops.downscale(a, (1568, 882))
     assert small.shape == (882, 1568, 3)
     assert len(encode_webp(small, 75, 0)) > 0
+
+
+def test_risk_gate_accounts_for_held_modifiers() -> None:
+    assert assess_risk(ActionStep(type="hotkey", keys=["f4"]), "", "", "Notes", None, {"lalt"})
+    assert assess_risk(ActionStep(type="key_down", keys=["delete"]), "", "", "Notes", "Edit", {"shift"})
+    assert assess_risk(ActionStep(type="hotkey", keys=["ralt", "f4"]), "", "", "Notes", None)
+    assert assess_risk(ActionStep(type="hotkey", keys=["ctrl", "del"]), "", "", "Notes", "Edit") is None
+
+
+def test_unchanged_desktop_after_idle(monkeypatch: pytest.MonkeyPatch) -> None:
+    obs = _obs(osc.Rect(0, 0, 4, 4), (4, 4))
+    grabber = FrameGrabber(SkyfallConfig(USE_GPU=False))
+    camera = SimpleNamespace(grab=lambda *, copy, new_frame_only: None if new_frame_only else obs.frame,
+                             release=lambda: None)
+    monkeypatch.setattr(osc, "list_monitors", lambda: [obs.monitor])
+    monkeypatch.setattr(grabber, "_camera_for", lambda _: camera)
+    perception = SimpleNamespace(target_window=lambda: obs.fg_hwnd, grabber=grabber, ops=CpuOps(1),
+                                 cfg=SkyfallConfig(USE_GPU=False))
+    grabber.acquire_active()
+    grabber.start()
+    try:
+        first = grabber.latest_for(obs.monitor, 2)
+        assert first and first.seq == obs.seq
+        assert Perception.is_stale(perception, obs)
+        grabber.release_active()
+        grabber.acquire_active()
+        second = grabber.latest_for(obs.monitor, 2)
+        assert second and second.seq > first.seq
+        assert not Perception.is_stale(perception, obs)
+    finally:
+        grabber.release_active()
+        grabber.stop()

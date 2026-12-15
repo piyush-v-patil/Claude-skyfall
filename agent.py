@@ -151,7 +151,7 @@ _STEP_SCHEMA = {
                                                   "open_app: the app name. open_url: the web address."},
         "keys": {"type": "array", "items": {"type": "string"},
                  "description": "hotkey chord in press order, e.g. [\"ctrl\",\"shift\",\"t\"]; one key for "
-                                "key_down/key_up."},
+                                "key_down/key_up. Release held keys within the same batch."},
         "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
         "amount": {"type": "integer", "minimum": 1, "maximum": 30, "description": "scroll notches (default 3)."},
         "ms": {"type": "integer", "minimum": 0, "maximum": 5000, "description": "wait duration."},
@@ -372,17 +372,22 @@ class SafetyVerdict:
 
 
 def assess_risk(step: ActionStep, target_name: str, target_type: str, window_title: str,
-                focused_type: str | None) -> SafetyVerdict | None:
+                focused_type: str | None, held: set[str] | None = None) -> SafetyVerdict | None:
     """Pure function (unit-tested): does this step need the user's OK?"""
     if step.type in ("hotkey", "key_down"):
         keys = {osc.normalize_key_name(k) for k in step.keys or []}
+        keys.update(held or ())
+        if keys.intersection({"lshift", "rshift"}):
+            keys.add("shift")
+        if keys.intersection({"menu", "lalt", "ralt"}):
+            keys.add("alt")
         if {"shift", "delete"} <= keys:
             return SafetyVerdict("Permanently delete?", "Shift+Delete skips the Recycle Bin.")
         if {"alt", "f4"} <= keys:
             unsaved = bool(_UNSAVED_TITLE.search(window_title or ""))
             return SafetyVerdict("Close this window?",
                                  f"Alt+F4 on “{window_title[:60]}”" + (" (unsaved changes)" if unsaved else ""))
-        if keys == {"delete"} and (focused_type or "") not in _TEXT_TYPES:
+        if "delete" in keys and (focused_type or "") not in _TEXT_TYPES:
             return SafetyVerdict("Delete the selection?", f"Delete key pressed outside a text field "
                                                           f"({focused_type or 'unknown focus'}).")
     if step.type in ("click", "double_click", "right_click", "middle_click"):
@@ -544,16 +549,23 @@ class ActionExecutor:
         if not self.cfg.CONFIRM_DESTRUCTIVE:
             return True
         focused_type = None
-        if step.type in ("hotkey", "key_down") and {osc.normalize_key_name(k) for k in step.keys or []} == {
-                "delete"}:
+        if step.type in ("hotkey", "key_down") and "delete" in {osc.normalize_key_name(k) for k in step.keys or []}:
             info = self.perception.uia.focused()
             focused_type = info.type if info else None
-        verdict = assess_risk(step, target_name, target_type, obs.window_title, focused_type)
+        held = self.input.held_modifiers() if step.type in ("hotkey", "key_down") else None
+        verdict = assess_risk(step, target_name, target_type, obs.window_title, focused_type, held)
         if verdict is None:
             return True
         return self.ui.confirm(verdict.title, verdict.detail, self.cfg.CONFIRM_TIMEOUT_SEC)
 
     def run(self, batch: ActionBatch, obs: Observation) -> list[StepResult]:
+        try:
+            return self._run_batch(batch, obs)
+        finally:
+            # Never leave keys held while waiting for another model response.
+            self.input.release_all()
+
+    def _run_batch(self, batch: ActionBatch, obs: Observation) -> list[StepResult]:
         results: list[StepResult] = []
         inp = self.input
         if not inp.wait_for_physical_modifiers_released():
@@ -585,6 +597,7 @@ class ActionExecutor:
                     self.ui.step(i, "denied")
                     break
 
+                inp.check_abort()  # A confirmation may have blocked for several seconds.
                 detail = "ok"
                 if step.type == "click":
                     inp.click(*native)
@@ -658,7 +671,6 @@ class ActionExecutor:
                 if i + 1 < len(batch.actions) and step.type != "wait":
                     inp._sleep(self.cfg.ACTION_STEP_DELAY_MS)  # noqa: SLF001
             except osc.AbortedError:
-                inp.release_all()
                 raise
             except (ValueError, osc.InputBlockedError) as exc:
                 rec["error"] = str(exc)
@@ -667,7 +679,6 @@ class ActionExecutor:
                 break
             except Exception as exc:
                 log.exception("action %d failed", i)
-                inp.release_all()
                 rec["error"] = f"{type(exc).__name__}: {exc}"
                 results.append(StepResult(i, step.type, False, rec["error"], native, None, rec))
                 self.ui.step(i, "error")
@@ -1035,16 +1046,21 @@ class SkyfallAgent:
 
     def run_task(self, command: str, initial_obs: Observation | None = None,
                  meta: dict[str, Any] | None = None) -> TaskOutcome:
-        osc.ABORT_EVENT.clear()
         task_id = uuid.uuid4().hex[:6]
         t_start = now_ms()
         rows: list[TurnMetrics] = []
         router = ModelRouter(self.cfg)
-        self.session.event("task_start", task_id=task_id, command=command, **(meta or {}))
         self.perception.grabber.acquire_active()
         status, message = "error", ""
         conv: _Conversation | None = None
         try:
+            osc.InputController.check_abort()
+            # Only compare a speculative capture after restarting the idle frame grabber.
+            if initial_obs is not None and self.perception.is_stale(initial_obs):
+                initial_obs = None
+            if initial_obs is not None:
+                meta = {**(meta or {}), "speculative_capture": True}
+            self.session.event("task_start", task_id=task_id, command=command, **(meta or {}))
             obs = initial_obs if initial_obs is not None else self.perception.observe()
             conv = self._start_conversation(command, obs, spoken=(meta or {}).get("source") == "voice",
                                             done_already=str((meta or {}).get("done_already", "")))
@@ -1068,6 +1084,7 @@ class SkyfallAgent:
                 self.ui.state("thinking", {"model": model, "reason": reason, "turn": m.turn,
                                            "command": command if turn == 0 else ""})
                 final = self._call(model, messages, m, conv.container_id)
+                osc.InputController.check_abort()
                 messages.append({"role": "assistant", "content": final.content})
                 conv.turn_counter += 1
                 turn += 1
@@ -1098,6 +1115,7 @@ class SkyfallAgent:
                 markers: list[tuple[float, float, str]] = []
                 t_exec_end = now_ms()
                 exec_sw = Stopwatch()
+                denied = False
                 for block in tool_uses:
                     if block.name == "finish":
                         try:
@@ -1131,6 +1149,9 @@ class SkyfallAgent:
                     m.action_ok = m.action_ok and all(r.ok for r in results)
                     markers.extend((r.image_xy[0], r.image_xy[1], f"{r.index}:{r.type}")
                                    for r in results if r.image_xy)
+                    if any(r.log_record.get("denied") for r in results):
+                        denied = True
+                        break
                     summary = [{"i": r.index, "type": r.type, "ok": r.ok, "detail": r.detail} for r in results]
                     skipped = len(batch.actions) - len(results)
                     tool_results.append(tool_result(
@@ -1140,6 +1161,11 @@ class SkyfallAgent:
 
                 if self.cfg.DEBUG_SAVE_FRAMES and markers:
                     self.session.save_annotated_frame(task_id, m.turn, obs.image, markers)
+
+                if denied:
+                    status, message = "stopped", "Action denied. Task stopped."
+                    self._finish_row(m, rows)
+                    break
 
                 if finished is not None and batch_for_routing is None:
                     messages.append({"role": "user", "content": tool_results})
@@ -1175,7 +1201,6 @@ class SkyfallAgent:
                 status = "limit"
         except osc.AbortedError:
             status, message = "stopped", "Stopped."
-            self.executor.input.release_all()
         except anthropic.AuthenticationError:
             status, message = "error", "Not signed in: run install.bat -SignIn (or `ant auth login`)."
         except anthropic.RateLimitError:
@@ -1208,7 +1233,7 @@ class SkyfallAgent:
                            wall_ms=round(wall, 1), turns=len(rows))
         print_task_summary(task_id, command, rows, status, wall)
         self.ui.state({"done": "done", "needs_user": "question", "limit": "question"}.get(status, status),
-                      {"message": message})
+                      {"message": message, "command": command})
         return TaskOutcome(status, message, len(rows), wall)
 
     def _finish_row(self, m: TurnMetrics, rows: list[TurnMetrics]) -> None:

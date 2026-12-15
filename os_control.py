@@ -908,6 +908,12 @@ class InputController:
                     pending_chars = 0
             flush()
 
+    def held_modifiers(self) -> set[str]:
+        """Modifiers Skyfall is already holding when the next key is pressed."""
+        with self._lock:
+            return {name for name in ("shift", "lshift", "rshift", "alt", "lalt", "ralt", "ctrl", "lctrl", "rctrl")
+                    if VK[name] in self._held_keys}
+
     def release_all(self) -> None:
         """Release anything we still hold - called after an abort mid-drag / mid-hotkey."""
         with self._lock:
