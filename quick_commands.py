@@ -2,12 +2,13 @@
 
 "open Spotify", "switch to Chrome", "close this window", "pause the music", "volume 30",
 "search the web for ...": recognised conservatively from the words alone and carried out
-directly. Anything else, anything ambiguous and anything that fails here goes to Claude as
-usual, so this can only make Skyfall faster, never less capable.
+directly. Personal shortcuts and corrections stay local. Unrecognised tasks normally go
+to Claude, with a chance to review close app-name matches first.
 """
 
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import os
@@ -18,12 +19,13 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 log = logging.getLogger("skyfall.quick")
 
+REPEAT = {"do that again", "repeat last command", "repeat that"}
 CREATE_NO_WINDOW = 0x08000000
 
 
@@ -32,6 +34,7 @@ class Plan:
     kind: str                 # what to do (see QuickCommands.run)
     arg: Any = None
     target: str = ""          # the app / site / query as said
+    personal: bool = False    # never send a failed shortcut or correction to Claude
 
 
 @dataclass(frozen=True)
@@ -305,8 +308,126 @@ class QuickCommands:
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _refreshed_at: float = -1e9
 
+    repeatable = frozenset({"media", "volume_step", "volume_set", "mute", "launch", "launch_app", "focus", "group"})
+    shortcuts: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    corrections: dict[str, str] = field(default_factory=dict)
+    recent: list[tuple[str, Plan | None]] = field(default_factory=list)
+
+    def configure(self, shortcuts: str, corrections: str, *, save: bool = False) -> None:
+        """Validate both lists before replacing either. Store names only, never executable paths."""
+        import user_settings as us  # noqa: PLC0415
+
+        groups: dict[str, tuple[str, ...]] = {}
+        aliases: dict[str, str] = {}
+        for raw, group in ((shortcuts, True), (corrections, False)):
+            for line in raw.splitlines():
+                if not line.strip():
+                    continue
+                left, sep, right = line.partition("=")
+                key = normalise(left)
+                names = tuple(dict.fromkeys(n.strip().lower() for n in right.split(",")))
+                if not sep or "=" in right or not key or len(key) > 60 or not all(names) or len(names) > 10:
+                    raise ValueError("Use one phrase = app, app per line, up to ten apps.")
+                if group:
+                    existing = parse(key)
+                    if key in groups or key in REPEAT or (existing and existing.kind != "open"):
+                        raise ValueError(f"Choose another shortcut phrase for “{key}”.")
+                    groups[key] = names
+                else:
+                    if len(names) != 1 or key in aliases or _COMPOUND.search(key):
+                        raise ValueError("Each correction needs one unique misheard name and one app.")
+                    aliases[key] = names[0]
+        if save:
+            us.save_settings({"LOCAL_SHORTCUTS": shortcuts, "VOICE_CORRECTIONS": corrections})
+        self.shortcuts, self.corrections = groups, aliases
+
+    def _named_app(self, name: str) -> Plan | None:
+        if name in BUILTINS:
+            return Plan("launch", *BUILTINS[name])
+        with self._lock:
+            apps = self.apps
+        app = best_app(name, apps)
+        if app and _words(app.name) == _words(APP_ALIASES.get(name, name)):
+            return Plan("launch_app", app.app_id, app.name)
+        if name in WEBSITES:
+            return Plan("open_url", WEBSITES[name], name)
+        return None
+
+    def learn(self, original: str, edited: str) -> bool:
+        if normalise(original) in self.shortcuts or normalise(edited) in self.shortcuts:
+            return False
+        before, after = parse(original), parse(edited)
+        if not before or not after or before.kind != "open" or after.kind != "open":
+            return False
+        key, value = before.target, after.target
+        if (key == value or len(key) > 40 or _COMPOUND.search(key) or not self._named_app(value)
+                or not re.fullmatch(r"[\w +'-]+", key) or "," in value or "=" in value):
+            return False
+        aliases = dict(self.corrections)
+        aliases[key] = value
+        self.configure(self.shortcut_text(), "\n".join(f"{k} = {v}" for k, v in aliases.items()), save=True)
+        return True
+
+    def shortcut_text(self) -> str:
+        return "\n".join(f"{key} = {', '.join(names)}" for key, names in self.shortcuts.items())
+
+    def correction_text(self) -> str:
+        return "\n".join(f"{key} = {name}" for key, name in self.corrections.items())
+
+    def suggestion(self, text: str) -> str | None:
+        """Suggest one close app name only for an unresolved voice launch. Never execute a guess."""
+        plan = parse(text)
+        if not plan or plan.kind != "open" or _COMPOUND.search(plan.target):
+            return None
+        query = plan.target
+        if not 4 <= len(query) <= 32 or not re.fullmatch(r"[\w +'-]+", query):
+            return None
+        with self._lock:
+            apps = self.apps
+        names = {a.name.lower(): a.name for a in apps if not any(b in a.name.lower() for b in _SKIP_APPS)}
+        candidates = difflib.get_close_matches(query, names, n=2, cutoff=0.78)
+        if len(candidates) != 1:
+            return None
+        name = candidates[0]
+        if _COMPOUND.search(name) or not re.fullmatch(r"[\w +'-]+", name) or not self._named_app(name):
+            return None
+        return "Open " + names[name]
+
+    def clear_recent(self) -> None:
+        with self._lock:
+            self.recent = []
+
+    def remember(self, text: str, plan: Plan | None = None) -> None:
+        if plan and plan.kind not in self.repeatable:
+            plan = None
+        with self._lock:
+            self.recent = [(text, plan), *(item for item in self.recent if item[0] != text)][:5]
+
+    def local_plan(self, text: str, voice: bool) -> Plan | None:
+        names = self.shortcuts.get(normalise(text))
+        if names:
+            plans = [self._named_app(name) for name in names]
+            missing = [name for name, plan in zip(names, plans, strict=True) if plan is None]
+            if missing:
+                return Plan("missing", target=", ".join(missing))
+            return Plan("group", tuple(plans), personal=True)
+        if voice and self.corrections:
+            spoken = parse(text)
+            if spoken and spoken.kind == "open" and spoken.target in self.corrections:
+                target = self.corrections[spoken.target]
+                plan = self._named_app(target)
+                return replace(plan, personal=True) if plan else Plan("missing", target=target)
+        return self.match(text)
+
     def start(self) -> None:
         """Load the cached Start-menu list now and refresh it in the background."""
+        import user_settings as us  # noqa: PLC0415
+
+        data = us.load_settings()
+        try:
+            self.configure(str(data.get("LOCAL_SHORTCUTS", "")), str(data.get("VOICE_CORRECTIONS", "")))
+        except ValueError as exc:
+            log.warning("Invalid local command settings: %s", exc)
         if self.cache_file and self.cache_file.is_file():
             try:
                 self.apps = [AppEntry(a["name"], a["app_id"]) for a in json.loads(self.cache_file.read_text("utf-8"))]
@@ -376,6 +497,10 @@ class QuickCommands:
         """Carry it out; returns what to show the user, or None to hand the command to Claude."""
         a = self.actions
         k = plan.kind
+        if k == "group":
+            for item in plan.arg:
+                self.run(item)
+            return "Opened " + ", ".join(item.target for item in plan.arg)
         if k == "launch":
             a.launch(plan.arg)
             return f"Opened {plan.target}"

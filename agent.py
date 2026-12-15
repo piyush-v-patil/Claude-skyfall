@@ -1233,7 +1233,7 @@ class SkyfallAgent:
                            wall_ms=round(wall, 1), turns=len(rows))
         print_task_summary(task_id, command, rows, status, wall)
         self.ui.state({"done": "done", "needs_user": "question", "limit": "question"}.get(status, status),
-                      {"message": message, "command": command})
+                      {"message": message, "command": command, "voice": (meta or {}).get("source") == "voice"})
         return TaskOutcome(status, message, len(rows), wall)
 
     def _finish_row(self, m: TurnMetrics, rows: list[TurnMetrics]) -> None:

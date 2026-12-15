@@ -147,7 +147,6 @@ class SkyfallApp:
         self._talk_spec = cfg.HOTKEY_VOICE
         self._wire_mic_switch(cfg.HOTKEY_VOICE)
 
-        self.hotkeys.start()
         self._text_spec: Future | None = None
 
         # Instant commands: open/switch apps, windows, media, volume, web search with no AI.
@@ -160,6 +159,9 @@ class SkyfallApp:
             self.quick = QuickCommands(WindowsActions(), cache_file=settings_dir() / "start_apps.json")
             self.quick.start()
             self.agent.executor.opener = self.quick
+
+        self.ui.window.correction_submitted.connect(self._learn_correction)
+        self.hotkeys.start()
 
         # A quiet update check shortly after start: the tray item says so if one is waiting.
         self._update_notified = False
@@ -205,7 +207,11 @@ class SkyfallApp:
         if self._busy.locked():
             return
         prev_fg = self.perception.target_window()
-        # t = 0: capture while the user is still typing the command.
+        if self.cfg.QUICK_COMMANDS:
+            self._text_spec = None
+            self.ui.open_command_bar(prev_fg)
+            return
+        # Overlap capture with typing when instant commands are disabled.
         fut: Future = Future()
 
         def _run() -> None:
@@ -231,6 +237,15 @@ class SkyfallApp:
         self.ui.resolve_confirm(allow)
 
     # ------------------------------------------------------------ commands
+    def _learn_correction(self, original: str, edited: str) -> None:
+        if self.quick is None or not self.cfg.QUICK_COMMANDS:
+            return
+        try:
+            if self.quick.learn(original, edited) and self._settings_window is not None:
+                self._settings_window.refresh_local()
+        except (OSError, ValueError):
+            self.log.warning("Could not save the app correction")
+
     def _on_text_command(self, text: str) -> None:
         spec, self._text_spec = self._text_spec, None
         if self._try_quick(text, "text"):
@@ -263,6 +278,8 @@ class SkyfallApp:
                     except Exception:  # noqa: BLE001
                         obs = None
                 outcome = self.agent.run_task(command, obs, meta)
+                if outcome.status == "done" and self.quick is not None and self.cfg.QUICK_COMMANDS:
+                    self.quick.remember(command)
                 self._announce_outcome(outcome.status, outcome.message, command)
             except Exception:
                 self.log.exception("task failed")
@@ -283,10 +300,34 @@ class SkyfallApp:
         if self.quick is None or not self.cfg.QUICK_COMMANDS or self._busy.locked():
             return False
         try:
-            plan = self.quick.match(text)
+            from quick_commands import REPEAT, normalise  # noqa: PLC0415
+
+            repeat = normalise(text) in REPEAT
+            if repeat:
+                recent = self.quick.recent
+                if not recent:
+                    self.ui.state("error", {"message": "No recent command to repeat."})
+                    return True
+                text, previous = recent[0]
+                if previous is None:
+                    self.ui.call_soon(lambda: self.ui.window.review_command(text))
+                    return True
+            plan = self.quick.local_plan(text, source == "voice")
+            if repeat and plan != previous:
+                self.ui.call_soon(lambda: self.ui.window.review_command(text))
+                return True
+            if plan is None and source == "voice":
+                suggested = self.quick.suggestion(text)
+                if suggested:
+                    self.ui.call_soon(lambda: self.ui.window.review_command(suggested, text))
+                    return True
+            if plan and plan.kind == "missing":
+                self.ui.state("error", {"message": f"Check these names in Local commands: {plan.target}"})
+                return True
         except Exception:
             self.log.exception("instant command check failed")
-            return False
+            self.ui.state("error", {"message": "Could not check the local command. Please try again."})
+            return True
         if plan is None:
             return self._try_open_then(text, source)
         target = self.perception.target_window()
@@ -302,10 +343,14 @@ class SkyfallApp:
             ms = (time.perf_counter() - t0) * 1000
             self.session.event("quick_command", action=plan.kind, command=text, ok=label is not None, ms=round(ms, 1))
             if label is None:
+                if plan.personal or repeat:
+                    self.ui.state("error", {"message": "Could not finish the local command. Check the open apps."})
+                    return
                 self.start_task(text, None, {"source": source, "quick_fallback": plan.kind})
                 return
             self.agent.note_finished(text, "done")
-            self.ui.state("done", {"message": label, "command": text})
+            self.quick.remember(text, plan)
+            self.ui.state("done", {"message": label, "command": text, "voice": source == "voice"})
             self.speaker.say("", sound="done")
 
         threading.Thread(target=run, name="quick-command", daemon=True).start()
@@ -318,7 +363,8 @@ class SkyfallApp:
             split = self.quick.match_open_then(text)
         except Exception:
             self.log.exception("instant command check failed")
-            return False
+            self.ui.state("error", {"message": "Could not check the local command. Please try again."})
+            return True
         if split is None:
             return False
         plan, _rest = split
@@ -527,7 +573,7 @@ class SkyfallApp:
                 icon=self.ui.tray.icon(),
                 speech_status=self.voice.transcriber.status if self.voice is not None else None,
                 on_mic_test=self.voice.test_microphone if self.voice is not None else None,
-                speaker=self.speaker, talk_button=self)
+                speaker=self.speaker, talk_button=self, quick=self.quick)
         win = self._settings_window
         win.show()
         win.raise_()

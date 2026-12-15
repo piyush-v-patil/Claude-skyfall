@@ -197,3 +197,68 @@ def test_app_runs_instant_commands_and_falls_back_to_claude() -> None:
 
     app, seen = _app_with(QuickCommands(FakePC(), apps=list(APPS)))
     assert main.SkyfallApp._try_quick(app, "summarise this page", "voice") is False
+
+
+def test_learn_only_edited_launch_and_forget(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    import user_settings  # noqa: PLC0415
+
+    monkeypatch.setattr(user_settings, "settings_dir", lambda: tmp_path)
+    apps = [AppEntry("Claude", "desktop")]
+    quick = QuickCommands(FakePC(), apps=apps)
+    assert not quick.learn("open glob", "open mystery")
+    assert not quick.learn("open glob and send mail", "open Claude")
+    assert not quick.learn("close glob", "open Claude")
+    assert quick.learn("Open glob.", "Open Claude")
+    restored = QuickCommands(FakePC(), apps=apps)
+    monkeypatch.setattr(restored, "refresh_apps", lambda: None)
+    restored.start()
+    assert restored.local_plan("launch glob", True).arg == "desktop"
+    assert restored.local_plan("open glob", False) is None
+    restored.configure("", "", save=True)
+    assert restored.local_plan("open glob", True) is None
+
+
+def test_groups_validate_before_launch_and_review_changed_repeat() -> None:
+    quick = QuickCommands(FakePC(), apps=list(APPS))
+    app, seen = _app_with(quick)
+    reviews = []
+    app.ui.call_soon = lambda fn: fn()
+    app.ui.window = types.SimpleNamespace(review_command=lambda *args: reviews.append(args))
+    quick.configure("start work = chrome, unknown", "")
+    assert main.SkyfallApp._try_quick(app, "Start work", "voice")
+    assert seen["state"][-1][0] == "error" and not quick.actions.did
+    quick.configure("start work = chrome, spotify", "")
+    with pytest.raises(ValueError):
+        quick.configure("do that again = chrome", "")
+    assert main.SkyfallApp._try_quick(app, "Start work", "voice")
+    _wait_for(lambda: quick.recent)
+    assert quick.actions.did == [("launch_app", "Chrome"), ("launch_app", APPS[0].app_id)]
+    assert main.SkyfallApp._try_quick(app, "Do that again.", "voice")
+    _wait_for(lambda: len(seen["noted"]) == 2)
+    assert len(quick.actions.did) == 4
+    quick.configure("start work = chrome", "")
+    assert main.SkyfallApp._try_quick(app, "repeat that", "text")
+    assert reviews == [("Start work",)]
+    for i in range(8):
+        quick.remember(f"send email {i}")
+    assert len(quick.recent) == 5
+    assert main.SkyfallApp._try_quick(app, "repeat that", "voice")
+    assert reviews[-1] == ("send email 7",)
+    quick.clear_recent()
+    assert main.SkyfallApp._try_quick(app, "repeat that", "voice")
+    assert seen["state"][-1][0] == "error" and len(quick.actions.did) == 4 and not seen["tasks"]
+
+
+def test_fuzzy_launch_requires_review() -> None:
+    quick = QuickCommands(FakePC(), apps=list(APPS))
+    app, seen = _app_with(quick)
+    reviews = []
+    app.ui.call_soon = lambda fn: fn()
+    app.ui.window = types.SimpleNamespace(review_command=lambda *args: reviews.append(args))
+    assert main.SkyfallApp._try_quick(app, "open spotfy", "voice")
+    assert reviews == [("Open Spotify", "open spotfy")]
+    assert not quick.actions.did and not seen["tasks"]
+    assert quick.suggestion("open spotfy and play") is None
+    assert quick.suggestion("close spotfy") is None
+    quick.apps.append(AppEntry("Spotfyy", "other"))
+    assert quick.suggestion("open spotfy") is None

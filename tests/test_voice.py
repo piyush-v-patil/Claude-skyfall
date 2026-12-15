@@ -159,8 +159,9 @@ def test_recording_continues_briefly_after_release(monkeypatch: pytest.MonkeyPat
     cfg = dataclasses.replace(SkyfallConfig(), ECHO_CANCEL=False, AUDIO_DUCK_MODE="off", AUDIO_POSTROLL_MS=200)
     commands: list[str] = []
     done = Future()
+    captures = []
     listener = VoiceCommandListener(
-        cfg, speculative_capture=lambda: None,
+        cfg, speculative_capture=lambda: captures.append(True),
         on_command=lambda text, _spec, _meta: (commands.append(text), done.set_result(True)),
         on_state=lambda *_: None, on_level=lambda _v: None)
     events: list[tuple[str, float]] = []
@@ -177,6 +178,7 @@ def test_recording_continues_briefly_after_release(monkeypatch: pytest.MonkeyPat
     listener.on_press()                   # pressed again during the post-roll: ignored
     assert done.result(timeout=3)
     assert commands == ["open notepad"]
+    assert not captures
     assert [e for e, _ in events] == ["start", "stop"]
     assert events[1][1] - released >= 0.19
     listener.stop()

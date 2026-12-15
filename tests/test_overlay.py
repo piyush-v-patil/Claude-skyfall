@@ -251,8 +251,13 @@ def test_settings_navigation_and_status(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(sw.us, "credential_status", lambda: None)
     monkeypatch.setattr(sw.us, "start_with_windows", lambda: False)
     monkeypatch.setattr(sw.SettingsWindow, "_microphones", staticmethod(list))
+    from quick_commands import QuickCommands  # noqa: PLC0415
+
+    quick = QuickCommands()
+    monkeypatch.setattr(sw.us, "save_settings", lambda _: None)
     status = ["Loading…"]
-    w = sw.SettingsWindow(SkyfallConfig(USE_GPU=False), lambda: None, lambda: None, speech_status=lambda: status[0])
+    w = sw.SettingsWindow(SkyfallConfig(USE_GPU=False), lambda: None, lambda: None, quick=quick,
+                          speech_status=lambda: status[0])
     w.show()
     assert w.speech_label.text() == "Loading…"
     status[0] = "Whisper small.en · CPU"
@@ -261,4 +266,33 @@ def test_settings_navigation_and_status(monkeypatch: pytest.MonkeyPatch) -> None
         assert w.pages.currentIndex() == index
         assert sum(item.isChecked() for item in w.navigation) == 1
     assert w.speech_label.text() == status[0]
+    w.groups.setPlainText("start work = notepad")
+    w.aliases.setPlainText("glob = claude")
+    w._save_local()
+    assert quick.shortcuts == {"start work": ("notepad",)}
+    assert quick.corrections == {"glob": "claude"}
+    quick.remember("volume up")
+    w.refresh_local()
+    assert w.history.toPlainText() == "volume up"
+    w._clear_recent()
+    assert not quick.recent and not w.history.toPlainText()
     w.close()
+
+
+def test_review_learns_only_submitted_voice_edits(window: ov.OverlayWindow, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ov.osc, "foreground_window", lambda: 17)
+    monkeypatch.setattr(ov.osc, "focus_window", lambda _: True)
+    monkeypatch.setattr(ov.osc, "set_no_activate", lambda *_: None)
+    edits = []
+    window.correction_submitted.connect(lambda *args: edits.append(args))
+    window.review_command("Open Claude", "open glob")
+    window.close_command_bar()
+    window.open_command_bar(17)
+    window.input.setText("Open Chrome")
+    window._submit()
+    assert not edits
+    window.set_state("done", {"command": "open glob", "message": "Opened Glob", "voice": True})
+    window._retry()
+    window.input.setText("Open Claude")
+    window._submit()
+    assert edits == [("open glob", "Open Claude")]

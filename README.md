@@ -177,6 +177,28 @@ Click **Refresh** to check again after a download. **Appearance** previews the o
 Settings are saved to `%APPDATA%\Claude-Skyfall\settings.json` as you change them, and updates keep them. Some
 settings need a restart: a **Restart now** bar appears when they do.
 
+### Teach Skyfall your app names and shortcuts
+
+With **Instant commands** enabled, open **Settings → Local commands**. Choose **Save commands**
+after editing either list. These changes take effect immediately.
+
+![Local commands settings with example shortcuts and voice corrections](docs/local-commands.png)
+
+- **Correct a misheard name.** If Skyfall heard “open glob”, hover over the result, choose **Edit & retry**,
+  change it to “open Claude” and press Enter. Skyfall saves `glob = claude` on this PC when it recognizes the
+  destination. You can also add that line yourself. It applies to spoken launches only. Delete the line to forget it.
+- **Review a close match.** If “open Spotfy” has one close Start menu match, Skyfall puts “Open Spotify”
+  in the command bar. Press Enter to accept, edit the text, or press Escape to cancel.
+- **Open a group.** Add `start work = chrome, spotify` and say or type “start work”. Use up to ten names
+  per line. Skyfall checks every name before launching anything. It accepts installed apps, built-in shortcuts
+  and known website names. For example, Claude opens claude.ai if the desktop app is unavailable.
+- **Repeat a command.** Say “do that again” to repeat the latest successful action. App launches, groups,
+  window focus, volume and media controls can repeat directly. Other actions and changed targets open for review.
+  **Clear recent commands** empties the five-command session list. Session logs are separate.
+
+These features use local matching and the existing app list. They add no model or API calls.
+A correction applies after transcription, so the original words may still appear in live captions.
+
 ### Try NVIDIA Parakeet TDT V2
 
 1. Run `install.bat` from the updated Skyfall folder. The installer adds ONNX Runtime for CUDA on supported NVIDIA systems.
@@ -256,10 +278,13 @@ and reports it instead of failing silently.
 
 ```text
  hotkey down ──► VoiceCommandListener ──► mic ring buffer (300 ms pre-roll, stream always open)
-      │                                         │ release
-      └─► speculative observe() ─────┐          ▼
-                                     │    Whisper or Parakeet (GPU / CPU)
-                                     ▼          │ transcript
+                                                │ release
+                                                ▼
+                                      Whisper or Parakeet (GPU / CPU)
+                                                │ transcript or typed command
+                                                ▼
+                                      Instant commands ──► local action or review
+                                                │ other tasks
  FrameGrabber (dxcam 30 FPS ─► mss fallback)    ▼
       │ ring buffer            SkyfallAgent.run_task ─── HTTP/2 stream ──► Claude
       ▼                               │  ▲                (Haiku 5.5 / Sonnet 5.5)
@@ -272,8 +297,8 @@ and reports it instead of failing silently.
 |---|---|
 | `config.py` | Frozen, validated `SkyfallConfig`; GPU auto-detection including the sm_120 wheel check; `SKYFALL_*` env overrides. |
 | `os_control.py` | Per-Monitor-V2 DPI awareness at import; 64-bit `SendInput` structs; virtual-desktop absolute coordinates (negative-coordinate monitors); window and focus helpers; the low-level keyboard hook for hotkeys and the Esc-Esc kill switch. |
-| `perception.py` | dxcam capture thread (30 FPS while a task or voice command runs, off while idle) with mss fallback during UAC / Ctrl+Alt+Del; motion settlement; CUDA (`F.interpolate`, pinned memory) or NumPy / Pillow resize; WebP encode; bounded UI Automation walk. |
-| `voice_input.py` | Always-open 16 kHz mic stream with pre-roll; hold-to-talk; speculative capture at t=0; Whisper or Parakeet with GPU-to-CPU fallback at startup. |
+| `perception.py` | dxcam capture thread (30 FPS while observing, off while idle) with mss fallback during UAC / Ctrl+Alt+Del; motion settlement; CUDA (`F.interpolate`, pinned memory) or NumPy / Pillow resize; WebP encode; bounded UI Automation walk. |
+| `voice_input.py` | Always-open 16 kHz mic stream with pre-roll; hold-to-talk; Whisper or Parakeet with GPU-to-CPU fallback at startup. |
 | `agent.py` | HTTP/2 client; prompt caching; rolling image pruning; Haiku/Sonnet routing; pydantic-validated action batches; UIA-first target resolution; confirmation of destructive actions. |
 | `overlay.py` | PySide6 capsule overlay: resting handle, voice-reactive waveform, action card, confirmations. Never takes focus and is excluded from screen capture. Includes the tray icon. |
 | `settings_window.py` | Tray **Settings** window and the **Connect to Claude** sign-in dialog. |
@@ -309,8 +334,9 @@ and reports it instead of failing silently.
    pixels (`"source": "vision"`), which Python maps back to native pixels.
 4. **No hidden resize.** Screenshots are sized (`fit_image_size`) so the API never rescales them. A 4K monitor
    becomes exactly 1568×882, so one scale factor per axis is the whole coordinate transform.
-5. **Speculative capture.** The screen and UIA tree are captured the moment the hotkey goes down, while you
-   speak or type. If the screen changes before you finish, Skyfall detects it and re-captures.
+5. **Capture timing.** With instant commands enabled, Skyfall checks for a local action before capturing the
+   screen and UI Automation tree. This saves work for local commands. Claude tasks may wait longer for their
+   first frame. With instant commands disabled, Skyfall can start capture while you speak or type.
 6. **Batching.** One `execute_actions` call carries `[click, type, enter]` up to the next point where Claude
    needs to look.
 7. **Transport and caching.** HTTP/2 with TCP_NODELAY, the connection pre-opened at startup, tools and system

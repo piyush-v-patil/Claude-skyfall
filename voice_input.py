@@ -3,7 +3,7 @@
 Timeline of one voice command::
 
     t=0      hotkey down  -> recording flag on (300 ms pre-roll already buffered)
-                          -> speculative observe() starts on a worker thread
+                          -> observe early only if instant commands are off
     t=hold   hotkey up    -> recording off, audio handed to the selected local engine
     t+~40ms  transcript   -> on_command(text, speculative_observation_future)
 
@@ -609,7 +609,12 @@ class VoiceCommandListener:
                 self.ducker.duck()
             self.recorder.start()
             self._phase = "recording"
-            self._spec_future = self._pool.submit(self._capture)
+            if self.cfg.QUICK_COMMANDS:
+                # Route locally first. The agent captures a current frame if it needs one.
+                self._spec_future = Future()
+                self._spec_future.set_result(None)
+            else:
+                self._spec_future = self._pool.submit(self._capture)
             self._on_state("listening", {})
             if self._on_caption is not None:
                 self._caption_gen += 1

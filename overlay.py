@@ -146,6 +146,7 @@ class StepView:
 
 class OverlayWindow(QWidget):
     command_submitted = Signal(str)
+    correction_submitted = Signal(str, str)
     stop_requested = Signal()
     confirm_resolved = Signal(bool)
 
@@ -193,6 +194,8 @@ class OverlayWindow(QWidget):
         self.pinned = False
         self.expanded = False
         self._result_command = ""
+        self._voice_result = False
+        self._editing_voice = ""
         self.last_result: tuple[str, str] | None = None
 
         self._pill_w, self._pill_h = HANDLE_W, HANDLE_H
@@ -289,8 +292,13 @@ class OverlayWindow(QWidget):
         self.open_command_bar(osc.foreground_window())
 
     def _retry(self) -> None:
-        command = self._result_command
+        self.review_command(self._result_command, self._result_command if self._voice_result else "")
+
+    def review_command(self, command: str, original: str = "") -> None:
+        if self.state in BUSY_STATES or self.state == "confirm":
+            return
         self._reply()
+        self._editing_voice = original
         self.input.setText(command)
         self.input.selectAll()
 
@@ -573,6 +581,7 @@ class OverlayWindow(QWidget):
             self._hide_confirm()
             if state != "ready":
                 self._result_command = info.get("command", "")
+                self._voice_result = bool(info.get("voice"))
                 self.last_result = (state, self.headline)
             self._hide_timer.start(self._reading_ms())
 
@@ -596,7 +605,8 @@ class OverlayWindow(QWidget):
     def show_last_result(self) -> None:
         if self.last_result is not None and (self._is_toast() or self.state in ("idle", "ready")):
             state, text = self.last_result
-            self.set_state(state, {"message": text, "command": self._result_command})
+            self.set_state(state, {"message": text, "command": self._result_command,
+                                   "voice": self._voice_result})
 
     def set_suppressed(self, on: bool) -> None:
         """Game mode: hide the resting handle while a full-screen app is in front."""
@@ -672,6 +682,7 @@ class OverlayWindow(QWidget):
 
     # -------------------------------------------------------- command bar
     def open_command_bar(self, prev_fg: int) -> None:
+        self._editing_voice = ""
         self._prev_fg = prev_fg
         self.set_state("command", {})
         self.input.clear()
@@ -692,6 +703,9 @@ class OverlayWindow(QWidget):
         text = self.input.text().strip()
         self.close_command_bar()
         if text:
+            if self._editing_voice:
+                self.correction_submitted.emit(self._editing_voice, text)
+                self._editing_voice = ""
             self.command_submitted.emit(text)
         else:
             self.set_state("idle", {})

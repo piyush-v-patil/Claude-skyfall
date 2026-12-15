@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSpinBox,
@@ -76,7 +77,8 @@ QPushButton[kind="primary"] { background: #F0F0F3; color: #111114; border: 1px s
 QPushButton[kind="primary"]:hover { background: #FFFFFF; border-color: #FFFFFF; }
 QPushButton[kind="link"] { background: transparent; border: none; color: #A3A3B1; padding: 6px 8px; }
 QPushButton[kind="link"]:hover { color: #F0F0F3; }
-QComboBox, QSpinBox, QLineEdit { color: #F0F0F3; background: #1D1D22; border: 1px solid rgba(255,255,255,0.10);
+QComboBox, QSpinBox, QLineEdit, QPlainTextEdit {
+              color: #F0F0F3; background: #1D1D22; border: 1px solid rgba(255,255,255,0.10);
               border-radius: 8px; padding: 5px 10px; min-height: 20px; font-size: 9.5pt; }
 QComboBox:hover, QSpinBox:hover, QLineEdit:focus { border-color: rgba(255,255,255,0.22); }
 QComboBox::drop-down { border: none; width: 22px; }
@@ -341,12 +343,12 @@ class SettingsWindow(QWidget):
 
     def __init__(self, cfg: Any, on_restart: Callable[[], None], on_open_logs: Callable[[], None],
                  icon: QIcon | None = None, on_mic_test: Callable[[], dict] | None = None,
-                 speaker: Any = None, talk_button: Any = None,
-
+                 speaker: Any = None, talk_button: Any = None, quick: Any = None,
                  speech_status: Callable[[], str] | None = None) -> None:
         super().__init__(None)
         self.cfg = cfg
         self._speaker = speaker
+        self._quick = quick
         self._talk = talk_button           # the app: detect_talk_button / set_talk_button / talk_button
         self._on_mic_test = on_mic_test
         self._speech_status = speech_status
@@ -386,9 +388,14 @@ class SettingsWindow(QWidget):
         performance = self._page(nav, "Performance", "Manage GPU use and task limits.")
         appearance = self._page(nav, "Appearance", "Choose where Skyfall appears on your desktop.")
         safety = self._page(nav, "Safety & logs", "Control confirmations and local diagnostics.")
+        if quick is not None:
+            self._local_page(nav)
         self.navigation[0].setChecked(True)
         nav.addStretch()
-        nav.addWidget(_label("  Saved automatically", "sub"))
+        auto = _label("  Saved automatically", "sub")
+        nav.addWidget(auto)
+        if quick is not None:
+            self.pages.currentChanged.connect(lambda i: auto.setVisible(i != self.pages.count() - 1))
 
         # Connection
         self.account_status = QLabel()
@@ -581,6 +588,69 @@ class SettingsWindow(QWidget):
         _dark_title_bar(self)
         self._refresh_account()
         self._refresh_speech()
+        self.refresh_local()
+
+    def _local_page(self, nav: QVBoxLayout) -> None:
+        page = self._page(nav, "Local commands", "Requires Instant commands. Changes apply when you save.")
+        self.navigation[-1].clicked.connect(self.refresh_local)
+        self.groups = QPlainTextEdit()
+        self.aliases = QPlainTextEdit()
+        for edit, title, hint, example in (
+            (self.groups, "App shortcuts", "One phrase per line. Use up to ten Start menu names.",
+             "start work = chrome, spotify"),
+            (self.aliases, "Voice corrections",
+             "Edit a spoken app launch to teach Skyfall. Delete a line to forget it.",
+             "glob = claude"),
+        ):
+            page.addWidget(_label(title, "name"))
+            page.addWidget(_label(hint, "desc"))
+            edit.setPlaceholderText(example)
+            edit.setFixedHeight(86)
+            page.addWidget(edit)
+        self.local_status = _label("", "desc")
+        self.local_status.setTextFormat(Qt.TextFormat.PlainText)
+        save = _button("Save commands", "primary")
+        save.clicked.connect(self._save_local)
+        row = QHBoxLayout()
+        row.addWidget(self.local_status, 1)
+        row.addWidget(save)
+        page.addLayout(row)
+        page.addSpacing(10)
+        page.addWidget(_label("Recent commands", "name"))
+        page.addWidget(_label('Say “do that again” to repeat the latest command. This list clears on exit.', "desc"))
+        self.history = QPlainTextEdit()
+        self.history.setReadOnly(True)
+        self.history.setPlaceholderText("No commands yet")
+        self.history.setFixedHeight(90)
+        page.addWidget(self.history)
+        clear = _button("Clear recent commands")
+        clear.clicked.connect(self._clear_recent)
+        page.addWidget(clear)
+        page.addStretch()
+        self.refresh_local()
+
+    def refresh_local(self) -> None:
+        if self._quick is None:
+            return
+        for edit, value in ((self.groups, self._quick.shortcut_text()), (self.aliases, self._quick.correction_text())):
+            if not edit.document().isModified():
+                edit.setPlainText(value)
+        self.history.setPlainText("\n".join(text for text, _ in self._quick.recent))
+
+    def _clear_recent(self) -> None:
+        self._quick.clear_recent()
+        self.refresh_local()
+
+    def _save_local(self) -> None:
+        try:
+            self._quick.configure(self.groups.toPlainText(), self.aliases.toPlainText(), save=True)
+        except (ValueError, OSError) as exc:
+            self.local_status.setText(str(exc))
+            return
+        self.local_status.setText("Saved on this PC.")
+        for edit in (self.groups, self.aliases):
+            edit.document().setModified(False)
+        self.refresh_local()
 
     def _refresh_speech(self) -> None:
         self.speech_label.setText(self._speech_status() if self._speech_status else "Voice off")
