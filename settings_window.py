@@ -349,6 +349,13 @@ class SettingsWindow(QWidget):
         lay.addWidget(self._section("INPUT", [
             self._toggle_row("ENABLE_VOICE", "Voice input",
                              f"Hold {self._keys(cfg.HOTKEY_VOICE)} and speak. Off: type commands only.", True),
+            self._combo_row("AUDIO_INPUT_DEVICE", "Microphone", "Which microphone Skyfall listens to.",
+                            [("", "Windows default"), *((n, n) for n in self._microphones())]),
+            self._combo_row("AUDIO_DUCK_MODE", "While you talk",
+                            "Quiet your PC's sound so speakers don't drown out your voice.",
+                            [("mute", "Mute PC sound"), ("lower", "Lower PC sound"), ("off", "Leave it")]),
+            self._toggle_row("WHISPER_VAD", "Filter background sound",
+                             "Ignore music, videos and noise around your voice.", True),
             self._toggle_row("CONFIRM_DESTRUCTIVE", "Ask before risky actions",
                              "Confirm deletes, closing unsaved windows and similar actions.", True),
         ]))
@@ -474,6 +481,28 @@ class SettingsWindow(QWidget):
         sw = ToggleSwitch(bool(getattr(self.cfg, field)) if value is None else value)
         sw.toggled.connect(lambda on: self._save(field, bool(on), restart))
         return self._row(name, desc, sw)
+
+    @staticmethod
+    def _microphones() -> list[str]:
+        try:
+            from voice_input import list_input_devices  # noqa: PLC0415 - imports sounddevice
+
+            return list_input_devices()
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _combo_row(self, field: str, name: str, desc: str, options: list[tuple[str, str]]) -> QWidget:
+        combo = QComboBox()
+        current = str(getattr(self.cfg, field, ""))
+        keys = [k for k, _ in options]
+        if current not in keys:                       # e.g. a microphone that was unplugged
+            options = [*options, (current, f"{current} (not connected)")]
+        for key, text in options:
+            combo.addItem(text, key)
+        combo.setCurrentIndex([k for k, _ in options].index(current))
+        combo.setMaximumWidth(220)
+        combo.currentIndexChanged.connect(lambda _i: self._save(field, combo.currentData(), True))
+        return self._row(name, desc, combo)
 
     def _spin_row(self, field: str, name: str, desc: str, lo: int, hi: int, suffix: str) -> QWidget:
         sp = QSpinBox()

@@ -54,6 +54,12 @@ class SkyfallConfig:
     AUDIO_MAX_SECONDS: int = 30
     AUDIO_PREROLL_MS: int = 300
     AUDIO_MIN_MS: int = 250
+    # Microphone name as Windows lists it ("" = the Windows default input device).
+    AUDIO_INPUT_DEVICE: str = ""
+    # While the talk key is held: "mute" the speakers, "lower" them, or leave them ("off").
+    AUDIO_DUCK_MODE: str = "mute"
+    # Silero voice-activity filter: drops music / background sound before Whisper sees it.
+    WHISPER_VAD: bool = True
 
     # -------------------------------------------------------------------- vision
     TARGET_LONG_EDGE: int = 1568
@@ -157,6 +163,7 @@ class SkyfallConfig:
         need(self.MAX_TURNS >= 1 and self.MAX_TASK_SECONDS >= 5, "task limits too small")
         need(self.AUDIO_SAMPLE_RATE == 16000, "faster-whisper expects AUDIO_SAMPLE_RATE = 16000")
         need(self.KEEP_SESSIONS >= 1, "KEEP_SESSIONS must be >= 1")
+        need(self.AUDIO_DUCK_MODE in ("mute", "lower", "off"), "AUDIO_DUCK_MODE must be mute, lower or off")
         need(self.OVERLAY_POSITION in ("top_center", "bottom_center", "bottom_right"),
              "OVERLAY_POSITION must be top_center, bottom_center or bottom_right")
         need(self.HOTKEY_KILL.lower() in ("esc+esc", "escape+escape"), "HOTKEY_KILL only supports 'esc+esc'")

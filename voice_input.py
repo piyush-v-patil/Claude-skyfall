@@ -25,6 +25,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 
 import numpy as np
 
+from audio_duck import AudioDucker
 from config import SkyfallConfig
 from telemetry import Stopwatch
 
@@ -44,6 +45,57 @@ def _register_nvidia_dll_dirs() -> None:
                 continue
 
 
+# Whole-transcript phrases Whisper tends to invent from music or silence.
+HALLUCINATIONS = {
+    "you", "thank you", "thanks", "thanks for watching", "thank you for watching", "thank you so much",
+    "bye", "bye bye", "please subscribe", "subscribe", "like and subscribe", "music",
+    "subtitles by the amaraorg community", "thanks for listening", "thank you for listening",
+}
+
+
+def _normalise(text: str) -> str:
+    return " ".join("".join(ch for ch in text.lower() if ch.isalnum() or ch.isspace()).split())
+
+
+def is_hallucination(text: str) -> bool:
+    return _normalise(text) in HALLUCINATIONS
+
+
+def list_input_devices() -> list[str]:
+    """Microphone names for the Settings window (same host API as the Windows default input)."""
+    try:
+        import sounddevice as sd  # noqa: PLC0415
+
+        default_in = sd.default.device[0]
+        hostapi = sd.query_devices(default_in)["hostapi"] if default_in is not None and default_in >= 0 else 0
+        names: list[str] = []
+        for dev in sd.query_devices():
+            if dev["max_input_channels"] > 0 and dev["hostapi"] == hostapi and dev["name"] not in names:
+                names.append(dev["name"])
+        return names
+    except Exception:  # noqa: BLE001 - no PortAudio / no devices
+        return []
+
+
+def _resolve_input_device(name: str) -> int | None:
+    if not name:
+        return None
+    try:
+        import sounddevice as sd  # noqa: PLC0415
+
+        default_in = sd.default.device[0]
+        hostapi = sd.query_devices(default_in)["hostapi"] if default_in is not None and default_in >= 0 else None
+        matches = [i for i, d in enumerate(sd.query_devices())
+                   if d["max_input_channels"] > 0 and d["name"] == name]
+        preferred = [i for i in matches if sd.query_devices(i)["hostapi"] == hostapi]
+        if preferred or matches:
+            return (preferred or matches)[0]
+    except Exception:  # noqa: BLE001
+        return None
+    log.warning("microphone %r not found - using the Windows default", name)
+    return None
+
+
 class AudioRecorder:
     """16 kHz mono float32 capture into a preallocated buffer + pre-roll ring."""
 
@@ -59,6 +111,7 @@ class AudioRecorder:
         self._lock = threading.Lock()
         self._stream = None
         self._on_level = on_level
+        self._device_name = cfg.AUDIO_INPUT_DEVICE
         self.error: str | None = None
 
     def _callback(self, indata, frames, _time_info, status) -> None:  # noqa: ANN001 - sounddevice API
@@ -92,6 +145,7 @@ class AudioRecorder:
 
         try:
             self._stream = sd.InputStream(samplerate=self.sr, channels=1, dtype="float32",
+                                          device=_resolve_input_device(self._device_name),
                                           blocksize=int(self.sr * 0.02), latency="low",
                                           callback=self._callback)
             self._stream.start()
@@ -156,7 +210,8 @@ class Transcriber:
                 model = WhisperModel(model_name, **kwargs)
                 # Warm-up: the first decode allocates buffers / picks kernels.
                 segments, _ = model.transcribe(np.zeros(self.cfg.AUDIO_SAMPLE_RATE // 2, dtype=np.float32),
-                                               beam_size=1, language=self._language(model_name))
+                                               beam_size=1, language=self._language(model_name),
+                                               vad_filter=self.cfg.WHISPER_VAD)  # also loads the VAD model
                 list(segments)
                 self._model = model
                 self.device = f"{device}:{model_name}/{compute}"
@@ -178,9 +233,15 @@ class Transcriber:
             raise RuntimeError(f"speech model not available: {self.error}")
         name = self.device.split(":", 1)[1].split("/", 1)[0]
         segments, _info = self._model.transcribe(
-            audio, beam_size=1, best_of=1, language=self._language(name), vad_filter=False,
+            audio, beam_size=1, best_of=1, language=self._language(name),
+            vad_filter=self.cfg.WHISPER_VAD,
+            vad_parameters={"threshold": 0.5, "min_silence_duration_ms": 400, "speech_pad_ms": 250},
             condition_on_previous_text=False, without_timestamps=True, temperature=0.0)
-        return " ".join(s.text.strip() for s in segments).strip()
+        kept = [s.text.strip() for s in segments
+                # Whisper's own "probably not speech" signal, e.g. music under the voice.
+                if not (getattr(s, "no_speech_prob", 0.0) > 0.6 and getattr(s, "avg_logprob", 0.0) < -0.8)]
+        text = " ".join(kept).strip()
+        return "" if is_hallucination(text) else text
 
 
 SpeculativeCapture = Callable[[], object]
@@ -199,6 +260,7 @@ class VoiceCommandListener:
     ) -> None:
         self.cfg = cfg
         self.recorder = AudioRecorder(cfg, on_level=on_level)
+        self.ducker = AudioDucker(cfg.AUDIO_DUCK_MODE, max_hold_s=cfg.AUDIO_MAX_SECONDS + 2)
         self.transcriber = Transcriber(cfg)
         self._capture = speculative_capture
         self._on_command = on_command
@@ -215,6 +277,7 @@ class VoiceCommandListener:
 
     def stop(self) -> None:
         self.recorder.close()
+        self.ducker.close()
         self._pool.shutdown(wait=False, cancel_futures=True)
 
     # ------------------------------------------------------------ hotkey side
@@ -226,6 +289,7 @@ class VoiceCommandListener:
             return
         self._active = True
         self._pressed_at = time.perf_counter()
+        self.ducker.duck()          # quiet the speakers so they don't bleed into the mic
         self.recorder.start()
         # t = 0 ms: grab the screen + UIA tree while the user is still talking.
         self._spec_future = self._pool.submit(self._capture)
@@ -236,6 +300,7 @@ class VoiceCommandListener:
             return
         self._active = False
         audio = self.recorder.stop()
+        self.ducker.restore()
         held_ms = (time.perf_counter() - self._pressed_at) * 1000
         spec = self._spec_future
         self._spec_future = None

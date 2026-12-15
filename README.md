@@ -84,6 +84,9 @@ arguments on to `main.py`.
 |---|---|
 | Claude account | Shows whether Skyfall is connected and lets you sign in again or switch to an API key. |
 | Voice input | Hold-to-talk on or off. Off: type commands only. |
+| Microphone | Which microphone to listen to. **Windows default** follows your sound settings. |
+| While you talk | What happens to PC sound while you hold the talk key: **Mute PC sound** (default), **Lower PC sound** or **Leave it**. Sound comes back when you let go. |
+| Filter background sound | Ignores music, videos and other non-speech audio the microphone picks up. |
 | Ask before risky actions | Confirmation card before deletes, closing unsaved windows and similar actions. |
 | GPU acceleration | Use the NVIDIA GPU for vision and speech. Shows which GPU is active, or that Skyfall fell back to the CPU. |
 | Position, Resting handle | Where the capsule appears, and the slim handle that waits at the screen edge (hover for the hotkeys, click to type). |
@@ -176,6 +179,7 @@ and reports it instead of failing silently.
 | `agent.py` | HTTP/2 client; prompt caching; rolling image pruning; Haiku/Sonnet routing; pydantic-validated action batches; UIA-first target resolution; confirmation of destructive actions. |
 | `overlay.py` | PySide6 capsule overlay: resting handle, voice-reactive waveform, action card, confirmations. Never takes focus and is excluded from screen capture. Includes the tray icon. |
 | `settings_window.py` | Tray **Settings** window and the **Connect to Claude** sign-in dialog. |
+| `audio_duck.py` | Mutes or lowers PC sound while you hold the talk key, and always puts it back (even after a crash). |
 | `user_settings.py` | `settings.json`, start-with-Windows, and the sign-in helpers (finds or downloads the Anthropic CLI, runs the browser sign-in with no console). |
 | `skyfall.pyw` | Console-less launcher used by the shortcut (`pythonw.exe`); output goes to `logs/console.log`. |
 | `telemetry.py` | Per-turn HUD line, task summary table, `logs/session_*/trace.jsonl` and annotated frames. |
@@ -275,4 +279,5 @@ These tests run on any OS. They cover:
 | `Not signed in` | Open Skyfall from its shortcut and it will offer to sign you in, or run `install.bat -SignIn`. |
 | Windows shows a security warning when you open `install.bat` | Files from a downloaded ZIP are marked as coming from the internet. Choose **Run**, or right-click the ZIP, choose **Properties**, tick **Unblock**, then extract it again. The installer unblocks the extracted files itself. |
 | Installer says Python is missing and `winget` is unavailable | Install Python 3.12 from python.org and tick **Add python.exe to PATH**, then run `install.bat` again. |
+| Voice commands are missed or garbled while the PC is playing sound | Keep **While you talk** on **Mute PC sound** and **Filter background sound** on in Settings. Headphones stop the problem completely. If your PC is still quiet after using Skyfall, open Skyfall again: it restores the sound level it changed. |
 | Installed on CPU, then got a GPU or a newer NVIDIA driver | Run `install.bat` again. It detects the GPU and switches the shortcut to the GPU pipeline. |
