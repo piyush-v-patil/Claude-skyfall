@@ -409,6 +409,36 @@ class QuickCommands:
         return None
 
 
+    # ---------------------------------------------------- for Claude's actions
+    def open_app(self, name: str) -> str:
+        """Claude's open_app: switch to the app if it is open, else start it. ValueError if unknown."""
+        q = normalise(name).removeprefix("the ").removesuffix(" app")
+        plan = self._resolve(Plan("open", None, q)) if q else None
+        if plan is None:
+            raise ValueError(f"no app called {name!r} in the Start menu: use the name exactly as Windows shows "
+                             "it, or open it with win, type the name, enter")
+        label = self.run(plan)
+        if label is None:
+            raise ValueError(f"Windows refused to switch to {name!r}")
+        return label
+
+    def open_url(self, url: str) -> str:
+        """Claude's open_url: a new tab in the default browser. Web addresses only."""
+        url = url.strip()
+        if "://" not in url:
+            url = f"https://{url}"
+        parts = urllib.parse.urlsplit(url)
+        try:
+            parts.port                                                  # noqa: B018 - raises if malformed
+        except ValueError:
+            parts = parts._replace(scheme="")
+        if parts.scheme not in ("http", "https") or not re.fullmatch(r"[a-z0-9.-]+", parts.hostname or "") \
+                or any(c.isspace() for c in url):
+            raise ValueError(f"not a web address: {url[:80]!r} (to search, use https://www.google.com/search?q=...)")
+        self.actions.open_url(url)
+        return f"Opened {parts.netloc}"
+
+
 def _step(vol: Any, delta: float) -> float:
     level = min(1.0, max(0.0, float(vol.GetMasterVolumeLevelScalar()) + delta))
     vol.SetMute(False, None)

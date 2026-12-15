@@ -251,6 +251,22 @@ and reports it instead of failing silently.
 - Sonnet requests enable Anthropic's server-side refusal fallback (`fallbacks: "default"`). Haiku 5.5 has no
   server-side fallback; a refusal there ends the task with a message.
 
+### Avoiding stray clicks and keystrokes
+
+Skyfall checks each step before it runs, so a step that would misfire stops the batch instead. Claude then gets
+a fresh screenshot and the reason, and tries again from what is really on screen.
+
+- **Opening apps and websites.** Claude opens them with `open_app` and `open_url`. These start the app directly, or
+  switch to it if it is already open, and open a new browser tab without any typing, so no keys can land in the
+  wrong window. If the Start menu is used instead, the next keys wait until it is actually open.
+- **Typing.** Skyfall never types while keyboard focus is on a button, link, menu or tab, where letters would
+  trigger site or app shortcuts. After a click or shortcut, it waits briefly for the text field to take focus.
+- **No duplicates.** Text that is already in the field is not typed again; it is only submitted. An Enter step
+  straight after text that already ends with Enter is skipped.
+- **No covered targets.** A control is not clicked when another app's window now covers it.
+- **The overlay stays out of the way.** The Skyfall capsule lets clicks pass through while a task runs, since
+  Claude can't see it in screenshots.
+
 ### Image pruning and thinking blocks
 
 Haiku 5.5 and Sonnet 5.5 check that earlier turns are unchanged before they reuse earlier reasoning ("thinking")

@@ -163,7 +163,8 @@ def test_start_menu_cache(tmp_path: Any) -> None:
 def _app_with(quick: QuickCommands) -> tuple[Any, dict[str, list[Any]]]:
     seen: dict[str, list[Any]] = {"state": [], "said": [], "tasks": [], "noted": [], "events": []}
     app = types.SimpleNamespace(
-        quick=quick, _busy=threading.Lock(), log=types.SimpleNamespace(exception=lambda *a, **k: None),
+        quick=quick, cfg=types.SimpleNamespace(QUICK_COMMANDS=True),
+        _busy=threading.Lock(), log=types.SimpleNamespace(exception=lambda *a, **k: None),
         perception=types.SimpleNamespace(target_window=lambda: 3),
         speaker=types.SimpleNamespace(stop=lambda: None, say=lambda text, sound=None: seen["said"].append(sound)),
         session=types.SimpleNamespace(event=lambda kind, **d: seen["events"].append(d)),  # same as SessionLogger

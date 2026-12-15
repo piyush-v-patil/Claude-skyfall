@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import socket
 import threading
@@ -50,8 +51,16 @@ FALLBACK_BETA = "server-side-fallback-2026-07-01"
 # means the API does not validate tool input for us)
 # =============================================================================
 ActionType = Literal["click", "double_click", "right_click", "middle_click", "move", "drag", "scroll",
-                     "type", "hotkey", "key_down", "key_up", "wait", "focus_window"]
+                     "type", "hotkey", "key_down", "key_up", "wait", "focus_window", "open_app", "open_url"]
 POINTER_ACTIONS = {"click", "double_click", "right_click", "middle_click", "move"}
+# Keyboard focus on one of these means typed letters would press buttons, follow links or fire menu
+# accelerators, never write text.
+NOT_TEXT_TYPES = {"Button", "SplitButton", "Hyperlink", "MenuItem", "MenuBar", "Menu", "TabItem", "Tab",
+                  "CheckBox", "RadioButton", "Image", "TitleBar", "ScrollBar", "Thumb", "Slider", "ToolBar",
+                  "StatusBar", "HeaderItem", "Header"}
+TEXT_TYPES = {"Edit", "Document", "ComboBox"}
+FOCUS_SETTLE_S = 0.4         # after a click or shortcut, how long the new field may take to get focus
+START_MENU_WAIT_S = 1.5      # after Win: how long the Start menu may take to open
 
 
 class ActionStep(BaseModel):
@@ -95,6 +104,8 @@ class ActionStep(BaseModel):
             raise ValueError("scroll needs direction")
         if self.type == "wait" and self.ms is None:
             raise ValueError("wait needs ms")
+        if self.type in ("open_app", "open_url") and not (self.text or "").strip():
+            raise ValueError(f"{self.type} needs text: the app name or the web address")
         if self.type == "focus_window" and not self.window_id:
             raise ValueError("focus_window needs window_id from open_windows, e.g. \"w2\"")
         for k in self.keys or []:
@@ -136,7 +147,8 @@ _STEP_SCHEMA = {
         "to_element_id": {"type": "string", "description": "drag end element."},
         "to_x": {"type": "number", "description": "drag end x (same source as x)."},
         "to_y": {"type": "number", "description": "drag end y (same source as y)."},
-        "text": {"type": "string", "description": "Text for type. \\n presses Enter, \\t presses Tab."},
+        "text": {"type": "string", "description": "type: the text (\\n presses Enter, \\t presses Tab). "
+                                                  "open_app: the app name. open_url: the web address."},
         "keys": {"type": "array", "items": {"type": "string"},
                  "description": "hotkey chord in press order, e.g. [\"ctrl\",\"shift\",\"t\"]; one key for "
                                 "key_down/key_up."},
@@ -249,8 +261,12 @@ Never mix the two coordinate spaces.
 - Finishing in the same step: if this batch completes the whole task and you are confident of the outcome (launching or switching to an app, typing and sending what the user dictated, a shortcut whose effect is certain), set final: true and final_message (following the finish rule). Skyfall ends the task itself once every action succeeds and the screen changes as expected; otherwise you get the screenshot and carry on. Never set final when the command asks a question or for information you still have to read from the screen, or when a dialog or error might appear.
 
 ## Efficient Windows habits
-- Launch apps: hotkey ["win"], type the app name, hotkey ["enter"].
-- Prefer reliable shortcuts: ctrl+l (address bar), ctrl+t, ctrl+w, ctrl+f, alt+tab, win+d, ctrl+s.
+- Open an app with open_app (text = its name, e.g. "Spotify"): it switches to the app if it is already open, else starts it, and waits for it. Only if open_app fails, use hotkey ["win"], type the name, hotkey ["enter"].
+- Open a website with open_url (text = the address): a new tab in the default browser, no typing involved. For a web search, open_url https://www.google.com/search?q=<words, url-encoded>. Use ctrl+l in the current browser only when the user wants that browser or tab.
+- Before typing, make sure the right text field has focus: click it (or use its shortcut) in the same batch. Skyfall refuses to type when focus is on a button, link, menu or tab, because the keys would trigger things.
+- To submit, end the typed text with \n. Never add a separate enter after text that already ends with \n.
+- Never retype text that is already in the field; after a failed batch, look at the field before typing again.
+- Prefer reliable shortcuts: ctrl+l (address bar), ctrl+w, ctrl+f, win+d, ctrl+s.
 - Type text with a single "type" action. It is layout-independent and supports any Unicode.
 - Scroll with direction plus amount (notches), positioned over the element to scroll.
 - Key names: ctrl, shift, alt, win, enter, esc, tab, space, backspace, delete, up/down/left/right, home, end, pageup, pagedown, f1-f24, a-z, 0-9.
@@ -413,6 +429,10 @@ def step_label(step: ActionStep, obs: Observation | None) -> str:
         return f"Scroll {step.direction}"
     if step.type == "wait":
         return f"Wait {step.ms} ms"
+    if step.type == "open_app":
+        return f"Open {(step.text or '').strip()[:30]}"
+    if step.type == "open_url":
+        return f"Open {(step.text or '').strip().removeprefix('https://').removeprefix('www.')[:32]}"
     if step.type == "focus_window":
         win = next((w for w in obs.windows if w["id"] == step.window_id), None) if obs is not None else None
         return f"Switch to “{win['title'][:30]}”" if win else "Switch window"
@@ -425,6 +445,70 @@ class ActionExecutor:
         self.perception = perception
         self.ui = ui
         self.input = osc.InputController(cfg.TYPE_CHUNK_CHARS, cfg.DRAG_STEPS)
+        # Opens apps and web addresses without typing (quick_commands.QuickCommands on Windows).
+        self.opener: Any = None
+
+    # ------------------------------------------------------------- guards
+    def _check_not_covered(self, obs: Observation, nx: int, ny: int, element_id: str | None) -> None:
+        """An element from the last look may since be hidden behind another app's window: don't click that."""
+        if not osc.IS_WINDOWS or not obs.fg_hwnd:
+            return
+        top = osc.top_window_at(nx, ny)
+        if not top or top == osc.root_window(obs.fg_hwnd):
+            return
+        pid = osc.window_pid(top)
+        if pid in (os.getpid(), osc.window_pid(obs.fg_hwnd)):
+            return                      # our own overlay, or a menu / dialog of the same app
+        title = osc.window_title(top) or osc.window_process_name(top) or "another window"
+        raise ValueError(f"{element_id or 'that spot'} is covered by “{title[:40]}” - nothing clicked; look again")
+
+    def _wait_for_start_menu(self, before: int) -> None:
+        """After Win, typing before the Start menu is up lands in the app behind it (random searches)."""
+        if not osc.IS_WINDOWS:
+            return
+        deadline = time.monotonic() + START_MENU_WAIT_S
+        while time.monotonic() < deadline:
+            if osc.foreground_process() in osc.START_MENU_PROCESSES or osc.foreground_window() != before:
+                self.input._sleep(120)  # noqa: SLF001 - its search box takes a moment to take keys
+                return
+            self.input._sleep(40)  # noqa: SLF001
+        raise ValueError("the Start menu did not open, so the rest of the batch was not typed; look again")
+
+    def _focus_for_typing(self, text: str, settle: bool) -> tuple[Any, str | None]:
+        """-> (focused element info, reason to skip typing). ValueError if typing would misfire."""
+        uia = self.perception.uia
+        focus = uia.focused()
+        if focus is None:
+            return None, None                    # UIA unavailable: type as before
+        deadline = time.monotonic() + (FOCUS_SETTLE_S if settle else 0.25)
+        while focus is not None and focus.type not in TEXT_TYPES and time.monotonic() < deadline:
+            if not settle and focus.type not in NOT_TEXT_TYPES:
+                break
+            self.input._sleep(50)  # noqa: SLF001
+            focus = uia.focused() or focus
+        if focus.type in NOT_TEXT_TYPES:
+            name = f" “{focus.name[:30]}”" if focus.name else ""
+            raise ValueError(f"keyboard focus is on a {focus.type}{name}, not a text field - nothing typed. "
+                             "Click the text field first.")
+        core = text.rstrip("\n\t")
+        have = " ".join((focus.value or "").split()).casefold()
+        want = " ".join(core.split()).casefold()
+        if len(want) >= 4 and have and (have == want or (len(want) >= 16 and have.endswith(want))):
+            return focus, "the field already contains this text"
+        return focus, None
+
+    def _open(self, step: ActionStep) -> str:
+        if self.opener is None:
+            raise ValueError(f"{step.type} is not available here: use the keyboard instead")
+        before = osc.foreground_window()
+        text = (step.text or "").strip()
+        detail = self.opener.open_app(text) if step.type == "open_app" else self.opener.open_url(text)
+        # Wait for it to come to the front, so whatever follows in the batch goes to it.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and osc.foreground_window() == before:
+            self.input._sleep(50)  # noqa: SLF001
+        self.input._sleep(250)  # noqa: SLF001
+        return detail
 
     def _resolve(self, obs: Observation, element_id: str | None, x: float | None, y: float | None,
                  source: str | None) -> tuple[int, int, str, str, str]:
@@ -482,6 +566,8 @@ class ActionExecutor:
                     nx, ny, how, tname, ttype = self._resolve(obs, step.element_id, step.x, step.y, step.source)
                     native = (nx, ny)
                     rec.update(target=how, native=[nx, ny], name=tname[:40])
+                    if how.startswith("uia") and step.type != "move":
+                        self._check_not_covered(obs, nx, ny, step.element_id)
                     if not self._confirm_if_risky(step, obs, tname, ttype):
                         rec["denied"] = True
                         results.append(StepResult(i, step.type, False, "DENIED by user - do not retry",
@@ -515,13 +601,36 @@ class ActionExecutor:
                     inp.scroll(sx, sy, step.direction or "down", step.amount or 3)
                 elif step.type == "type":
                     text = step.text or ""
-                    focus = self.perception.uia.focused()
+                    prev = batch.actions[i - 1] if i else None
+                    settle = prev is not None and (prev.type in POINTER_ACTIONS or prev.type in (
+                        "hotkey", "open_app", "open_url", "focus_window"))
+                    focus, skip = self._focus_for_typing(text, settle)
                     secret = bool(focus and focus.is_password)
                     rec["text"] = f"[REDACTED {len(text)} chars]" if secret else text[:200]
-                    inp.type_text(text)
+                    if skip:
+                        rec["skipped"] = skip
+                        tail = text[len(text.rstrip("\n\t")):]
+                        if tail:
+                            inp.type_text(tail)           # still submit what is already there
+                        detail = f"not typed again: {skip}" + (" (pressed Enter)" if "\n" in tail else "")
+                    else:
+                        inp.type_text(text)
                 elif step.type == "hotkey":
                     rec["keys"] = step.keys
-                    inp.hotkey(step.keys or [])
+                    keys = [osc.normalize_key_name(k) for k in step.keys or []]
+                    prev = batch.actions[i - 1] if i else None
+                    if keys == ["enter"] and prev is not None and prev.type == "type" and \
+                            (prev.text or "").endswith("\n") and results and results[-1].ok:
+                        rec["skipped"] = "double enter"
+                        detail = "skipped: the text before already ended with Enter"
+                    else:
+                        before = osc.foreground_window()
+                        inp.hotkey(step.keys or [])
+                        if keys in (["win"], ["lwin"], ["win", "s"]) and i + 1 < len(batch.actions):
+                            self._wait_for_start_menu(before)
+                elif step.type in ("open_app", "open_url"):
+                    rec["text"] = (step.text or "")[:200]
+                    detail = self._open(step)
                 elif step.type == "key_down":
                     rec["keys"] = step.keys
                     inp.key_down((step.keys or [""])[0])

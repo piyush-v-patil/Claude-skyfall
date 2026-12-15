@@ -137,6 +137,9 @@ WDA_EXCLUDEFROMCAPTURE = 0x11
 GWL_EXSTYLE = -20
 WS_EX_NOACTIVATE = 0x08000000
 WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_LAYERED = 0x00080000
+START_MENU_PROCESSES = {"searchhost", "startmenuexperiencehost", "searchapp", "shellexperiencehost", "searchui"}
 SW_RESTORE = 9
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 MAPVK_VK_TO_VSC_EX = 4
@@ -172,6 +175,10 @@ if IS_WINDOWS:
     user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
     user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
     user32.GetWindow.argtypes = (wintypes.HWND, ctypes.c_uint)
+    user32.GetAncestor.argtypes = (wintypes.HWND, ctypes.c_uint)
+    user32.GetAncestor.restype = wintypes.HWND
+    user32.WindowFromPoint.argtypes = (wintypes.POINT,)
+    user32.WindowFromPoint.restype = wintypes.HWND
     user32.GetWindow.restype = wintypes.HWND
     user32.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
     user32.GetWindowLongW.restype = ctypes.c_long
@@ -533,6 +540,46 @@ def set_exclude_from_capture(hwnd: int, exclude: bool = True) -> bool:
     if not IS_WINDOWS:
         return False
     return bool(user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE if exclude else WDA_NONE))
+
+
+def set_click_through(hwnd: int, enable: bool) -> None:
+    """Toggle WS_EX_TRANSPARENT: clicks pass straight through to whatever is underneath."""
+    if not IS_WINDOWS or not hwnd:
+        return
+    style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+    style = (style | WS_EX_TRANSPARENT | WS_EX_LAYERED) if enable else (style & ~WS_EX_TRANSPARENT)
+    user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style)
+
+
+def root_window(hwnd: int) -> int:
+    if not IS_WINDOWS or not hwnd:
+        return 0
+    return int(user32.GetAncestor(hwnd, 2) or 0)                   # GA_ROOT
+
+
+def top_window_at(x: int, y: int) -> int:
+    """The top-level window that would receive a click at (x, y) (click-through windows are skipped)."""
+    if not IS_WINDOWS:
+        return 0
+    return root_window(int(user32.WindowFromPoint(wintypes.POINT(int(x), int(y))) or 0))
+
+
+def window_pid(hwnd: int) -> int:
+    if not IS_WINDOWS or not hwnd:
+        return 0
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return int(pid.value)
+
+
+def foreground_process() -> str:
+    """Exe name (lower case, no .exe) of the window in front."""
+    if not IS_WINDOWS:
+        return ""
+    try:
+        return os.path.basename(window_process_name(foreground_window())).lower().removesuffix(".exe")
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def set_no_activate(hwnd: int, enable: bool) -> None:

@@ -498,6 +498,7 @@ class HitInfo:
     type: str = ""
     name: str = ""
     is_password: bool = False
+    value: str | None = None        # the text in it (ValuePattern); only read for the focused element
 
 
 BROWSERS = {"chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "chromium", "librewolf", "waterfox"}
@@ -619,7 +620,16 @@ class UiaWalker:
             return None
         try:
             el = self._uia.GetFocusedElementBuildCache(self._cache)
-            return self._info(el) if el else None
+            if not el:
+                return None
+            info = self._info(el)
+            if not info.is_password:
+                try:
+                    value = el.GetCurrentPropertyValue(UIA_ValueValuePropertyId)
+                    info.value = str(value)[:2000] if isinstance(value, str) else None
+                except Exception:  # noqa: BLE001 - no ValuePattern
+                    pass
+            return info
         except Exception:  # noqa: BLE001
             return None
 

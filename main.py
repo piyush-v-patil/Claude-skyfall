@@ -146,13 +146,15 @@ class SkyfallApp:
         self._text_spec: Future | None = None
 
         # Instant commands: open/switch apps, windows, media, volume, web search with no AI.
+        # The same app list lets Claude open apps and sites directly (open_app / open_url), no typing.
         self.quick = None
-        if cfg.QUICK_COMMANDS and osc.IS_WINDOWS:
+        if osc.IS_WINDOWS:
             from quick_commands import QuickCommands, WindowsActions  # noqa: PLC0415
             from user_settings import settings_dir  # noqa: PLC0415
 
             self.quick = QuickCommands(WindowsActions(), cache_file=settings_dir() / "start_apps.json")
             self.quick.start()
+            self.agent.executor.opener = self.quick
 
         # A quiet update check shortly after start: the tray item says so if one is waiting.
         self._update_notified = False
@@ -271,7 +273,7 @@ class SkyfallApp:
     # ------------------------------------------------------ instant commands
     def _try_quick(self, text: str, source: str) -> bool:
         """Everyday commands done on the PC at once, without Claude. False: let Claude handle it."""
-        if self.quick is None or self._busy.locked():
+        if self.quick is None or not self.cfg.QUICK_COMMANDS or self._busy.locked():
             return False
         try:
             plan = self.quick.match(text)

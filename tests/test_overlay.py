@@ -174,3 +174,15 @@ def test_dictation_box_is_steady_and_marks_settled_words() -> None:
     img = w.grab().toImage()
     assert not img.isNull()
     w.close()
+
+
+def test_capsule_lets_clicks_through_while_skyfall_works(win: ov.OverlayWindow,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[bool] = []
+    monkeypatch.setattr(ov.osc, "set_click_through", lambda hwnd, on: calls.append(on))
+    win._click_through = False
+    for state in ("thinking", "acting", "observing", "done"):
+        win.set_state(state, {"message": "ok"})
+    win.set_state("confirm", {})
+    win.set_state("idle", {})
+    assert calls == [True, False]           # only flips when it changes; clickable again for results

@@ -401,9 +401,17 @@ class OverlayWindow(QWidget):
         self.setMask(QRegion(path.toFillPolygon().toPolygon()))
 
     # ---------------------------------------------------------------- state
+    def _set_click_through(self, on: bool) -> None:
+        if on != getattr(self, "_click_through", False):
+            self._click_through = on
+            osc.set_click_through(self.hwnd, on)
+
     def set_state(self, state: str, info: dict[str, Any]) -> None:
         self._hide_timer.stop()
         prev = self.state
+        # While Skyfall works, the capsule must never catch one of its own clicks: Claude can't see it
+        # (it is kept out of screenshots), so anything underneath has to stay clickable.
+        self._set_click_through(state in BUSY_STATES or state in ("listening", "transcribing"))
         if state not in ("listening", "transcribing") or (state == "listening" and prev != "listening"):
             self.caption = ""
             self._caption_stable = 0
