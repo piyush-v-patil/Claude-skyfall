@@ -94,6 +94,7 @@ arguments on to `main.py`.
 | While you talk | What happens to PC sound while you hold the talk key. **Automatic** (default) mutes it only when echo cancellation is not running; **Mute PC sound**, **Lower PC sound** or **Leave it** always apply. Sound comes back when you let go. |
 | Filter background sound | Ignores music, videos and other non-speech audio the microphone picks up. |
 | Ask before risky actions | Confirmation card before deletes, closing unsaved windows and similar actions. |
+| Replies | **Brief** (default): when a task is done Skyfall just says "Done."; it only answers in words when you asked a question or asked it to find, read or check something. Questions it needs to ask you and reasons it can't do something are always given. **Say what was done**: one sentence about what it did. |
 | Read results aloud | Skyfall speaks what it did, or its question, with a local Kokoro voice. Pressing the talk key, Esc Esc or starting a new command stops it. Long answers: the start is read, the rest stays on screen. |
 | Voice, Speed | Seven English voices (US and British) and four speeds. **Preview** plays a sample. These apply immediately. |
 | GPU acceleration | Use the NVIDIA GPU for vision and speech. Shows which GPU is active, or that Skyfall fell back to the CPU. |

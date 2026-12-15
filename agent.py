@@ -176,13 +176,32 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "status": {"type": "string", "enum": ["done", "needs_user", "impossible"]},
-                "message": {"type": "string", "description": "One or two short sentences for the user."},
+                "message": {"type": "string", "description": "What to tell the user; follow the system prompt's rule for this message."},
             },
             "required": ["status", "message"],
             "additionalProperties": False,
         },
     },
 ]
+
+FINISH_RULES = {
+    # Default: the user hears and sees an answer only when they asked for one.
+    "brief": ('When the task is complete, call finish(status="done"). If the command asked a question or asked you '
+              "to find, read, check, compare or summarise something, the message is the answer, as short as it "
+              'can be while still answering it. Otherwise the message is exactly "Done." and nothing else: do not '
+              "describe what you did. If you need information or a decision from the user, call "
+              'finish(status="needs_user") with the question. If it cannot be done, call '
+              'finish(status="impossible") with the reason in one short sentence.'),
+    "detailed": ('When the task is complete, call finish(status="done") with one short sentence saying what you '
+                 'did (or the answer, if the command asked for one). If you need information or a decision from '
+                 'the user, call finish(status="needs_user") with the question. If it cannot be done, call '
+                 'finish(status="impossible") and say why.'),
+}
+
+
+def system_prompt(reply_style: str = "brief") -> str:
+    return SYSTEM_PROMPT.replace("{finish_rule}", FINISH_RULES.get(reply_style, FINISH_RULES["brief"]))
+
 
 SYSTEM_PROMPT = """You are Claude-Skyfall, a fast desktop agent operating the user's Windows 11 PC through the execute_actions tool. The user speaks or types a command; you carry it out by looking at the screen and acting.
 
@@ -215,7 +234,7 @@ Never mix the two coordinate spaces.
 
 ## Style
 - Before each tool call, write one short line (at most 10 words, present tense) saying what you are doing. It is shown live in the user's overlay. No other prose.
-- When the task is complete, call finish(status="done") with one short sentence. If you need information or a decision from the user, call finish(status="needs_user") with the question. If it cannot be done, call finish(status="impossible") and say why.
+- {finish_rule}
 - If two batches in a row changed nothing, change approach: another target, a keyboard route, or set escalate_to_sonnet.
 
 ## Safety
@@ -687,7 +706,7 @@ class SkyfallAgent:
         params: dict[str, Any] = {
             "model": model,
             "max_tokens": self.cfg.MAX_OUTPUT_TOKENS,
-            "system": [{"type": "text", "text": SYSTEM_PROMPT,
+            "system": [{"type": "text", "text": system_prompt(self.cfg.REPLY_STYLE),
                         "cache_control": {"type": "ephemeral", "ttl": self._ttl}}],
             "tools": TOOLS,
             "messages": messages,

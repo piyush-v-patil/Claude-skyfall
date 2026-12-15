@@ -13,6 +13,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import agent
 import speech_output as so
 from config import SkyfallConfig
 from voice_input import Transcriber, split_long
@@ -144,3 +145,13 @@ def test_parakeet_engine_is_used_and_whisper_is_the_fallback(monkeypatch: pytest
     monkeypatch.setattr(tr2, "_load_whisper", lambda: fell_back.append(True))
     tr2.load()
     assert fell_back == [True]
+
+
+def test_brief_replies_are_the_default() -> None:
+    assert SkyfallConfig().REPLY_STYLE == "brief"
+    brief, detailed = agent.system_prompt("brief"), agent.system_prompt("detailed")
+    assert 'exactly "Done."' in brief and "do not describe what you did" in brief
+    assert "saying what you did" in detailed
+    assert "{finish_rule}" not in brief + detailed
+    with pytest.raises(ValueError):
+        dataclasses.replace(SkyfallConfig(), REPLY_STYLE="chatty").validate()

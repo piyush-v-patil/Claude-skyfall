@@ -715,6 +715,9 @@ class SettingsWindow(QWidget):
         if self._speaker is None:
             preview.setEnabled(False)
         return [
+            self._combo_row("REPLY_STYLE", "Replies",
+                            "Brief: Skyfall just says \u201cDone\u201d unless you asked a question.",
+                            [("brief", "Brief"), ("detailed", "Say what was done")]),
             self._row("Read results aloud", "Skyfall says what it did, or asks its question, in a natural voice. "
                       "Pressing the talk key stops it.", switch),
             self._row("Voice", "Runs on your PC. The first use downloads it (120 MB).", self._wrap(preview, voice)),

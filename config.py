@@ -67,6 +67,9 @@ class SkyfallConfig:
     AUDIO_MIN_MS: int = 250
     # Microphone name as Windows lists it ("" = the Windows default input device).
     AUDIO_INPUT_DEVICE: str = ""
+    # What Skyfall says when it finishes: "brief" = "Done." unless you asked a question,
+    # "detailed" = a sentence about what it did.
+    REPLY_STYLE: str = "brief"
     # Speaking: read results aloud with a local Kokoro voice.
     SPEAK_RESULTS: bool = True
     TTS_VOICE: str = "af_heart"
@@ -183,6 +186,7 @@ class SkyfallConfig:
         need(self.KEEP_SESSIONS >= 1, "KEEP_SESSIONS must be >= 1")
         need(self.STT_ENGINE in ("parakeet", "parakeet-int8", "whisper"),
              "STT_ENGINE must be parakeet, parakeet-int8 or whisper")
+        need(self.REPLY_STYLE in ("brief", "detailed"), "REPLY_STYLE must be brief or detailed")
         need(0.5 <= self.TTS_SPEED <= 2.0, "TTS_SPEED must be between 0.5 and 2.0")
         need(self.AUDIO_DUCK_MODE in ("auto", "mute", "lower", "off"),
              "AUDIO_DUCK_MODE must be auto, mute, lower or off")
