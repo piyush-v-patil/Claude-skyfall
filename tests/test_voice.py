@@ -14,6 +14,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import audio_duck as ad
+import voice_input
 from config import SkyfallConfig
 from settings_window import describe_mic_test
 from voice_input import VoiceCommandListener, is_hallucination, normalise_level, vocabulary_prompt
@@ -170,4 +171,42 @@ def test_recording_continues_briefly_after_release(monkeypatch: pytest.MonkeyPat
     assert commands == ["open notepad"]
     assert [e for e, _ in events] == ["start", "stop"]
     assert events[1][1] - released >= 0.19
+    listener.stop()
+
+
+def test_live_captions_while_talking(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(voice_input, "CAPTION_EVERY_S", 0.05)
+    cfg = dataclasses.replace(SkyfallConfig(), ECHO_CANCEL=False, AUDIO_DUCK_MODE="off", AUDIO_POSTROLL_MS=0)
+    captions: list[str] = []
+    listener = VoiceCommandListener(cfg, speculative_capture=lambda: None, on_command=lambda *_: None,
+                                    on_state=lambda *_: None, on_level=lambda _v: None, on_caption=captions.append)
+    said = iter(["open", "open note", "open notepad", "open notepad"])
+    partial_calls: list[bool] = []
+
+    def fake_transcribe(audio: np.ndarray, partial: bool = False) -> str:
+        partial_calls.append(partial)
+        return next(said, "open notepad")
+
+    monkeypatch.setattr(listener.transcriber, "transcribe", fake_transcribe)
+    monkeypatch.setattr(listener.recorder, "_stream", object())
+    monkeypatch.setattr(listener.recorder, "snapshot", lambda: np.full(16000, 0.1, np.float32))
+    monkeypatch.setattr(listener.recorder, "start", lambda: None)
+    listener.on_press()
+    time.sleep(0.5)
+    listener._active = False                      # released: the loop stops
+    time.sleep(0.15)
+    assert captions[:3] == ["open", "open note", "open notepad"]
+    assert len(captions) == len(set(captions))   # an unchanged caption isn't re-sent
+    assert all(partial_calls)
+    count = len(captions)
+    time.sleep(0.2)
+    assert len(captions) == count                 # nothing after release
+    listener.stop()
+
+
+def test_captions_off_in_settings() -> None:
+    cfg = dataclasses.replace(SkyfallConfig(), ECHO_CANCEL=False, AUDIO_DUCK_MODE="off", LIVE_CAPTIONS=False)
+    listener = VoiceCommandListener(cfg, speculative_capture=lambda: None, on_command=lambda *_: None,
+                                    on_state=lambda *_: None, on_level=lambda _v: None, on_caption=print)
+    assert listener._on_caption is None
     listener.stop()

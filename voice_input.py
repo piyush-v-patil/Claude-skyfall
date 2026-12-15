@@ -119,6 +119,8 @@ def _resolve_input_device(name: str) -> int | None:
     return None
 
 
+CAPTION_EVERY_S = 0.45        # live captions: how often to re-read what has been said so far
+CAPTION_WINDOW_S = 15.0       # ...and only the last this-many seconds of it
 SWITCH_SILENCE_FLOOR = 4e-5   # about -88 dBFS: below any real mic's noise, above digital mute
 SWITCH_ARMED_S = 0.4          # this much digital silence first (a muted mic), so open mics never trigger
 SWITCH_RELEASE_S = 0.35       # silence this long after talking = the switch was released
@@ -240,6 +242,11 @@ class AudioRecorder:
             self._n = len(pre)
             self.overflows = 0
             self._recording = True
+
+    def snapshot(self) -> np.ndarray:
+        """The audio recorded so far, without stopping (live captions)."""
+        with self._lock:
+            return self._buf[:self._n].copy() if self._recording else np.zeros(0, dtype=np.float32)
 
     def stop(self) -> np.ndarray:
         with self._lock:
@@ -370,12 +377,15 @@ class Transcriber:
             return "en"
         return self.cfg.WHISPER_LANGUAGE or None
 
-    def transcribe(self, audio: np.ndarray) -> str:
+    def transcribe(self, audio: np.ndarray, partial: bool = False) -> str:
+        """Speech to text. ``partial``: a quick live-caption pass on audio still being recorded."""
+        if partial and (not self.ready.is_set() or (self._model is None and self._parakeet is None)):
+            return ""
         if not self.ready.wait(timeout=60) or (self._model is None and self._parakeet is None):
             raise RuntimeError(f"speech model not available: {self.error}")
         audio = normalise_level(audio)
         if self._parakeet is not None:
-            return self._transcribe_parakeet(audio)
+            return self._transcribe_parakeet(audio, partial)
         prompt = vocabulary_prompt(self.cfg.SPEECH_VOCAB)
         with self._gpu_lock:
             self.restore_gpu()      # no-op unless game mode moved it off the GPU
@@ -383,7 +393,7 @@ class Transcriber:
             segments, _info = self._model.transcribe(
                 audio, beam_size=self.cfg.WHISPER_BEAM_SIZE, best_of=1, language=self._language(name),
                 initial_prompt=prompt or None,
-                vad_filter=self.cfg.WHISPER_VAD,
+                vad_filter=self.cfg.WHISPER_VAD and not partial,
                 # Gentle: on short commands a strict VAD trims soft word starts and endings.
                 vad_parameters={"threshold": 0.35, "min_silence_duration_ms": 1000, "speech_pad_ms": 400},
                 condition_on_previous_text=False, without_timestamps=True, temperature=0.0)
@@ -393,8 +403,8 @@ class Transcriber:
         text = " ".join(kept).strip()
         return "" if is_hallucination(text) else text
 
-    def _transcribe_parakeet(self, audio: np.ndarray) -> str:
-        if self.cfg.WHISPER_VAD and not has_speech(audio):
+    def _transcribe_parakeet(self, audio: np.ndarray, partial: bool = False) -> str:
+        if self.cfg.WHISPER_VAD and not partial and not has_speech(audio):
             return ""               # only music or noise: don't let it turn into words
         with self._gpu_lock:
             parts = [str(self._parakeet.recognize(chunk, sample_rate=self.cfg.AUDIO_SAMPLE_RATE)).strip()
@@ -428,8 +438,11 @@ class VoiceCommandListener:
         on_command: Callable[[str, Future, dict], None],
         on_state: Callable[[str, dict], None],
         on_level: Callable[[float], None],
+        on_caption: Callable[[str], None] | None = None,
     ) -> None:
         self.cfg = cfg
+        self._on_caption = on_caption if cfg.LIVE_CAPTIONS else None
+        self._caption_gen = 0
         self.echo: EchoCanceller | None = None
         if cfg.ECHO_CANCEL:
             echo = EchoCanceller(cfg.AUDIO_SAMPLE_RATE)
@@ -504,6 +517,10 @@ class VoiceCommandListener:
         self.recorder.start()
         # t = 0 ms: grab the screen + UIA tree while the user is still talking.
         self._spec_future = self._pool.submit(self._capture)
+        if self._on_caption is not None:
+            self._caption_gen += 1
+            threading.Thread(target=self._caption_loop, args=(self._caption_gen,), name="live-captions",
+                             daemon=True).start()
         self._on_state("listening", {})
 
     def on_release(self, postroll: bool = True) -> None:
@@ -521,6 +538,24 @@ class VoiceCommandListener:
         self._on_state("transcribing", {})
         self._postroll = True       # a new press waits until this recording is closed
         self._pool.submit(self._finish, spec, held_ms, postroll)
+
+    def _caption_loop(self, gen: int) -> None:
+        """Live captions: re-transcribe what has been said so far, about twice a second, while held."""
+        shown = ""
+        while self._active and gen == self._caption_gen:
+            time.sleep(CAPTION_EVERY_S)
+            audio = self.recorder.snapshot()
+            if audio.size < self.cfg.AUDIO_SAMPLE_RATE * 0.6 or not (self._active and gen == self._caption_gen):
+                continue
+            audio = audio[-int(CAPTION_WINDOW_S * self.cfg.AUDIO_SAMPLE_RATE):]   # cost stays bounded
+            try:
+                text = self.transcriber.transcribe(audio, partial=True)
+            except Exception as exc:  # noqa: BLE001 - captions are a nicety: never break listening
+                log.debug("live caption failed: %s", exc)
+                return
+            if text and text != shown and self._active and gen == self._caption_gen:
+                shown = text
+                self._on_caption(text)
 
     def _stop_after_postroll(self, postroll: bool = True) -> np.ndarray:
         try:

@@ -76,6 +76,8 @@ class SkyfallConfig:
     SPEAK_RESULTS: bool = True
     TTS_VOICE: str = "af_heart"
     TTS_SPEED: float = 1.05
+    # Show your words in the capsule while you talk (re-transcribes as you speak; costs some CPU).
+    LIVE_CAPTIONS: bool = True
     # Echo cancellation: subtract what the PC is playing (speaker loopback) from the microphone.
     ECHO_CANCEL: bool = True
     # While the talk key is held: "auto" mutes the speakers only if echo cancellation isn't

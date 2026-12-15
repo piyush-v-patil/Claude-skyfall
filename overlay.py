@@ -170,6 +170,7 @@ class OverlayWindow(QWidget):
         self.level = 0.0
         self.phase = 0.0
         self.suppressed = False   # game mode: no resting handle over a full-screen game
+        self.caption = ""         # live caption while you talk
         self._particles = _make_particles(28)
         self.edges: EdgeGlow | None = EdgeGlow() if self.style == "edge" else None
         self.hover = False
@@ -288,10 +289,13 @@ class OverlayWindow(QWidget):
         if st == "command":
             return 540.0, 44.0
         if st in ("listening", "transcribing"):
+            cap = self._text_w(self.caption, 10, QFont.Weight.Normal) if self.caption else 0.0
             if self.style == "island":
-                return 300.0, float(PILL_H)
+                return max(300.0, min(TOAST_MAX_W, 34 + cap + 12 + BARS_COMPACT_W + 18 + 8)), float(PILL_H)
             if self.style == "swarm":
-                return 260.0, float(PILL_H)
+                return max(260.0, min(TOAST_MAX_W, cap + 40)), float(PILL_H)
+            if self.caption:
+                return max(180.0, min(TOAST_MAX_W, 18 + BARS_COMPACT_W + 12 + cap + 24)), float(PILL_H)
             return 128.0, float(PILL_H)
         if st == "confirm":
             return 440.0, 124.0
@@ -390,6 +394,8 @@ class OverlayWindow(QWidget):
     def set_state(self, state: str, info: dict[str, Any]) -> None:
         self._hide_timer.stop()
         prev = self.state
+        if state not in ("listening", "transcribing") or (state == "listening" and prev != "listening"):
+            self.caption = ""
         self.state = state
         if self.edges is not None:
             if state in ("listening", "transcribing") or state in BUSY_STATES:
@@ -676,6 +682,15 @@ class OverlayWindow(QWidget):
         st = self.state
         if self.style == "swarm" and st in ("listening", "transcribing"):
             self._paint_swarm(p, r, "cloud")         # no capsule: the swarm is the listener
+            if self.caption:
+                # A soft dark backing keeps the words readable over the particles and any wallpaper.
+                fm = QFontMetricsF(_font(10))
+                tw = min(fm.horizontalAdvance(self.caption), r.width() - 24) + 28
+                back = QRectF(r.center().x() - tw / 2, r.center().y() + 8 - 14, tw, 28)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(10, 10, 14, 150))
+                p.drawRoundedRect(back, 14, 14)
+                self._paint_caption(p, back.adjusted(14, 0, -14, 0), self.caption, center=True)
             p.end()
             return
         self._paint_body(p, r, radius)
@@ -688,11 +703,14 @@ class OverlayWindow(QWidget):
         elif st in ("listening", "transcribing"):
             if self.style == "island":
                 self._paint_dot(p, QPointF(r.left() + 20, r.center().y()), self.accent, pulse=False)
-                p.setFont(_font(9.5, QFont.Weight.Medium))
-                p.setPen(TEXT)
-                p.drawText(QRectF(r.left() + 34, r.top(), 120, PILL_H), Qt.AlignmentFlag.AlignVCenter,
-                           "Listening" if st == "listening" else "Got it")
+                label = self.caption or ("Listening" if st == "listening" else "Got it")
+                text_w = r.width() - 34 - 18 - BARS_COMPACT_W - 12
+                self._paint_caption(p, QRectF(r.left() + 34, r.top(), text_w, PILL_H), label, bold=not self.caption)
                 self._paint_bars(p, r, right=r.right() - 18, color=self.accent, max_h=16.0)
+            elif self.caption:
+                self._paint_bars(p, r, right=r.left() + 18 + BARS_COMPACT_W, max_h=18.0)
+                self._paint_caption(p, QRectF(r.left() + 18 + BARS_COMPACT_W + 12, r.top(),
+                                              r.width() - (18 + BARS_COMPACT_W + 12) - 20, PILL_H), self.caption)
             else:
                 self._paint_bars(p, r)
         elif st == "command":
@@ -753,6 +771,22 @@ class OverlayWindow(QWidget):
         for i, v in enumerate(self.bars):
             h = max(bar_w, v * max_h)
             p.drawRoundedRect(QRectF(x0 + i * (bar_w + gap), mid - h / 2, bar_w, h), bar_w / 2, bar_w / 2)
+
+    def _paint_caption(self, p: QPainter, box: QRectF, text: str, bold: bool = False, center: bool = False,
+                       color: QColor | None = None) -> None:
+        """One line of live caption; when it's too long, the newest words stay in view."""
+        font = _font(9.5 if bold else 10, QFont.Weight.Medium if bold else QFont.Weight.Normal)
+        p.setFont(font)
+        p.setPen(color or TEXT)
+        shown = QFontMetricsF(font).elidedText(text, Qt.TextElideMode.ElideLeft, max(10.0, box.width()))
+        align = Qt.AlignmentFlag.AlignCenter if center else Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
+        p.drawText(box, align, shown)
+
+    def set_caption(self, text: str) -> None:
+        if self.state in ("listening", "transcribing"):
+            self.caption = text.strip()
+            self._relayout()
+            self.update()
 
     def _paint_spinner(self, p: QPainter, c: QPointF) -> None:
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -1027,6 +1061,7 @@ class OverlayWindow(QWidget):
 
 
 STYLES = ("refined", "glow", "edge", "island", "swarm")
+BARS_COMPACT_W = N_BARS * 2.5 + (N_BARS - 1) * 2.6      # the waveform beside a live caption
 GLOW_STOPS = ((0.0, "#FF5C8A"), (0.2, "#FF8A4C"), (0.4, "#FFD36B"), (0.6, "#4CD9FF"), (0.8, "#7A5CFF"),
               (1.0, "#FF5C8A"))
 SWARM_COLORS = ("#FF8A4C", "#FF5C8A", "#FFD36B", "#4CD9FF", "#7A5CFF", "#FFFFFF")
@@ -1161,6 +1196,7 @@ class OverlayController(QObject):
     _sig_plan = Signal(list)
     _sig_step = Signal(int, str)
     _sig_level = Signal(float)
+    _sig_caption = Signal(str)
     _sig_confirm = Signal(str, str)
     _sig_command_bar = Signal(int)
     _sig_call = Signal(object)          # run a callable on the UI thread
@@ -1188,6 +1224,7 @@ class OverlayController(QObject):
         self._sig_plan.connect(self.window.set_plan)
         self._sig_step.connect(self.window.set_step)
         self._sig_level.connect(self.window.push_level)
+        self._sig_caption.connect(self.window.set_caption)
         self._sig_confirm.connect(self.window.show_confirm)
         self._sig_command_bar.connect(self.window.open_command_bar)
         self.window.command_submitted.connect(self._submitted)
@@ -1274,6 +1311,10 @@ class OverlayController(QObject):
 
     def step(self, index: int, status: str) -> None:
         self._sig_step.emit(index, status)
+
+    def caption(self, text: str) -> None:
+        """Live caption while the user talks (safe from any thread)."""
+        self._sig_caption.emit(text)
 
     def level(self, value: float) -> None:
         self._sig_level.emit(float(value))

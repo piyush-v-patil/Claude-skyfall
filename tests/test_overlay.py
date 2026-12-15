@@ -128,3 +128,25 @@ def test_island_sits_at_the_top_and_edge_glow_follows_the_state() -> None:
     assert not edge.edges.visible                          # the glow is for listening and working only
     edge.close()
     assert ov.OverlayWindow("#FF8A4C", "bottom_center", 4.0, style="nonsense").style == "refined"
+
+
+@pytest.mark.parametrize("style", ov.STYLES)
+def test_live_caption_widens_the_capsule_and_clears(style: str) -> None:
+    _app = QApplication.instance() or QApplication([])
+    w = ov.OverlayWindow("#FF8A4C", "bottom_center", 4.0, idle_handle=False, style=style)
+    w.show()
+    w.set_state("listening", {})
+    plain_w = w._desired_size()[0]
+    w.set_caption("open spotify and play some focus music")
+    assert w.caption and w._desired_size()[0] >= plain_w
+    w._tick()
+    assert not w.grab().isNull()
+    w.set_caption("x " * 300)                                  # very long: capped, newest words kept
+    assert w._desired_size()[0] <= ov.TOAST_MAX_W
+    w.set_state("transcribing", {})
+    assert w.caption                                           # stays until the final text arrives
+    w.set_state("thinking", {})
+    assert w.caption == ""
+    w.set_caption("late caption")                              # ignored outside listening
+    assert w.caption == ""
+    w.close()
