@@ -53,7 +53,6 @@ from PySide6.QtGui import (
     QFontMetricsF,
     QGuiApplication,
     QIcon,
-    QImage,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -66,7 +65,6 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QLineEdit, QMenu, QPushButton, QSystemTrayIcon, QWidget
 
-import glass
 import os_control as osc
 
 CANVAS_W = 620
@@ -85,8 +83,6 @@ BODY = QColor(14, 14, 17, 238)
 HAIRLINE = QColor(255, 255, 255, 24)
 TEXT = QColor(240, 240, 243)
 TEXT_DIM = QColor(138, 138, 150)
-GLASS_TINT_TOP = QColor(20, 20, 26, 160)       # over the blur: smoky, readable over white pages
-GLASS_TINT_BOTTOM = QColor(10, 10, 14, 196)
 GREEN = QColor("#34D399")
 RED = QColor("#F87171")
 AMBER = QColor("#FBBF24")
@@ -144,10 +140,8 @@ class OverlayWindow(QWidget):
     confirm_resolved = Signal(bool)
 
     def __init__(self, accent: str, position: str, autohide_s: float,
-                 idle_handle: bool = True, hint: str = "", glass_effect: bool = False) -> None:
+                 idle_handle: bool = True, hint: str = "") -> None:
         super().__init__(None)
-        self.glass = glass_effect       # frosted (DWM blur) body; the caller checks Windows supports it
-        self._blur_on = False
         self.position = position
         self.autohide_ms = int(autohide_s * 1000)
         self.accent = QColor(accent)
@@ -368,29 +362,11 @@ class OverlayWindow(QWidget):
 
     def _update_mask(self) -> None:
         r = self._pill_rect()
-        body = not (self.state == "idle" and not self.hover)
+        # Idle: a generous hover target around the slim handle; otherwise the capsule plus its shadow.
+        r = r.adjusted(-14, -12, 14, 12) if self.state == "idle" else r.adjusted(-6, -4, 6, 10)
         path = QPainterPath()
-        if self.glass and body:
-            # The blur fills the window region, so the region is exactly the capsule.
-            radius = r.height() / 2 if r.height() <= PILL_H + 4.5 else CARD_RADIUS
-            path.addRoundedRect(r, radius, radius)
-        else:
-            # Idle: a generous hover target around the slim handle; otherwise the capsule plus its shadow.
-            r = r.adjusted(-14, -12, 14, 12) if self.state == "idle" else r.adjusted(-6, -4, 6, 10)
-            path.addRoundedRect(r, 24, 24)
+        path.addRoundedRect(r, 24, 24)
         self.setMask(QRegion(path.toFillPolygon().toPolygon()))
-        self._sync_blur(body)
-
-    def _sync_blur(self, body: bool) -> None:
-        want = self.glass and body and self.isVisible()
-        if want == self._blur_on:
-            return
-        ok = glass.set_blur(self.hwnd, want)
-        self._blur_on = want and ok
-        if want and not ok:
-            self.glass = False          # Windows refused: fall back to the solid look for good
-            self._update_mask()
-            self.update()
 
     # ---------------------------------------------------------------- state
     def set_state(self, state: str, info: dict[str, Any]) -> None:
@@ -398,7 +374,6 @@ class OverlayWindow(QWidget):
         prev = self.state
         self.state = state
         if state == "idle":
-            self._sync_blur(False)       # the blur doesn't fade with the window: drop it first
             self.input.hide()
             self._hide_confirm()
             self.headline = self.subline = ""
@@ -695,9 +670,6 @@ class OverlayWindow(QWidget):
         p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
 
     def _paint_body(self, p: QPainter, r: QRectF, radius: float) -> None:
-        if self.glass:
-            self._paint_glass(p, r, radius)
-            return
         # Soft, wide shadow: stacked translucent rounded rects, offset down.
         p.setPen(Qt.PenStyle.NoPen)
         for i in range(10, 0, -1):
@@ -714,43 +686,6 @@ class OverlayWindow(QWidget):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(hl))
         p.drawRoundedRect(r.adjusted(1, 1, -1, -1), radius - 1, radius - 1)
-
-    def _paint_glass(self, p: QPainter, r: QRectF, radius: float) -> None:
-        """Frosted acrylic: a smoky tint over the blur, a soft light falloff, fine grain and a glass edge."""
-        shape = QPainterPath()
-        shape.addRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
-        p.setPen(Qt.PenStyle.NoPen)
-        # Tint: darker at the bottom so white text stays readable over any wallpaper.
-        tint = QLinearGradient(r.topLeft(), r.bottomLeft())
-        tint.setColorAt(0.0, GLASS_TINT_TOP)
-        tint.setColorAt(1.0, GLASS_TINT_BOTTOM)
-        p.setBrush(QBrush(tint))
-        p.drawPath(shape)
-        # Light catching the upper-left of the pane.
-        sheen = QRadialGradient(QPointF(r.left() + r.width() * 0.25, r.top() - r.height() * 0.6),
-                                max(r.width(), r.height()) * 0.9)
-        sheen.setColorAt(0.0, QColor(255, 255, 255, 26))
-        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-        p.setBrush(QBrush(sheen))
-        p.drawPath(shape)
-        # Grain: what makes blur read as frosted glass rather than out-of-focus.
-        p.save()
-        p.setClipPath(shape)
-        p.setOpacity(0.55)
-        p.drawTiledPixmap(r.toAlignedRect(), _noise_tile())
-        p.restore()
-        # Edge: a bright rim on top, fading round the sides, and a faint dark line at the bottom.
-        rim = QLinearGradient(r.topLeft(), r.bottomLeft())
-        rim.setColorAt(0.0, QColor(255, 255, 255, 90))
-        rim.setColorAt(0.5, QColor(255, 255, 255, 28))
-        rim.setColorAt(1.0, QColor(255, 255, 255, 18))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QBrush(rim), 1.0))
-        p.drawPath(shape)
-        inner = QPainterPath()
-        inner.addRoundedRect(r.adjusted(1.5, 1.5, -1.5, -1.5), radius - 1, radius - 1)
-        p.setPen(QPen(QColor(0, 0, 0, 40), 1.0))
-        p.drawPath(inner)
 
     def _paint_bars(self, p: QPainter, r: QRectF) -> None:
         bar_w, gap, max_h = 3.0, 3.6, 22.0
@@ -852,38 +787,27 @@ class OverlayWindow(QWidget):
         scroll = self._scroll
         if self.state in BUSY_STATES:
             scroll = max(0.0, full_h - visible.height())   # streaming text: keep the newest line in view
-        area = visible.adjusted(-2, -1, 2, 1)
-        fade_bottom = self._is_toast() and full_h - scroll > visible.height() + 1
-        fade_top = self._is_toast() and scroll > 0.5
-        if not (fade_bottom or fade_top):
-            p.save()
-            p.setClipRect(area)
-            layout.draw(p, QPointF(visible.left(), visible.top() - scroll))
-            p.restore()
-            return
-        # Clipped edges fade out so it reads as "scroll for more". The text itself is faded (drawn on a
-        # layer, then masked) rather than painted over, so it works on glass as well as on solid.
-        dpr = self.devicePixelRatioF()
-        img = QImage(int(area.width() * dpr) + 1, int(area.height() * dpr) + 1,
-                     QImage.Format.Format_ARGB32_Premultiplied)
-        img.setDevicePixelRatio(dpr)
-        img.fill(Qt.GlobalColor.transparent)
-        q = QPainter(img)
-        q.setRenderHints(p.renderHints())
-        q.setFont(p.font())
-        q.setPen(p.pen())
-        layout.draw(q, QPointF(visible.left() - area.left(), visible.top() - area.top() - scroll))
-        q.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
-        h = area.height()
-        solid, clear = QColor(0, 0, 0, 255), QColor(0, 0, 0, 0)
-        mask = QLinearGradient(QPointF(0, 0), QPointF(0, h))
-        mask.setColorAt(0.0, clear if fade_top else solid)
-        mask.setColorAt(min(0.45, 17 / h) if fade_top else 0.0, solid)
-        mask.setColorAt(max(0.55, 1 - 19 / h) if fade_bottom else 1.0, solid)
-        mask.setColorAt(1.0, clear if fade_bottom else solid)
-        q.fillRect(QRectF(0, 0, area.width(), h), QBrush(mask))
-        q.end()
-        p.drawImage(area.topLeft(), img)
+        p.save()
+        p.setClipRect(visible.adjusted(-2, -1, 2, 1))
+        layout.draw(p, QPointF(visible.left(), visible.top() - scroll))
+        p.restore()
+        if self._is_toast():
+            # Fade the clipped edges so it reads as "scroll for more".
+            body = QColor(BODY)
+            clear = QColor(BODY.red(), BODY.green(), BODY.blue(), 0)
+            p.setPen(Qt.PenStyle.NoPen)
+            if full_h - scroll > visible.height() + 1:
+                fade = QLinearGradient(QPointF(0, visible.bottom() - 18), QPointF(0, visible.bottom() + 1))
+                fade.setColorAt(0.0, clear)
+                fade.setColorAt(1.0, body)
+                p.setBrush(QBrush(fade))
+                p.drawRect(QRectF(visible.left() - 2, visible.bottom() - 18, visible.width() + 4, 19))
+            if scroll > 0.5:
+                fade = QLinearGradient(QPointF(0, visible.top() - 1), QPointF(0, visible.top() + 16))
+                fade.setColorAt(0.0, body)
+                fade.setColorAt(1.0, clear)
+                p.setBrush(QBrush(fade))
+                p.drawRect(QRectF(visible.left() - 2, visible.top() - 1, visible.width() + 4, 17))
 
     def _paint_chip(self, p: QPainter, r: QRectF, text: str) -> float:
         p.setFont(_font(7.5, QFont.Weight.DemiBold))
@@ -962,25 +886,6 @@ class OverlayWindow(QWidget):
             p.drawEllipse(c, 2.2, 2.2)
 
 
-_NOISE: QPixmap | None = None
-
-
-def _noise_tile() -> QPixmap:
-    """A 128 px tile of soft monochrome grain (made once)."""
-    global _NOISE
-    if _NOISE is None:
-        import numpy as np  # noqa: PLC0415
-
-        rng = np.random.default_rng(7)
-        size = 128
-        v = rng.integers(0, 256, (size, size), dtype=np.uint8)
-        a = (rng.random((size, size)) * 18).astype(np.uint8)            # very faint
-        rgba = np.dstack([v, v, v, a]).copy()
-        img = QImage(rgba.data, size, size, size * 4, QImage.Format.Format_RGBA8888).copy()
-        _NOISE = QPixmap.fromImage(img)
-    return _NOISE
-
-
 def make_tray_icon_pixmap(size: int = 64) -> QPixmap:
     pix = QPixmap(size, size)
     pix.fill(Qt.GlobalColor.transparent)
@@ -1018,13 +923,12 @@ class OverlayController(QObject):
                  confirm_flag: threading.Event | None = None,
                  idle_handle: bool = True, hint: str = "",
                  on_settings: Callable[[], None] | None = None,
-                 on_update: Callable[[], None] | None = None, glass_effect: bool = False) -> None:
+                 on_update: Callable[[], None] | None = None) -> None:
         super().__init__()
         self.on_result: Callable[[str, str], None] | None = None   # e.g. read the result aloud
         self.on_confirm_needed: Callable[[str, str], None] | None = None
         self._sig_call.connect(lambda fn: fn())
-        self.window = OverlayWindow(accent, position, autohide_s, idle_handle=idle_handle, hint=hint,
-                                    glass_effect=glass_effect)
+        self.window = OverlayWindow(accent, position, autohide_s, idle_handle=idle_handle, hint=hint)
         self._on_command = on_command
         self._confirm_event: threading.Event | None = None
         self._confirm_result = False

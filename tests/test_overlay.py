@@ -15,7 +15,6 @@ from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QGuiApplication, QMouseEvent
 from PySide6.QtWidgets import QApplication
 
-import glass
 import overlay as ov
 
 LONG = " ".join(["Pune is 24 degrees and sunny with a light breeze from the west."] * 4)
@@ -98,27 +97,3 @@ def test_game_mode_hides_and_restores_the_handle(window: ov.OverlayWindow) -> No
     assert not window.isVisible()
     window.set_suppressed(False)
     assert window.isVisible()
-
-
-def test_glass_region_is_the_capsule_and_falls_back_when_windows_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
-    _app = QApplication.instance() or QApplication([])
-    calls: list[bool] = []
-    monkeypatch.setattr(glass, "set_blur", lambda _hwnd, on, tint=None: calls.append(on) or True)
-    w = ov.OverlayWindow("#FF8A4C", "bottom_center", 4.0, idle_handle=False, glass_effect=True)
-    w.show()
-    w.set_state("done", {"message": "Done."})
-    _app.processEvents()
-    assert calls and calls[-1] is True
-    r = w._pill_rect().toAlignedRect()
-    region = w.mask().boundingRect()
-    assert abs(region.width() - r.width()) <= 2 and abs(region.height() - r.height()) <= 2   # no shadow margin
-    w.set_state("idle", {})
-    assert calls[-1] is False                                  # no blur behind the resting state
-    w.close()
-
-    monkeypatch.setattr(glass, "set_blur", lambda _hwnd, on, tint=None: False)
-    w2 = ov.OverlayWindow("#FF8A4C", "bottom_center", 4.0, idle_handle=False, glass_effect=True)
-    w2.show()
-    w2.set_state("done", {"message": "Done."})
-    assert w2.glass is False                                   # solid look instead
-    w2.close()

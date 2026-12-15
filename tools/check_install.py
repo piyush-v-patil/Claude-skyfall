@@ -42,7 +42,7 @@ PACKAGES: list[tuple[str, str, bool]] = [
 ]
 
 PROJECT_MODULES = ["config", "telemetry", "os_control", "perception", "voice_input", "agent", "overlay",
-                   "user_settings", "settings_window", "audio_duck", "glass",
+                   "user_settings", "settings_window", "audio_duck",
                    "echo_cancel", "updater", "speech_output"]
 
 

@@ -81,9 +81,6 @@ arguments on to `main.py`.
 
 <p align="center"><img alt="Settings window" src="docs/settings.png" width="420"></p>
 
-<p align="center"><img alt="Glass effect preview: the capsule and Settings over a busy desktop" src="docs/glass_preview.png" width="760"><br>
-<sub>Glass effect preview. The blur is simulated here; on Windows the compositor draws it live.</sub></p>
-
 | Setting | What it does |
 |---|---|
 | Claude account | Shows whether Skyfall is connected and lets you sign in again or switch to an API key. |
@@ -103,7 +100,6 @@ arguments on to `main.py`.
 | Voice, Speed | Seven English voices (US and British) and four speeds. **Preview** plays a sample. These apply immediately. |
 | GPU acceleration | Use the NVIDIA GPU for vision and speech. Shows which GPU is active, or that Skyfall fell back to the CPU. |
 | Game mode | While a full-screen game or video is in front, the resting handle is hidden, and after 20 seconds the speech model moves from GPU memory to system memory. Hotkeys keep working; the model returns while you speak. |
-| Glass effect | Frosted acrylic capsule and Settings window: the desktop behind shows through, blurred, under a smoky tint that keeps text readable on white pages. Needs Windows' **Transparency effects** on (Settings > Personalization > Colors); the capsule needs Windows 10 1803+, the Settings window Windows 11 22H2+. Otherwise Skyfall keeps its solid look. |
 | Position, Resting handle | Where the capsule appears, and the slim handle that waits at the screen edge (hover for the hotkeys, click to type). |
 | Steps / Time per task | Limits for a single task. |
 | Start with Windows | Launch Skyfall in the background when you sign in to Windows. |

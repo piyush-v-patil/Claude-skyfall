@@ -144,7 +144,6 @@ class SkyfallConfig:
     OVERLAY_POSITION: str = "bottom_center"
     OVERLAY_ACCENT: str = "#FF8A4C"
     OVERLAY_AUTOHIDE_SEC: float = 4.0
-    GLASS_EFFECT: bool = True             # frosted acrylic capsule and Settings (if Windows allows)
     OVERLAY_IDLE_HANDLE: bool = True      # slim resting handle at the screen edge while idle
 
     # -------------------------------------------------------------- logging
