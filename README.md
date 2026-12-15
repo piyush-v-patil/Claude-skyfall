@@ -19,6 +19,21 @@ returned action batch with exact, DPI-correct clicks.
 
 ## Install (Windows 10 2004+ / Windows 11)
 
+**One line:** open PowerShell (Start menu, type *PowerShell*, then Enter) and paste:
+
+```powershell
+irm https://raw.githubusercontent.com/piyush-v-patil/claude-skyfall/main/get.ps1 | iex
+```
+
+This downloads Skyfall to `%LOCALAPPDATA%\Programs\Claude-Skyfall` and runs the installer described below.
+Run the same line again later to update; your `.venv` and logs are kept. To pass installer options, use this form:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/piyush-v-patil/claude-skyfall/main/get.ps1))) -Cpu -Yes
+```
+
+**Or download it:**
+
 <p align="center">
   <a href="https://github.com/piyush-v-patil/claude-skyfall/archive/refs/heads/main.zip">
     <img alt="Download Claude-Skyfall for Windows" src="https://img.shields.io/badge/Download%20for%20Windows-Claude--Skyfall-FF8A4C?style=for-the-badge&logo=windows&logoColor=white&labelColor=1E2030">
@@ -54,8 +69,8 @@ install.bat -DryRun       # show every step without changing anything
 install.bat -Uninstall    # remove .venv and the shortcuts (your logs stay)
 ```
 
-> The repository is private, so the download button works only while you are signed in to GitHub with
-> access to it. The same applies to `git clone`.
+> The one-line install needs the repository to be public. While it is private, use the download button while
+> signed in to GitHub.
 
 <details>
 <summary>Manual install</summary>
