@@ -46,8 +46,12 @@ if (Test-Path (Join-Path $skyHome '.git')) {
     # Pin the exact commit, so the tray's "Check for updates" knows what is installed.
     $skySha = $null
     try {
-        $skySha = (Invoke-RestMethod -UseBasicParsing -Headers @{ Accept = 'application/vnd.github.sha' } `
-            -Uri "https://api.github.com/repos/$skyRepo/commits/$skyBranch").ToString().Trim()
+        $skyApi = @{
+            Uri             = "https://api.github.com/repos/$skyRepo/commits/$skyBranch"
+            Headers         = @{ Accept = 'application/vnd.github.sha' }
+            UseBasicParsing = $true
+        }
+        $skySha = (Invoke-RestMethod @skyApi).ToString().Trim()
         if ($skySha -notmatch '^[0-9a-f]{40}$') { $skySha = $null }
     } catch { $skySha = $null }
     if ($skySha) { $skyZipUrl = "https://github.com/$skyRepo/archive/$skySha.zip" }
