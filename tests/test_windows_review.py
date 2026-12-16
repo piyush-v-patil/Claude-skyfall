@@ -38,7 +38,10 @@ def qapp() -> QApplication:
 def test_streamed_intent_never_resizes_or_sways_the_bar(qapp: QApplication) -> None:
     bar = sb.SubtitleBar()
     bar.screen_rect = SCREEN
-    words = ["Opening", "Spotify", "and", "searching", "for", "your", "focus", "playlist", "so", "it", "can", "start", "playing", "now"]
+    words = [
+        "Opening", "Spotify", "and", "searching", "for", "your", "focus", "playlist", "so", "it", "can", "start",
+        "playing", "now",
+    ]
     bar.show_intent(words[0])
     size, pos = bar.size(), bar.pos()
     boxes = []
@@ -79,7 +82,10 @@ def test_shadow_cache_is_not_flooded(qapp: QApplication, monkeypatch: pytest.Mon
     bar = sb.SubtitleBar()
     bar.screen_rect = SCREEN
     text = ""
-    for w in ["Opening", "Spotify", "and", "searching", "for", "your", "focus", "playlist", "so", "it", "can", "start", "playing", "now", "while", "I", "check", "the", "volume"]:
+    for w in [
+        "Opening", "Spotify", "and", "searching", "for", "your", "focus", "playlist", "so", "it", "can", "start",
+        "playing", "now", "while", "I", "check", "the", "volume",
+    ]:
         text = f"{text} {w}".strip()
         bar.show_intent(text)
         bar.repaint()
