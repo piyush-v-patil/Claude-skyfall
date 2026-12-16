@@ -13,6 +13,7 @@ The bar never takes focus or clicks and is kept out of screen captures, so Claud
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from typing import Any
@@ -47,6 +48,8 @@ STATUS_H = 18.0              # the status row above the words
 MAX_W = 760.0               # never a full-width banner: at most this, and at most 56% of the screen
 MIN_W = 220.0
 TOP_GAP = 14                # below the top of the work area
+WIDTH_STEP = 40.0           # the bar's width moves in steps, so streamed words don't resize it each time
+GROW_BY = 1.3               # and when it must grow while shown, it grows with room to spare
 BODY = QColor(7, 7, 10, 238)
 TEXT = QColor(242, 242, 245)
 TEXT_DIM = QColor(142, 142, 154)
@@ -189,6 +192,9 @@ class SubtitleBar(QWidget):
         self._stable = 0               # characters of ``text`` that are settled (your words)
         self.top_offset = 0            # extra room when the capsule itself sits at the top
         self.screen_rect: QRect | None = None     # set to pin a work area (tests, previews)
+        self._area: QRect | None = None           # the screen chosen when the bar appeared (kept until it hides)
+        self._box: tuple[float, float] | None = None    # the bar's size while visible: it only ever grows
+        self._box_kind = ""
         self._chunks: list[str] = []
         self._hold = False
         self._intent_raw = ""
@@ -276,11 +282,17 @@ class SubtitleBar(QWidget):
             self._chunks = []
         if not text:
             return
+        if kind != self.kind:
+            self._box = None                       # a new kind of text starts from its own size
         self.kind, self.text, self._stable = kind, text, stable
-        self._place()
         if not self.isVisible():
+            self._area = None                      # pick the screen afresh, then keep it while shown
+            self._box = None
+            self._place()
             self._reveal = 0.0
             self.show()
+        else:
+            self._grow_box()
         if self._reveal < 1.0 and (self._anim.state() != QVariantAnimation.State.Running
                                    or self._anim.endValue() != 1.0):
             self._animate(1.0, 220)
@@ -293,8 +305,12 @@ class SubtitleBar(QWidget):
     def _work_area(self) -> QRect:
         if self.screen_rect is not None:
             return self.screen_rect
-        scr = screen_for_cursor()
-        return scr.availableGeometry() if scr is not None else QRect(0, 0, 1920, 1080)
+        if self._area is None:
+            # Chosen once per appearance: Skyfall moves the pointer across monitors while it works,
+            # and the bar must not hop after it.
+            scr = screen_for_cursor()
+            self._area = scr.availableGeometry() if scr is not None else QRect(0, 0, 1920, 1080)
+        return self._area
 
     def _max_text_w(self) -> float:
         return max(MIN_W, min(MAX_W, self._work_area().width() * 0.56)) - 2 * PAD_X - 18
@@ -334,9 +350,35 @@ class SubtitleBar(QWidget):
     def _max_lines(self) -> int:
         return {"reply": REPLY_LINES, "intent": 1}.get(self.kind, MAX_LINES)
 
-    def _place(self) -> None:
+    def box_size(self) -> tuple[float, float]:
+        """The size the bar is drawn at: the text's size, widths rounded up to WIDTH_STEP, and while
+        visible it never shrinks (so it doesn't sway, and only a few shadow sizes are ever cached)."""
+        self._grow_box()
+        assert self._box is not None
+        return self._box
+
+    def _grow_box(self) -> None:
         w, h = self.content_size()
-        self.resize(int(w + 2 * MARGIN), int(h + 2 * MARGIN))
+        cap = self._max_text_w() + 2 * PAD_X + 18
+        w = min(cap, math.ceil(w / WIDTH_STEP) * WIDTH_STEP)
+        if self._box is not None and self._box_kind == self.kind:
+            if w > self._box[0]:
+                # Grow with headroom, so a line being written word by word settles in a few steps.
+                w = min(cap, math.ceil(max(w, self._box[0] * GROW_BY) / WIDTH_STEP) * WIDTH_STEP)
+            w, h = max(w, self._box[0]), max(h, self._box[1])
+        if (w, h) != self._box:
+            self._box, self._box_kind = (float(round(w)), float(round(h))), self.kind
+            self.update()
+
+    def _full_size(self) -> tuple[int, int]:
+        """The window itself: the largest the bar can get, so it is never resized while shown."""
+        f = font(12.5, QFont.Weight.Medium)
+        h = max(REPLY_LINES, MAX_LINES) * QFontMetricsF(f).height() + 2 * PAD_Y + STATUS_H
+        w = self._max_text_w() + 2 * PAD_X + 18
+        return int(math.ceil(w + 2 * MARGIN)), int(math.ceil(h + 2 * MARGIN))
+
+    def _place(self) -> None:
+        self.resize(*self._full_size())
         geo = self._work_area()
         x = geo.x() + (geo.width() - self.width()) // 2
         y = geo.y() + TOP_GAP + self.top_offset - MARGIN + 8
@@ -357,6 +399,7 @@ class SubtitleBar(QWidget):
         if self._reveal <= 0.01:
             self.hide()
             self.kind, self.text = "", ""
+            self._box, self._area = None, None
 
     def showEvent(self, event) -> None:  # noqa: ANN001, N802 - Qt override
         super().showEvent(event)
@@ -374,8 +417,8 @@ class SubtitleBar(QWidget):
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         p.setOpacity(max(0.0, min(1.0, self._reveal)))
         p.translate(0, -8 * (1 - self._reveal))              # slides down into place
-        w, h = self.content_size()
-        r = QRectF(MARGIN + (self.width() - 2 * MARGIN - w) / 2, MARGIN, w, h)
+        w, h = self.box_size()
+        r = QRectF((self.width() - w) / 2, MARGIN, w, h)
         paint_glass(p, r, min(RADIUS, h / 2))
         layout, tops, line_h = self._lines()
         dot = self.accent if self.kind != "you" else QColor(205, 205, 214)

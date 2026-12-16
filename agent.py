@@ -53,6 +53,7 @@ FALLBACK_BETA = "server-side-fallback-2026-07-01"
 ActionType = Literal["click", "double_click", "right_click", "middle_click", "move", "drag", "scroll",
                      "type", "hotkey", "key_down", "key_up", "wait", "focus_window", "open_app", "open_url"]
 POINTER_ACTIONS = {"click", "double_click", "right_click", "middle_click", "move"}
+CLICK_ACTIONS = {"click", "double_click", "right_click", "middle_click"}
 # Keyboard focus on one of these means typed letters would press buttons, follow links or fire menu
 # accelerators, never write text.
 NOT_TEXT_TYPES = {"Button", "SplitButton", "Hyperlink", "MenuItem", "MenuBar", "Menu", "TabItem", "Tab",
@@ -376,6 +377,7 @@ class AgentUI(Protocol):
     def confirm(self, title: str, detail: str, timeout_s: float) -> bool: ...
     def input_active(self, on: bool) -> None: ...
     def plan_add(self, label: str) -> None: ...
+    def clicked(self, x: int, y: int) -> None: ...
 
 
 class NullUI:
@@ -398,6 +400,9 @@ class NullUI:
         return None
 
     def plan_add(self, label: str) -> None:
+        return None
+
+    def clicked(self, x: int, y: int) -> None:
         return None
 
 
@@ -658,6 +663,14 @@ class ActionExecutor:
                 watch.resume()
             self._input_active(True)
 
+    def _ui_clicked(self, x: int, y: int) -> None:
+        hook = getattr(self.ui, "clicked", None)
+        if hook is not None:
+            try:
+                hook(int(x), int(y))
+            except Exception:  # cosmetic: never fail a batch over the overlay
+                log.debug("overlay clicked failed", exc_info=True)
+
     def _input_active(self, on: bool) -> None:
         hook = getattr(self.ui, "input_active", None)
         if hook is not None:
@@ -730,6 +743,8 @@ class ActionExecutor:
                 inp.click(*native, button="right")
             elif step.type == "middle_click":
                 inp.click(*native, button="middle")
+            if step.type in CLICK_ACTIONS and native is not None:
+                self._ui_clicked(*native)       # the exact spot, before the next step moves the pointer
             elif step.type == "move":
                 inp.move(*native)
             elif step.type == "drag":

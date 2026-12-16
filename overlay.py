@@ -89,6 +89,8 @@ ORB_CORE = "#FFE0C2"
 N_BARS = 15
 TOAST_MAX_W = 520.0  # long results wrap onto more lines at this width
 TOOLS_H = 44
+BREATH_INTERVAL_MS = 100     # the resting orb breathes at 10 fps: slow motion needs no more
+BREATH_S = 25.0              # then it holds still until something happens
 
 BODY = QColor(7, 7, 10, 246)          # OLED: as close to black as reads as a surface
 HAIRLINE = QColor(255, 255, 255, 24)
@@ -147,7 +149,6 @@ def _text_layout(text: str, font: QFont, width: float,
 
 
 COMPACT_CHARS = 44
-CLICK_VERBS = {"Click", "Double-click", "Right-click", "Middle-click"}
 
 
 def compact_line(text: str, limit: int = COMPACT_CHARS) -> str:
@@ -252,9 +253,12 @@ class OverlayWindow(QWidget):
         self._ticker.setInterval(16)
         self._ticker.timeout.connect(self._tick)
         # The orb breathes while it rests: a slow, cheap timer that repaints only the orb itself.
+        # It settles after a while: on Windows every repaint of this layered window costs the
+        # compositor work, so it should not run for hours at rest (display off, locked, gaming).
         self._breath = QTimer(self)
-        self._breath.setInterval(50)
+        self._breath.setInterval(BREATH_INTERVAL_MS)
         self._breath.timeout.connect(self._breathe)
+        self._breath_until = 0.0
         self._orb_layer: QImage | None = None
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
@@ -566,8 +570,7 @@ class OverlayWindow(QWidget):
         self.stop_btn.hide()
         if state == "idle":
             self._ticker.stop()
-            if self.style == "orb" and self.idle_handle and not self.suppressed:
-                self._breath.start()
+            self._start_breathing()
             self.input.hide()
             self._hide_confirm()
             self.headline = self.subline = ""
@@ -697,6 +700,7 @@ class OverlayWindow(QWidget):
             self.hover = False
             self._relayout()
             self.update()
+            self._start_breathing()
 
     def _set_toast_hover(self, on: bool) -> None:
         """Hovering a result keeps it on screen (and offers Copy); leaving lets it go."""
@@ -1385,8 +1389,16 @@ class OverlayWindow(QWidget):
         self._paint_orb(p, c, ORB_REST_RADIUS * (0.96 + 0.06 * breath), energy=0.18 + 0.17 * breath,
                         speed=0.35, halo=0.28 + 0.2 * breath)
 
+    def _start_breathing(self) -> None:
+        """Breathe for a while after the orb comes to rest (or the pointer leaves it), then hold still."""
+        if self.style == "orb" and self.idle_handle and not self.suppressed and self.state == "idle":
+            self._breath_until = time.monotonic() + BREATH_S
+            if not self._breath.isActive():
+                self._breath.start()
+
     def _breathe(self) -> None:
-        if self.state != "idle" or self.hover or self.style != "orb" or not self.isVisible():
+        if (self.state != "idle" or self.hover or self.style != "orb" or not self.isVisible()
+                or self.suppressed or time.monotonic() > self._breath_until):
             self._breath.stop()
             return
         self.phase = time.perf_counter() - self._t0
@@ -1735,6 +1747,7 @@ class OverlayController(QObject):
     _sig_text = Signal(str)
     _sig_plan = Signal(list)
     _sig_plan_add = Signal(str)
+    _sig_click = Signal(int, int)
     _sig_step = Signal(int, str)
     _sig_level = Signal(float)
     _sig_caption = Signal(str)
@@ -1783,6 +1796,7 @@ class OverlayController(QObject):
             self._sig_plan.connect(self._route_plan)
             self._sig_plan_add.connect(self._route_plan_add)
             self._sig_step.connect(self._route_step)
+            self._sig_click.connect(self.click_ring.flash_at_native)
         self._sig_text.connect(self.window.append_text)
         self._sig_plan.connect(self.window.set_plan)
         self._sig_plan_add.connect(self.window.add_step)
@@ -1889,9 +1903,11 @@ class OverlayController(QObject):
             self.cursor_label.show_label(self._labels[index])
         elif status in ("error", "denied"):
             self.cursor_label.hide_soon(600)
-        elif (status == "done" and self.click_ring is not None and 0 <= index < len(self._labels)
-              and self._labels[index].split(" ", 1)[0] in CLICK_VERBS):
-            self.click_ring.flash_at(QCursor.pos())          # Skyfall put the pointer where it clicked
+
+    def clicked(self, x: int, y: int) -> None:
+        """Skyfall clicked at (x, y) in physical pixels (from the agent thread): flash the ring there."""
+        if self.click_ring is not None:
+            self._sig_click.emit(int(x), int(y))
 
     def call_soon(self, fn: Callable[[], None]) -> None:
         """Run ``fn`` on the UI thread (safe from any thread)."""
