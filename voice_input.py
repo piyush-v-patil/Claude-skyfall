@@ -17,6 +17,7 @@ from __future__ import annotations
 import glob
 import logging
 import os
+import queue
 import sys
 import threading
 import time
@@ -28,6 +29,7 @@ import numpy as np
 from audio_duck import AudioDucker
 from config import SkyfallConfig
 from echo_cancel import EchoCanceller
+from hands_free import Addressee, SpeechDetector, ends_mid_phrase
 from parakeet import Parakeet
 from telemetry import Stopwatch
 
@@ -179,6 +181,8 @@ class AudioRecorder:
         self.switch_open = False
         self.digital_silence = False
         self._silent_run = 0.0
+        # Hands-free: every (echo-cancelled) block is also shown to the speech detector.
+        self.on_block: Callable[[np.ndarray], None] | None = None
 
     def _callback(self, indata, frames, time_info, status) -> None:  # noqa: ANN001 - sounddevice API
         mono = indata[:, 0] if indata.ndim > 1 else indata
@@ -214,6 +218,9 @@ class AudioRecorder:
         if self._recording and self._on_level is not None:
             rms = float(np.sqrt(np.mean(np.square(mono)))) if frames else 0.0
             self._on_level(min(1.0, rms * 12.0))
+        hook = self.on_block
+        if hook is not None and frames:
+            hook(mono)
 
     def _track_switch(self, raw: np.ndarray, frames: int) -> None:
         """Detect a mic's push-to-talk switch from its raw signal: silence -> sound = pressed."""
@@ -277,6 +284,12 @@ class AudioRecorder:
             self.overflows = 0
             self._recording = True
 
+    def preroll_audio(self, seconds: float) -> np.ndarray:
+        """The newest ``seconds`` of the pre-roll ring (what was heard just now, while not recording)."""
+        with self._lock:
+            ring = np.concatenate((self._preroll[self._preroll_pos:], self._preroll[:self._preroll_pos]))
+        return ring[len(ring) - min(len(ring), int(seconds * self.sr)):].copy()
+
     def snapshot(self) -> np.ndarray:
         """The audio recorded so far, without stopping (live captions)."""
         with self._lock:
@@ -290,6 +303,8 @@ class AudioRecorder:
         return audio
 
 
+SELF_HEARING_TAIL_S = 0.4    # hands-free without echo cancellation: stay deaf this long after Skyfall spoke
+HF_CONFIRM_S = 0.6           # how much just-heard audio the voice detector checks before a hands-free turn
 SHORT_PREROLL_S = 0.3        # the pre-roll right after Skyfall has spoken (what it always was before)
 SPEAKER_TAIL_S = 0.15        # sound still leaving the speakers after the last write
 PARAKEET_MAX_S = 20.0                          # the ONNX export handles ~20-30 s per call
@@ -516,7 +531,13 @@ class VoiceCommandListener:
         on_level: Callable[[float], None],
         on_caption: Callable[[str], None] | None = None,
         sound_at: Callable[[], float] | None = None,
+        is_speaking: Callable[[], bool] | None = None,
+        on_barge_in: Callable[[], None] | None = None,
+        on_speech_start: Callable[[], None] | None = None,
     ) -> None:
+        self._is_speaking = is_speaking
+        self._on_barge_in = on_barge_in
+        self._on_speech_start = on_speech_start
         # When Skyfall's own voice last played (time.monotonic()), so the pre-roll can leave it out.
         self._sound_at = sound_at
         self.cfg = cfg
@@ -541,10 +562,136 @@ class VoiceCommandListener:
         self._phase = "idle"
         self._pending: threading.Event | None = None
         self.enabled = True
+        # Hands-free (see hands_free.py). _auto: this recording was started by the detector, not a key;
+        # _quiet: and outside the follow-up window, so nothing shows until it proves to be for Skyfall.
+        self.hands_free = bool(cfg.HANDS_FREE)
+        self.detector = SpeechDetector(cfg.AUDIO_SAMPLE_RATE)
+        self.addressee = Addressee(cfg.HANDS_FREE_WAKE_WORD, cfg.HANDS_FREE_FOLLOWUP_S)
+        self._auto = False
+        self._quiet = False
+        self._reject_pending = False
+        self._hf_events: queue.SimpleQueue[tuple[str, bool]] = queue.SimpleQueue()
+        self._hf_thread: threading.Thread | None = None
+        self.recorder.on_block = self._on_block
 
     def start(self) -> None:
         self.recorder.open()
         threading.Thread(target=self.transcriber.load, name="speech-load", daemon=True).start()
+        self._hf_thread = threading.Thread(target=self._hands_free_loop, name="hands-free", daemon=True)
+        self._hf_thread.start()
+
+    # ------------------------------------------------------------ hands-free
+    def set_hands_free(self, on: bool) -> None:
+        """Turn hands-free listening on or off now (no restart)."""
+        self.hands_free = bool(on)
+        self.detector.reset()
+        if not self.listening_hands_free:
+            with self._state_lock:
+                auto = self._auto and self._phase == "recording"
+            if auto:
+                self._auto_cancel()
+
+    @property
+    def listening_hands_free(self) -> bool:
+        """Is the detector listening right now (hands-free on, or a conversation session open)?"""
+        return (self.hands_free or self.addressee.session_open) and not self.addressee.muted
+
+    def set_conversation(self, on: bool) -> None:
+        """A conversation session, like a call: everything said is a command until it is closed,
+        muted, or idle for a couple of minutes. Works with or without the hands-free setting."""
+        if on:
+            self.addressee.open_session()
+        else:
+            self.addressee.close_session()
+            self.set_hands_free(self.hands_free)          # stop any turn the session had started
+        self.detector.reset()
+
+    def set_muted(self, on: bool) -> None:
+        """Mute the session's microphone (hands-free hears nothing; the talk key still works)."""
+        self.addressee.muted = bool(on)
+        self.detector.reset()
+        if on:
+            with self._state_lock:
+                auto = self._auto and self._phase == "recording"
+            if auto:
+                self._auto_cancel()
+
+    def open_followup(self, seconds: float | None = None) -> None:
+        """Skyfall just answered or finished: the next thing said is taken as a command (no wake word)."""
+        self.addressee.open_window(seconds)
+
+    def _skyfall_speaking(self) -> bool:
+        try:
+            if self._is_speaking is not None and self._is_speaking():
+                return True
+            return self._sound_at is not None and time.monotonic() - self._sound_at() < SELF_HEARING_TAIL_S
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _on_block(self, mono: np.ndarray) -> None:
+        """Audio thread: cheap arithmetic only; anything heavier happens on the hands-free thread."""
+        if not self.enabled or not self.listening_hands_free:
+            return
+        speaking = self._skyfall_speaking()
+        echo_ok = self.echo is not None and self.echo.active
+        if speaking and not echo_ok:
+            # Without echo cancellation Skyfall would hear its own voice: don't listen while it talks.
+            self.detector.reset()
+            return
+        if self._reject_pending:
+            self._reject_pending = False
+            self.detector.reject()
+        self.detector.strict = speaking
+        event = self.detector.feed(mono)
+        if event is not None:
+            self._hf_events.put((event, speaking))
+
+    def _hands_free_loop(self) -> None:
+        while self.enabled:
+            try:
+                event, speaking = self._hf_events.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                if event == "start":
+                    self._auto_start(speaking)
+                elif event == "end":
+                    self._auto_end()
+                else:
+                    self._auto_cancel()
+            except Exception:
+                log.exception("hands-free %s failed", event)
+
+    def _auto_start(self, speaking: bool) -> None:
+        with self._state_lock:
+            if self._phase != "idle" or not self.recorder.available:
+                return
+        # Confirm it is a voice (not music, a door, a fan) with the speech model's voice detector.
+        if not has_speech(self.recorder.preroll_audio(HF_CONFIRM_S)):
+            self._reject_pending = True         # the audio thread teaches the detector that sound
+            return
+        if speaking and self._on_barge_in is not None:
+            self._on_barge_in()                 # you talked over Skyfall: it stops talking at once
+        self._begin(auto=True, quiet=not self.addressee.window_open)
+
+    def _auto_end(self) -> None:
+        with self._state_lock:
+            if not (self._phase == "recording" and self._auto):
+                return
+        self.on_release(postroll=False)
+
+    def _auto_cancel(self) -> None:
+        """A turn that turned out too short to be speech (a cough, a knock): forget it quietly."""
+        with self._state_lock:
+            if not (self._phase == "recording" and self._auto):
+                return
+            self.recorder.stop()
+            self._spec_future = None
+            self._phase = "idle"
+            self._auto = False
+            quiet, self._quiet = self._quiet, False
+            if not quiet:
+                self._on_state("idle", {})
 
     def stop(self) -> None:
         self.enabled = False
@@ -603,30 +750,53 @@ class VoiceCommandListener:
             self._on_state("stopped", {"message": "Stopped."})
 
     def on_press(self) -> None:
+        """The talk key (or mic switch) went down."""
+        self.addressee.open_window()            # you used the key: you're talking to Skyfall
+        with self._state_lock:
+            if self._phase == "recording" and self._auto:
+                # Hands-free had already started this turn: the key takes over and decides when it ends.
+                self._auto = False
+                if self._quiet:
+                    self._quiet = False
+                    self._show_listening()
+                return
+        self._begin(auto=False, quiet=False)
+
+    def _begin(self, auto: bool, quiet: bool) -> None:
         with self._state_lock:
             if not self.enabled or self._phase != "idle":
                 return
             if not self.recorder.available:
-                self._on_state("error", {"message": f"Microphone unavailable: {self.recorder.error}"})
+                if not auto:
+                    self._on_state("error", {"message": f"Microphone unavailable: {self.recorder.error}"})
                 return
             self._pressed_at = time.perf_counter()
+            self._auto, self._quiet = auto, quiet
             if self.transcriber.offloaded:
                 self._pool.submit(self.transcriber.restore_gpu)
-            if self._should_duck():
-                self.ducker.duck()
+            if not auto and self._should_duck():
+                self.ducker.duck()              # hands-free never turns your music down just because you spoke
             self.recorder.start(self._preroll_limit())
             self._phase = "recording"
-            if self.cfg.QUICK_COMMANDS:
-                # Route locally first. The agent captures a current frame if it needs one.
+            if quiet:
+                # Probably not for Skyfall: record silently; it only shows up if it starts with the wake word.
                 self._spec_future = Future()
                 self._spec_future.set_result(None)
-            else:
-                self._spec_future = self._pool.submit(self._capture)
-            self._on_state("listening", {})
-            if self._on_caption is not None:
-                self._caption_gen += 1
-                threading.Thread(target=self._caption_loop, args=(self._caption_gen,), name="live-captions",
-                                 daemon=True).start()
+                return
+            self._show_listening()
+
+    def _show_listening(self) -> None:
+        """Called with _state_lock held: the visible part of starting to listen."""
+        # Start early: look at the screen while you are still talking (a stale look is discarded later),
+        # and make sure the connection to Claude is warm.
+        self._spec_future = self._pool.submit(self._capture)
+        if self._on_speech_start is not None:
+            threading.Thread(target=self._on_speech_start, name="speech-start", daemon=True).start()
+        self._on_state("listening", {})
+        if self._on_caption is not None:
+            self._caption_gen += 1
+            threading.Thread(target=self._caption_loop, args=(self._caption_gen,), name="live-captions",
+                             daemon=True).start()
 
     def _preroll_limit(self) -> float | None:
         """The full pre-roll catches words started before the press. Right after Skyfall has spoken,
@@ -666,6 +836,9 @@ class VoiceCommandListener:
             # Keep the CPU free most of the time: wait at least as long as the pass took.
             pause = max(CAPTION_EVERY_S, CAPTION_DUTY * (time.perf_counter() - t0))
             text = f"{committed} {live}".strip()
+            if self._auto:
+                # Hands-free: wait longer before ending the turn if the words so far stop mid-phrase.
+                self.detector.mid_phrase = ends_mid_phrase(text)
             if text and text != shown and self._phase == "recording" and gen == self._caption_gen:
                 shown = text
                 self._on_caption(text)
@@ -680,11 +853,14 @@ class VoiceCommandListener:
                 self.recorder.stop()
                 self.ducker.restore()
                 self._phase = "idle"
-                self._on_state("idle", {"message": "Hold the key while you speak"})
+                if not self._quiet:
+                    self._on_state("idle", {} if self._auto else {"message": "Hold the key while you speak"})
+                self._auto = self._quiet = False
                 return
             self._phase = "postroll"
             self._pending = threading.Event()
-            self._on_state("transcribing", {})
+            if not self._quiet:
+                self._on_state("transcribing", {})
             self._pool.submit(self._finish, spec, held_ms, self._pending, postroll)
 
     def _finish(self, spec: Future, held_ms: float, cancelled: threading.Event, postroll: bool) -> None:
@@ -699,11 +875,14 @@ class VoiceCommandListener:
             dropped = self.recorder.overflows
             if dropped:
                 log.warning("microphone: Windows dropped %d audio block(s) during this command", dropped)
+            auto, quiet = self._auto, self._quiet
+            self._auto = self._quiet = False
             if self.recorder.truncated or held_ms > self.cfg.AUDIO_MAX_SECONDS * 1000:
                 self._phase = "idle"
                 self._pending = None
-                limit = self.cfg.AUDIO_MAX_SECONDS
-                self._on_state("error", {"message": f"Command too long. Try under {limit} seconds."})
+                if not quiet:
+                    limit = self.cfg.AUDIO_MAX_SECONDS
+                    self._on_state("error", {"message": f"Command too long. Try under {limit} seconds."})
                 return
             self._phase = "transcribing"
         try:
@@ -723,8 +902,23 @@ class VoiceCommandListener:
             self._phase = "idle"
             self._pending = None
             if not text or not any(ch.isalnum() for ch in text):
-                self._on_state("idle", {"message": "Didn't catch that"})
+                if not auto:
+                    self._on_state("idle", {"message": "Didn't catch that"})
+                elif not quiet:
+                    self._on_state("idle", {})
                 return
+            if auto:
+                command = self.addressee.accept(text)
+                if command is None:             # not for Skyfall: dropped here, never sent anywhere
+                    if not quiet:
+                        self._on_state("idle", {})
+                    return
+                if not command:                 # just the wake word: listen for the command next
+                    self._on_state("idle", {"message": "Listening - go ahead"})
+                    return
+                text = command
+            self.addressee.open_window()
             meta = {"stt_ms": sw.ms, "speech_ms": held_ms, "stt_device": self.transcriber.device,
-                    "mic_peak": round(float(np.max(np.abs(audio))), 3), "mic_dropped": dropped}
+                    "mic_peak": round(float(np.max(np.abs(audio))), 3), "mic_dropped": dropped,
+                    "hands_free": auto}
             self._on_command(text, spec, meta)

@@ -1,0 +1,254 @@
+"""Hands-free listening: notice when you start and stop talking, and whether it was meant for Skyfall.
+
+Everything here runs locally and cheaply. ``SpeechDetector`` looks at each 20 ms microphone block
+(after echo cancellation) with a little arithmetic, so it is safe to call from the audio callback.
+``Addressee`` decides, from the finished transcript, whether an utterance was a command:
+
+* inside the follow-up window (shortly after you last talked to Skyfall, or after it last answered)
+  everything you say is a command, so a conversation can carry on naturally;
+* in a conversation session (opened from the tray or a hotkey, like a call) everything you say
+  counts until you close or mute it, or it goes idle;
+* otherwise only an utterance that starts with the wake word ("Skyfall ...", "hey Skyfall ...")
+  counts. Anything else is dropped on the PC and never sent anywhere.
+
+Timings follow common voice-agent defaults: a turn ends after ~0.55 s of quiet, held up to 1.2 s
+when the words so far stop mid-phrase ("open Spotify and"); talking over Skyfall only cuts its
+voice after ~0.5 s of continuous speech, so a cough or a click never does.
+"""
+
+from __future__ import annotations
+
+import difflib
+import re
+import time
+from collections import deque
+from dataclasses import dataclass
+
+import numpy as np
+
+# ------------------------------------------------------------------ detector
+FRAME_S = 0.02                 # the microphone delivers 20 ms blocks
+START_S = 0.18                 # this much speech-like sound within START_WINDOW_S starts a turn
+START_WINDOW_S = 0.4           # (a window, not a run: speech dips between syllables)
+BARGE_IN_S = 0.5               # while Skyfall talks: this much speech within BARGE_IN_WINDOW_S stops it
+BARGE_IN_WINDOW_S = 0.7
+STRICT_FACTOR = 1.3            # ...and it has to be a little louder than usual (residual echo of its voice)
+SILENCE_END_S = 0.55           # quiet this long ends a turn...
+SILENCE_END_SHORT_S = 0.9      # ...but after only a word or two people often pause ("open ... Spotify")
+SILENCE_END_MID_PHRASE_S = 1.2  # ...and longer still when the words so far stop mid-phrase
+SHORT_UTTERANCE_S = 0.8
+MIN_SPEECH_S = 0.3             # less voiced sound than this in a whole turn: a cough, a click
+START_RATIO = 3.2              # frame RMS over the noise floor to count as speech (about +10 dB)
+CONTINUE_RATIO = 2.0           # once talking, a lower bar (about +6 dB) keeps soft word endings
+ABS_FLOOR = 10 ** (-58 / 20)   # never treat anything quieter than -58 dBFS as speech
+CLICK_CREST = 7.0              # peak/RMS above this in a block: an impulse (key, click, tap), not voice
+NOISE_UP = 0.01                # the floor climbs over a couple of seconds (a fan turning on)...
+NOISE_DOWN = 0.12              # ...and drops quickly when the room gets quieter
+WARMUP_S = 0.4                 # at first, learn the room quickly before listening for speech
+MAX_TURN_S = 40.0              # a turn that never goes quiet (noise that crept in mid-turn) ends anyway
+
+
+@dataclass
+class Frame:
+    rms: float
+    speech: bool
+
+
+class SpeechDetector:
+    """Start / end of a spoken turn from 20 ms blocks. ``feed`` returns "start", "end", "cancel" or None.
+
+    "cancel" means a turn that started was too short to be speech after all (drop it quietly).
+    The noise floor adapts to the room and impulsive blocks (keyboard, mouse clicks) never count as speech.
+    A start is only a candidate: the listener confirms it with a real voice detector and calls
+    ``reject()`` if it was not a voice (a fan turning on), which teaches the floor that sound.
+    """
+
+    def __init__(self, sr: int = 16000) -> None:
+        self.sr = sr
+        self.floor = 10 ** (-65 / 20)
+        self.in_turn = False
+        self.strict = False                   # Skyfall is speaking: ask for more before calling it speech
+        self.mid_phrase = False               # the live caption so far ends like "... and" (set by the listener)
+        self._recent: deque[tuple[bool, float]] = deque(maxlen=int(BARGE_IN_WINDOW_S / FRAME_S))
+        self._start_frames: list[tuple[bool, float]] = []      # what started the current turn
+        self._silence = 0.0                   # consecutive quiet seconds (in a turn)
+        self._voiced = 0.0                    # voiced seconds in this turn
+        self._length = 0.0                    # length of this turn so far
+        self._warm = 0.0                      # seconds seen
+
+    def reset(self) -> None:
+        self.in_turn = False
+        self.mid_phrase = False
+        self._silence = self._voiced = self._length = 0.0
+        self._recent.clear()
+
+    def reject(self) -> None:
+        """The start turned out not to be a voice (the speech check said no): learn it as background."""
+        loud = [rms for speech, rms in (*self._start_frames, *self._recent) if speech]
+        if loud:
+            self.floor = max(self.floor, float(np.median(loud)))
+        self.reset()
+
+    def _speech_s(self, window_s: float) -> float:
+        n = int(round(window_s / FRAME_S))
+        return sum(1 for speech, _ in list(self._recent)[-n:] if speech) * FRAME_S
+
+    def classify(self, block: np.ndarray) -> Frame:
+        if block.size == 0:
+            return Frame(0.0, False)
+        x = block.astype(np.float32, copy=False)
+        rms = float(np.sqrt(np.mean(x * x)) + 1e-12)
+        crest = float(np.max(np.abs(x))) / rms
+        ratio = CONTINUE_RATIO if self.in_turn else START_RATIO * (STRICT_FACTOR if self.strict else 1.0)
+        speech = rms > max(ABS_FLOOR, self.floor * ratio) and crest < CLICK_CREST
+        return Frame(rms, speech)
+
+    def _learn(self, rms: float, k_up: float = NOISE_UP) -> None:
+        k = NOISE_DOWN if rms < self.floor else k_up
+        self.floor = max(1e-6, self.floor + k * (rms - self.floor))
+
+    def feed(self, block: np.ndarray) -> str | None:
+        f = self.classify(block)
+        dt = block.size / self.sr
+        self._warm += dt
+        if self._warm < WARMUP_S:
+            self._learn(f.rms, k_up=0.3)
+            return None
+        if not self.in_turn:
+            self._recent.append((f.speech, f.rms))
+            if not f.speech:
+                if self._speech_s(START_WINDOW_S) == 0.0:
+                    self._learn(f.rms)            # only learn the room when nobody seems to be talking
+                return None
+            heard = (self._speech_s(BARGE_IN_WINDOW_S) if self.strict else self._speech_s(START_WINDOW_S))
+            if heard < (BARGE_IN_S if self.strict else START_S):
+                return None
+            self.in_turn = True
+            self._length = self._voiced = heard
+            self._silence = 0.0
+            self._start_frames = list(self._recent)
+            self._recent.clear()
+            return "start"
+        self._length += dt
+        if f.speech:
+            self._voiced += dt
+            self._silence = 0.0
+            if self._length >= MAX_TURN_S:
+                self.reset()
+                return "end"
+            return None
+        self._silence += dt
+        if self.mid_phrase:
+            end_after = SILENCE_END_MID_PHRASE_S
+        elif self._voiced < SHORT_UTTERANCE_S:
+            end_after = SILENCE_END_SHORT_S
+        else:
+            end_after = SILENCE_END_S
+        if self._silence >= end_after or self._length >= MAX_TURN_S:
+            voiced = self._voiced
+            self.reset()
+            return "end" if voiced >= MIN_SPEECH_S else "cancel"
+        return None
+
+
+# ------------------------------------------------------------------ addressee
+_TRAILING_JOINERS = {"and", "or", "but", "to", "the", "a", "an", "of", "for", "with", "in", "on", "at", "then",
+                     "so", "if", "my", "your", "this", "that", "into", "from", "about", "please", "um", "uh"}
+
+
+def ends_mid_phrase(text: str) -> bool:
+    """Do the words so far stop mid-phrase ("open Spotify and", "search for", "type,")?"""
+    t = text.strip().lower()
+    if not t:
+        return False
+    if t.endswith((",", "-", "...", "…")):
+        return True
+    last = re.sub(r"[^\w']", "", t.split()[-1])
+    return last in _TRAILING_JOINERS
+
+
+_LEAD_IN = re.compile(r"^(?:(?:hey|hi|ok|okay|yo|so|um|uh|oh|and)\b[\s,.!?-]*)+", re.I)
+_PUNCT = re.compile(r"[^\w\s'-]")
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+class Addressee:
+    """Was this utterance for Skyfall? See the module docstring."""
+
+    SESSION_IDLE_S = 120.0                    # a conversation session closes after this long with nothing said
+
+    def __init__(self, wake_word: str = "Skyfall", followup_s: float = 30.0,
+                 clock: object = time.monotonic, session_idle_s: float = SESSION_IDLE_S) -> None:
+        self.wake = _squash(wake_word) or "skyfall"
+        self.followup_s = followup_s
+        self.session_idle_s = session_idle_s
+        self._clock = clock
+        self._open_until = 0.0
+        self._session = False
+        self._session_seen = 0.0
+        self.muted = False                    # session muted: nothing is heard until unmuted
+
+    # ------------------------------------------------------- conversation session
+    def open_session(self) -> None:
+        """Like a call: everything said is for Skyfall until close_session(), mute, or idleness."""
+        self._session = True
+        self.muted = False
+        self._session_seen = self._clock()
+
+    def close_session(self) -> None:
+        self._session = False
+        self.muted = False
+
+    @property
+    def session_open(self) -> bool:
+        if self._session and self._clock() - self._session_seen > self.session_idle_s:
+            self._session = False             # went idle
+        return self._session
+
+    def heard(self) -> None:
+        """Something was said (or answered): an open session stays open."""
+        if self._session:
+            self._session_seen = self._clock()
+
+    def open_window(self, seconds: float | None = None) -> None:
+        """You just talked to Skyfall, or it just answered: carry on without the wake word for a while."""
+        self._open_until = max(self._open_until, self._clock() + (self.followup_s if seconds is None else seconds))
+
+    def close_window(self) -> None:
+        self._open_until = 0.0
+
+    @property
+    def window_open(self) -> bool:
+        """Is what you say now taken as a command without the wake word?"""
+        return self.session_open or self._clock() < self._open_until
+
+    def strip_wake(self, text: str) -> tuple[bool, str]:
+        """(starts with the wake word, the rest). Tolerates "hey", and how speech recognition spells it."""
+        rest = _LEAD_IN.sub("", text.strip())
+        words = rest.split()
+        for n in (1, 2, 3):
+            if len(words) < n:
+                break
+            head = _squash(" ".join(words[:n]))
+            if not head:
+                continue
+            if head == self.wake or (len(head) >= 4 and
+                                     difflib.SequenceMatcher(None, head, self.wake).ratio() >= 0.8):
+                tail = " ".join(words[n:]).lstrip(" ,.!?:;-")
+                return True, tail
+        return False, text.strip()
+
+    def accept(self, text: str) -> str | None:
+        """The command to run, "" for the wake word alone, or None: not for Skyfall (drop it)."""
+        woke, rest = self.strip_wake(text)
+        if woke:
+            self.open_window()
+            self.heard()
+            return rest if any(ch.isalnum() for ch in rest) else ""
+        if self.window_open:
+            self.heard()
+            return text.strip()
+        return None

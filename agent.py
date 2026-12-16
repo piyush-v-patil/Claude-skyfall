@@ -924,6 +924,24 @@ def attach_observation(tool_results: list[dict[str, Any]], blocks: list[dict[str
     return [*tool_results, *(b for b in blocks if b.get("type") != "text")]
 
 
+RESUMABLE = ("needs_user", "limit", "interrupted")    # the next command continues this conversation
+
+
+def close_open_tool_calls(messages: list[dict[str, Any]]) -> None:
+    """A task stopped with Claude's tool calls unanswered (mid-batch or mid-stream): answer each one,
+    so the next request is valid."""
+    if not messages or messages[-1]["role"] != "assistant":
+        return
+    ids = []
+    for b in messages[-1]["content"]:
+        kind = b.get("type") if isinstance(b, dict) else getattr(b, "type", None)
+        if kind == "tool_use":
+            ids.append(b.get("id") if isinstance(b, dict) else b.id)
+    if ids:
+        messages.append({"role": "user", "content": [
+            tool_result(i, "Not run: the task was stopped before this ran.", is_error=True) for i in ids]})
+
+
 def tool_result(tool_use_id: str, text: str, is_error: bool = False) -> dict[str, Any]:
     """Tool results always carry list content so an observation can be appended."""
     return {"type": "tool_result", "tool_use_id": tool_use_id, "is_error": is_error,
@@ -1013,6 +1031,7 @@ class SkyfallAgent:
         self._live: dict[str, LiveBatch] = {}          # execute_actions calls running while they stream
         self._live_obs: Observation | None = None
         self._live_halted = False
+        self._abort_reason = "stop"
         self._current_stream: Any = None
         self._conversation: _Conversation | None = None
         self._recent: list[str] = []
@@ -1059,7 +1078,10 @@ class SkyfallAgent:
 
         threading.Thread(target=_run, name="api-warmup", daemon=True).start()
 
-    def abort(self) -> None:
+    def abort(self, reason: str = "stop") -> None:
+        """Stop the running task. reason "interrupt": the user said something new (hands-free), so the
+        task ends as "interrupted" and the next command carries on in the same conversation."""
+        self._abort_reason = reason
         osc.ABORT_EVENT.set()
         with self._stream_lock:
             stream = self._current_stream
@@ -1201,15 +1223,23 @@ class SkyfallAgent:
             "sound and by what is on screen, e.g. 'open crow' -> Chrome"
             + (f"; words this user often says: {self.cfg.SPEECH_VOCAB}" if self.cfg.SPEECH_VOCAB.strip() else "")
             + ")")
-        resume = (prev is not None and prev.ended_status in ("needs_user", "limit")
+        resume = (prev is not None and prev.ended_status in RESUMABLE
                   and time.monotonic() - prev.ended_at < 300)
         if resume:
             assert prev is not None
             turn = prev.turn_counter
-            prev.messages.append({"role": "user", "content": [
-                {"type": "text", "text": f"{label.replace('User command', 'User follow-up')}: {command}"},
-                *observation_blocks(obs, turn),
-            ]})
+            follow = label.replace("User command", "User follow-up")
+            if prev.ended_status == "interrupted":
+                follow = follow.replace("User follow-up", "User follow-up (said while you were still working on "
+                                                          "the last command: it adjusts or replaces it)")
+            blocks: list[Any] = [{"type": "text", "text": f"{follow}: {command}"}, *observation_blocks(obs, turn)]
+            close_open_tool_calls(prev.messages)
+            last = prev.messages[-1] if prev.messages else None
+            if last is not None and last["role"] == "user":
+                # That turn was never answered (stopped while Claude was writing): add to it.
+                last["content"] = [*last["content"], *blocks]
+            else:
+                prev.messages.append({"role": "user", "content": blocks})
             prev.command = f"{prev.command} → {command}"
             prev.ended_status = ""
             return prev
@@ -1415,6 +1445,8 @@ class SkyfallAgent:
                 status = "limit"
         except osc.AbortedError:
             status, message = "stopped", "Stopped."
+            if self._abort_reason == "interrupt":
+                status, message = "interrupted", "Interrupted."
         except anthropic.AuthenticationError:
             status, message = "error", "Not signed in: run install.bat -SignIn (or `ant auth login`)."
         except anthropic.RateLimitError:
@@ -1447,8 +1479,10 @@ class SkyfallAgent:
         self.session.event("task_end", task_id=task_id, status=status, message=message,
                            wall_ms=round(wall, 1), turns=len(rows))
         print_task_summary(task_id, command, rows, status, wall)
-        self.ui.state({"done": "done", "needs_user": "question", "limit": "question"}.get(status, status),
-                      {"message": message, "command": command, "voice": (meta or {}).get("source") == "voice"})
+        self._abort_reason = "stop"
+        if status != "interrupted":                    # the next command takes over the overlay at once
+            self.ui.state({"done": "done", "needs_user": "question", "limit": "question"}.get(status, status),
+                          {"message": message, "command": command, "voice": (meta or {}).get("source") == "voice"})
         return TaskOutcome(status, message, len(rows), wall)
 
     def _finish_row(self, m: TurnMetrics, rows: list[TurnMetrics]) -> None:

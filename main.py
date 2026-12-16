@@ -107,6 +107,7 @@ class SkyfallApp:
         self._busy = threading.Lock()
         self._lifecycle = threading.Lock()  # Reset cancellation before accepting the next command.
         self._task_thread: threading.Thread | None = None
+        self._task_token: object | None = None
 
         self.hotkeys = osc.GlobalHotkeys(
             voice_hotkey=cfg.HOTKEY_VOICE, text_hotkey=cfg.HOTKEY_TEXT, kill_window_ms=cfg.KILL_WINDOW_MS,
@@ -143,7 +144,8 @@ class SkyfallApp:
             self.voice = VoiceCommandListener(
                 cfg, speculative_capture=self._speculative_capture, on_command=self._on_voice_command,
                 on_state=self.ui.state, on_level=self.ui.level, on_caption=self.ui.caption,
-                sound_at=lambda: self.speaker.sound_at)
+                sound_at=lambda: self.speaker.sound_at, is_speaking=lambda: self.speaker.speaking,
+                on_barge_in=self.speaker.stop, on_speech_start=self._warm_up_for_command)
             self.voice.start()
         self._talk_spec = cfg.HOTKEY_VOICE
         self._wire_mic_switch(cfg.HOTKEY_VOICE)
@@ -203,16 +205,22 @@ class SkyfallApp:
         if self.voice is not None:
             self.voice.on_release(postroll)
 
+    def _warm_up_for_command(self) -> None:
+        """You started talking (or typing): make sure the connection to Claude is ready to go."""
+        keep_warm = getattr(self.agent, "keep_warm", None)
+        if keep_warm is not None:
+            try:
+                keep_warm()
+            except Exception:
+                self.log.debug("keep_warm failed", exc_info=True)
+
     def _on_text_hotkey(self) -> None:
         self.speaker.stop()
         if self._busy.locked():
             return
         prev_fg = self.perception.target_window()
-        if self.cfg.QUICK_COMMANDS:
-            self._text_spec = None
-            self.ui.open_command_bar(prev_fg)
-            return
-        # Overlap capture with typing when instant commands are disabled.
+        threading.Thread(target=self._warm_up_for_command, name="keep-warm", daemon=True).start()
+        # Look at the screen while the command is typed; a stale look is discarded when the task starts.
         fut: Future = Future()
 
         def _run() -> None:
@@ -253,14 +261,73 @@ class SkyfallApp:
             return
         self.start_task(text, spec, {"source": "text"})
 
-    def _on_voice_command(self, text: str, spec: Future, meta: dict) -> None:
+    def _on_voice_command(self, text: str, spec: Future | None, meta: dict) -> None:
         from telemetry import print_event  # noqa: PLC0415
 
         print_event(f"🎙  “{text}”  (STT {meta.get('stt_ms', 0):.0f} ms on {meta.get('stt_device')})",
                     style="bold")
+        if meta.get("hands_free") and self._busy.locked():
+            self._interrupt_with(text, meta)
+            return
         if self._try_quick(text, "voice"):
             return
         self.start_task(text, spec, {"source": "voice", **meta})
+
+    # ------------------------------------------------------------ hands-free
+    def set_hands_free(self, on: bool) -> None:
+        """Hands-free listening on/off, now and after restarts (Settings / tray)."""
+        from user_settings import save_settings  # noqa: PLC0415
+
+        if self.voice is not None:
+            self.voice.set_hands_free(on)
+        save_settings({"HANDS_FREE": bool(on)})
+
+    def set_conversation(self, on: bool) -> None:
+        """Open or close a conversation session: everything said is a command until it is closed,
+        muted, or idle (like Skydive's session). Not saved: each session is opened on purpose."""
+        if self.voice is not None:
+            self.voice.set_conversation(on)
+            self.ui.state("idle", {"message": "Conversation on - just talk" if on else "Conversation ended"})
+
+    def toggle_conversation(self) -> bool:
+        """For a hotkey or tray item. Returns whether a session is now open."""
+        on = self.voice is not None and not self.voice.addressee.session_open
+        self.set_conversation(on)
+        return on
+
+    def set_mic_muted(self, on: bool) -> None:
+        """Mute hands-free listening (the talk key still works)."""
+        if self.voice is not None:
+            self.voice.set_muted(on)
+
+    def _interrupt_with(self, text: str, meta: dict) -> None:
+        """Hands-free: you spoke while Skyfall was working. Stop that task and carry on with what you
+        just said, in the same conversation (Claude sees it as a follow-up that adjusts the task)."""
+        def run() -> None:
+            self.speaker.stop()
+            with self._lifecycle:
+                if self._busy.locked():         # it may have just finished on its own
+                    self.agent.abort(reason="interrupt")
+            thread = self._task_thread
+            if thread is not None:
+                thread.join(timeout=10)
+            with self._lifecycle:
+                if not self._busy.locked():
+                    osc.ABORT_EVENT.clear()
+            self._on_voice_command(text, None, {**meta, "hands_free": True, "interrupting": True})
+
+        threading.Thread(target=run, name="interrupt", daemon=True).start()
+
+    def _say_on_it_later(self, token: object) -> threading.Timer:
+        """Hands-free: if Claude is still working 1.2 s in and nothing has been said, say "On it." """
+        def fire() -> None:
+            if self._task_token is token and self._busy.locked() and not self.speaker.speaking:
+                self.speaker.say("On it.")
+
+        timer = threading.Timer(ON_IT_AFTER_S, fire)
+        timer.daemon = True
+        timer.start()
+        return timer
 
     def start_task(self, command: str, spec: Future | None, meta: dict) -> bool:
         self.speaker.stop()
@@ -269,6 +336,10 @@ class SkyfallApp:
         if not accepted:
             self.ui.state("error", {"message": "Busy - press Esc twice to stop the current task"})
             return False
+        token = object()
+        self._task_token = token
+        on_it = (self._say_on_it_later(token)
+                 if meta.get("hands_free") and self.cfg.SPEAK_RESULTS else None)
 
         def _worker() -> None:
             try:
@@ -285,6 +356,11 @@ class SkyfallApp:
             except Exception:
                 self.log.exception("task failed")
             finally:
+                if on_it is not None:
+                    on_it.cancel()
+                self._task_token = None
+                if self.voice is not None:
+                    self.voice.open_followup()      # hands-free: a reply can follow without the wake word
                 with self._lifecycle:
                     osc.ABORT_EVENT.clear()
                     self._busy.release()
@@ -354,6 +430,8 @@ class SkyfallApp:
                 return
             self.agent.note_finished(text, "done")
             self.quick.remember(text, plan)
+            if self.voice is not None:
+                self.voice.open_followup()
             self.ui.state("done", {"message": label, "command": text, "voice": source == "voice"})
             self.speaker.say("", sound="done")
 
@@ -620,6 +698,8 @@ class SkyfallApp:
         self.agent.close()
         self.session.close()
 
+
+ON_IT_AFTER_S = 1.2          # hands-free: say "On it." if a task is still going this long after it started
 
 OUTCOME_KIND = {"done": "done", "needs_user": "question", "limit": "question", "impossible": "failed",
                 "refusal": "failed", "error": "error"}             # "stopped": you did that, so no notice

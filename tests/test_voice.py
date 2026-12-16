@@ -178,7 +178,7 @@ def test_recording_continues_briefly_after_release(monkeypatch: pytest.MonkeyPat
     listener.on_press()                   # pressed again during the post-roll: ignored
     assert done.result(timeout=3)
     assert commands == ["open notepad"]
-    assert not captures
+    assert captures == [True]                 # the screen is looked at while you talk (start early)
     assert [e for e, _ in events] == ["start", "stop"]
     assert events[1][1] - released >= 0.19
     listener.stop()

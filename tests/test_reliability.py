@@ -203,7 +203,7 @@ def test_app_opens_first_then_hands_over(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(osc, "front_signature", lambda: (next(fronts), ""))
     tasks: list[tuple[str, Any]] = []
     app = types.SimpleNamespace(
-        quick=quick, cfg=types.SimpleNamespace(QUICK_COMMANDS=True), _busy=threading.Lock(),
+        quick=quick, voice=None, cfg=types.SimpleNamespace(QUICK_COMMANDS=True), _busy=threading.Lock(),
         log=types.SimpleNamespace(exception=lambda *a, **k: None), speaker=types.SimpleNamespace(stop=lambda: None),
         session=types.SimpleNamespace(event=lambda kind, **d: None),
         start_task=lambda text, spec, meta: tasks.append((text, meta)))
@@ -267,7 +267,7 @@ def _quick_app(quick: QuickCommands) -> tuple[Any, list[Any], list[Any]]:
     tasks: list[Any] = []
     states: list[Any] = []
     app = types.SimpleNamespace(
-        quick=quick, cfg=types.SimpleNamespace(QUICK_COMMANDS=True), _busy=threading.Lock(),
+        quick=quick, voice=None, cfg=types.SimpleNamespace(QUICK_COMMANDS=True), _busy=threading.Lock(),
         log=types.SimpleNamespace(exception=lambda *a, **k: None),
         ui=types.SimpleNamespace(state=lambda name, info: states.append((name, info.get("message")))),
         start_task=lambda text, spec, meta: tasks.append(text))
