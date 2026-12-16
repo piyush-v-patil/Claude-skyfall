@@ -143,12 +143,17 @@ class FakeInput:
 class ClickUI(agent_mod.NullUI):
     def __init__(self) -> None:
         self.points: list[tuple[int, int]] = []
+        self.outlined: list[tuple[int, int, int, int] | None] = []
 
     def clicked(self, x: int, y: int) -> None:
         self.points.append((x, y))
 
+    def highlight(self, anchor) -> None:  # noqa: ANN001
+        self.outlined.append(anchor.rect)
 
-def test_executor_reports_every_click_by_type_with_its_exact_point() -> None:
+
+def test_executor_reports_every_click_by_type_with_its_exact_point(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agent_mod, "MARK_GAP_S", 0.0)          # steps run instantly here
     ex = agent_mod.ActionExecutor(SkyfallConfig(USE_GPU=False, CONFIRM_DESTRUCTIVE=False),
                                   types.SimpleNamespace(uia=None), agent_mod.NullUI())
     ex.input = FakeInput()  # type: ignore[assignment]
@@ -161,9 +166,13 @@ def test_executor_reports_every_click_by_type_with_its_exact_point() -> None:
     batch = agent_mod.ActionBatch.model_validate({"stop_condition": "x", "actions": [
         {"type": "click", "element_id": "e1", "label": "Press the Send button"},     # Claude's own label
         {"type": "hotkey", "keys": ["ctrl", "s"]},
-        {"type": "right_click", "element_id": "e2"}]})
+        {"type": "right_click", "element_id": "e2"},
+        {"type": "click", "x": 900, "y": 600, "source": "vision"}]})
     ex.run(batch, obs)
-    assert ex.ui.points == [(120, 110), (500, 400)]
+    # Clicked elements are outlined (whatever Claude called the step); a spot with no element gets the ring
+    # at its exact point.
+    assert ex.ui.outlined == [(100, 100, 140, 120), (480, 390, 520, 410)]
+    assert ex.ui.points == [(900, 600)]
 
 
 def test_controller_flashes_the_ring_where_skyfall_clicked(qapp: QApplication, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -500,6 +500,7 @@ class HitInfo:
     name: str = ""
     is_password: bool = False
     value: str | None = None        # the text in it (ValuePattern); only read for the focused element
+    rect: tuple[int, int, int, int] | None = None   # left, top, right, bottom (physical px), for marks
 
 
 BROWSERS = {"chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "chromium", "librewolf", "waterfox"}
@@ -537,6 +538,11 @@ class UiaWalker:
         self._cond_children = None
         self._init_error: str | None = None
         self._busy = threading.Event()
+        # The latest walk's elements ("e12" -> COM element), so a mark can follow an element as it moves;
+        # pinned ones ("e12#3") outlive later walks until evicted (a persistent mark keeps its element).
+        self._walk_map: dict[str, Any] = {}
+        self._pins: collections.OrderedDict[str, Any] = collections.OrderedDict()
+        self._pin_seq = 0
         self._exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="uia",
                                         initializer=self._init_com)
 
@@ -592,6 +598,35 @@ class UiaWalker:
         except (FutureTimeout, RuntimeError):
             return None
 
+    MAX_PINS = 16
+
+    def pin_element(self, element_id: str) -> str:
+        """Keep the latest walk's ``element_id`` for later rect look-ups; -> its pin key ("e12#3"),
+        or "" if it is not in the latest walk."""
+        el = self._walk_map.get(element_id)
+        if el is None:
+            return ""
+        self._pin_seq += 1
+        key = f"{element_id}#{self._pin_seq}"
+        self._pins[key] = el
+        while len(self._pins) > self.MAX_PINS:
+            self._pins.popitem(last=False)
+        return key
+
+    def unpin(self, key: str) -> None:
+        self._pins.pop(key, None)
+
+    def element_rect(self, key: str, timeout_s: float = 0.12) -> tuple[int, int, int, int] | None:
+        """Where an element is now (physical px): a pin key, or an id from the latest walk.
+        None if it is gone, offscreen or the lookup is slow (a hung app)."""
+        el = self._pins.get(key) if "#" in key else self._walk_map.get(key)
+        if el is None:
+            return None
+        try:
+            return self._exec.submit(self._rect_of, el).result(timeout=timeout_s)
+        except (FutureTimeout, RuntimeError):
+            return None
+
     def focused(self, timeout_s: float = 0.15) -> HitInfo | None:
         try:
             return self._exec.submit(self._focused).result(timeout=timeout_s)
@@ -603,9 +638,27 @@ class UiaWalker:
 
     # -------------------------------------------------------- COM-thread code
     def _info(self, el) -> HitInfo:  # noqa: ANN001 - IUIAutomationElement
+        rect = None
+        try:
+            r = el.CachedBoundingRectangle
+            if int(r.right) - int(r.left) > 1 and int(r.bottom) - int(r.top) > 1:
+                rect = (int(r.left), int(r.top), int(r.right), int(r.bottom))
+        except Exception:  # noqa: BLE001
+            pass
         return HitInfo(type=CONTROL_TYPES.get(int(el.CachedControlType), "Unknown"),
                        name=(el.CachedName or "")[: self.cfg.UIA_NAME_MAX_CHARS],
-                       is_password=bool(el.CachedIsPassword))
+                       is_password=bool(el.CachedIsPassword), rect=rect)
+
+    @staticmethod
+    def _rect_of(el) -> tuple[int, int, int, int] | None:  # noqa: ANN001 - IUIAutomationElement
+        try:
+            if el.CurrentIsOffscreen:
+                return None
+            r = el.CurrentBoundingRectangle
+            left, top, right, bottom = int(r.left), int(r.top), int(r.right), int(r.bottom)
+        except Exception:  # noqa: BLE001 - the element is gone, or its app is not answering
+            return None
+        return (left, top, right, bottom) if right - left > 1 and bottom - top > 1 else None
 
     def _hit_test(self, x: int, y: int) -> HitInfo | None:
         if self._uia is None:
@@ -675,6 +728,7 @@ class UiaWalker:
             visible = win_rect if win_rect.width > 0 and win_rect.height > 0 else monitor.rect
 
             out: list[UIElement] = []
+            walk_map: dict[str, Any] = {}
             queue: collections.deque[tuple[Any, int]] = collections.deque([(root, 0)])
             note = ""
             while queue:
@@ -718,10 +772,12 @@ class UiaWalker:
                                 id=f"e{len(out) + 1}", type=CONTROL_TYPES.get(ctype, "Unknown"),
                                 name=name[:name_max], rect=rect, is_password=is_pw, focused=focused,
                                 automation_id=auto_id[:40]))
+                            walk_map[out[-1].id] = el
                             if len(out) >= max_elems:
                                 break
                     if ctype not in NO_DESCEND_TYPES and (has_area or ctype in (50033, 50026, 50025)):
                         queue.append((el, depth + 1))
+            self._walk_map = walk_map
             return out, sw.ms, note
         finally:
             self._busy.clear()
@@ -818,6 +874,16 @@ class Perception:
     def start(self) -> None:
         self.grabber.start()
         log.info("perception online: ops=%s", self.ops.name)
+
+    # ------------------------------------------------- for on-screen marks
+    def pin_element(self, element_id: str) -> str:
+        """Keep an element of the latest look so a persistent mark can follow it (-> key, "" if unknown)."""
+        return self.uia.pin_element(element_id)
+
+    def element_rect(self, key: str) -> tuple[int, int, int, int] | None:
+        """Where an element is now, in physical px (None if gone/offscreen). The marks layer polls this
+        slowly while a persistent mark is shown, to follow scrolling inside the app."""
+        return self.uia.element_rect(key)
 
     def stop(self) -> None:
         self.grabber.stop()
