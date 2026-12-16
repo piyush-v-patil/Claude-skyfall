@@ -612,7 +612,7 @@ class CursorWatch:
                     if self.on_takeover is not None:
                         self.on_takeover()
                     return
-            except Exception:  # noqa: BLE001 - never break a task over this
+            except Exception:
                 log.debug("cursor watch failed", exc_info=True)
                 return
 

@@ -15,10 +15,11 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from test_agent_loop import FakePerception, FakeSession, RecordingUI, _sse
+
 import agent as agent_mod
 import os_control as osc
 from config import SkyfallConfig
-from test_agent_loop import FakePerception, FakeSession, RecordingUI, _sse
 
 
 # ------------------------------------------------------------ streamed actions
