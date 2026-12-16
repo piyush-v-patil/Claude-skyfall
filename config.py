@@ -168,6 +168,9 @@ class SkyfallConfig:
     OVERLAY_AUTOHIDE_SEC: float = 4.0
     # The capsule's look: refined | glow (rainbow ring) | edge (screen-edge glow) | island (top) | swarm
     OVERLAY_STYLE: str = "refined"
+    # "split": your words and Skyfall's replies as subtitles at the top of the screen, the current step
+    # in a label at the mouse pointer (the capsule keeps a short status). "capsule": all in the capsule.
+    TEXT_SURFACES: str = "split"
     OVERLAY_IDLE_HANDLE: bool = True      # slim resting handle at the screen edge while idle
 
     # -------------------------------------------------------------- logging
@@ -221,6 +224,7 @@ class SkyfallConfig:
              "AUDIO_DUCK_MODE must be auto, mute, lower or off")
         need(self.OVERLAY_STYLE in ("refined", "glow", "edge", "island", "swarm", "orb"),
              "OVERLAY_STYLE must be refined, glow, edge, island, swarm or orb")
+        need(self.TEXT_SURFACES in ("split", "capsule"), "TEXT_SURFACES must be split or capsule")
         need(self.OVERLAY_POSITION in ("top_center", "bottom_center", "bottom_right"),
              "OVERLAY_POSITION must be top_center, bottom_center or bottom_right")
         need(self.HOTKEY_KILL.lower() in ("esc+esc", "escape+escape"), "HOTKEY_KILL only supports 'esc+esc'")
