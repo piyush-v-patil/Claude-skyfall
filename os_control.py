@@ -28,6 +28,7 @@ import time
 from collections.abc import Callable, Iterable, Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
+from typing import Any
 
 log = logging.getLogger("skyfall.os")
 
@@ -530,6 +531,106 @@ def window_rect(hwnd: int) -> Rect:
 
 def is_window(hwnd: int) -> bool:
     return bool(IS_WINDOWS and hwnd and user32.IsWindow(hwnd))
+
+
+def window_hidden(hwnd: int) -> bool:
+    """Minimised, cloaked (another virtual desktop, a suspended app) or gone: nothing of it is on screen."""
+    if not IS_WINDOWS or not hwnd:
+        return False
+    if not user32.IsWindow(hwnd) or user32.IsIconic(hwnd):
+        return True
+    cloaked = wintypes.DWORD(0)
+    dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), 4)                 # DWMWA_CLOAKED
+    return bool(cloaked.value)
+
+
+SPI_GETCLIENTAREAANIMATION = 0x1042
+
+
+def animations_enabled() -> bool:
+    """Windows' "Show animations in Windows" (Accessibility > Visual effects). Off = reduced motion."""
+    if not IS_WINDOWS:
+        return True
+    on = wintypes.BOOL(1)
+    if not user32.SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, ctypes.byref(on), 0):
+        return True
+    return bool(on.value)
+
+
+# WinEvent constants used to keep on-screen marks next to the window they point into.
+EVENT_SYSTEM_FOREGROUND = 0x0003
+EVENT_SYSTEM_MOVESIZESTART = 0x000A
+EVENT_SYSTEM_MOVESIZEEND = 0x000B
+EVENT_SYSTEM_MINIMIZESTART = 0x0016
+EVENT_SYSTEM_MINIMIZEEND = 0x0017
+EVENT_OBJECT_DESTROY = 0x8001
+EVENT_OBJECT_HIDE = 0x8003
+EVENT_OBJECT_LOCATIONCHANGE = 0x800B
+EVENT_OBJECT_CLOAKED = 0x8017
+EVENT_OBJECT_UNCLOAKED = 0x8018
+OBJID_WINDOW = 0
+WINEVENT_OUTOFCONTEXT = 0x0000
+WINEVENT_SKIPOWNPROCESS = 0x0002
+_WINEVENT_RANGES = ((EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+                    (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+                    (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+                    (EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE),
+                    (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED))
+if IS_WINDOWS:
+    _WinEventProc = ctypes.WINFUNCTYPE(None, wintypes.HANDLE, wintypes.DWORD, wintypes.HWND, wintypes.LONG,
+                                       wintypes.LONG, wintypes.DWORD, wintypes.DWORD)
+    user32.SetWinEventHook.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.HMODULE, _WinEventProc,
+                                       wintypes.DWORD, wintypes.DWORD, wintypes.DWORD)
+    user32.SetWinEventHook.restype = wintypes.HANDLE
+    user32.UnhookWinEvent.argtypes = (wintypes.HANDLE,)
+    user32.UnhookWinEvent.restype = wintypes.BOOL
+
+
+class WinEventHook:
+    """Window move / size / minimise / cloak / foreground events of ONE process, on the calling thread.
+
+    Must be installed from a thread that runs a message loop (Skyfall's Qt UI thread). Out-of-context
+    and limited to the target process, so the mouse cursor's and other apps' location changes never
+    reach Python. The callback only gets (event, hwnd) for whole windows and should just set a flag.
+    """
+
+    def __init__(self, on_event: Callable[[int, int], None]) -> None:
+        self.on_event = on_event
+        self.pid = 0
+        self._hooks: list[int] = []
+        self._proc: Any = None              # the ctypes callback must stay referenced while hooked
+
+    def watch(self, pid: int) -> None:
+        if pid == self.pid and self._hooks:
+            return
+        self.unwatch()
+        if not IS_WINDOWS or not pid:
+            return
+        self.pid = pid
+
+        def _cb(_hook, event, hwnd, id_object, _child, _thread, _time) -> None:  # noqa: ANN001
+            if id_object == OBJID_WINDOW and hwnd:
+                try:
+                    self.on_event(int(event), int(hwnd))
+                except Exception:
+                    log.debug("win event handler failed", exc_info=True)
+
+        self._proc = _WinEventProc(_cb)
+        flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+        for lo, hi in _WINEVENT_RANGES:
+            # Foreground changes come from any process (another app coming to the front hides marks).
+            target = 0 if lo == EVENT_SYSTEM_FOREGROUND else pid
+            h = user32.SetWinEventHook(lo, hi, None, self._proc, target, 0, flags)
+            if h:
+                self._hooks.append(int(h))
+
+    def unwatch(self) -> None:
+        for h in self._hooks:
+            if IS_WINDOWS:
+                user32.UnhookWinEvent(h)
+        self._hooks = []
+        self.pid = 0
+        self._proc = None
 
 
 def focus_window(hwnd: int) -> bool:

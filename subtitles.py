@@ -191,6 +191,7 @@ class SubtitleBar(QWidget):
         self.text = ""
         self._stable = 0               # characters of ``text`` that are settled (your words)
         self.top_offset = 0            # extra room when the capsule itself sits at the top
+        self.scale = 1.0               # TEXT_SCALE ("make the text bigger")
         self.screen_rect: QRect | None = None     # set to pin a work area (tests, previews)
         self._area: QRect | None = None           # the screen chosen when the bar appeared (kept until it hides)
         self._box: tuple[float, float] | None = None    # the bar's size while visible: it only ever grows
@@ -311,7 +312,7 @@ class SubtitleBar(QWidget):
         self.update()
 
     def _font(self) -> QFont:
-        return font(12.5 if self.kind == "reply" else 12.0,
+        return font((12.5 if self.kind == "reply" else 12.0) * self.scale,
                     QFont.Weight.Medium if self.kind != "you" else QFont.Weight.Normal)
 
     def _work_area(self) -> QRect:
@@ -384,7 +385,7 @@ class SubtitleBar(QWidget):
 
     def _full_size(self) -> tuple[int, int]:
         """The window itself: the largest the bar can get, so it is never resized while shown."""
-        f = font(12.5, QFont.Weight.Medium)
+        f = font(12.5 * self.scale, QFont.Weight.Medium)
         h = max(REPLY_LINES, MAX_LINES) * QFontMetricsF(f).height() + 2 * PAD_Y + STATUS_H
         w = self._max_text_w() + 2 * PAD_X + 18
         return int(math.ceil(w + 2 * MARGIN)), int(math.ceil(h + 2 * MARGIN))
@@ -438,7 +439,7 @@ class SubtitleBar(QWidget):
         top = r.top() + PAD_Y
         if self.status:                                    # status row: dot + small word
             paint_dot(p, QPointF(r.left() + PAD_X + 2, top + STATUS_H / 2 - 2), dot, 3.4)
-            p.setFont(font(8.0, QFont.Weight.DemiBold))
+            p.setFont(font(8.0 * self.scale, QFont.Weight.DemiBold))
             p.setPen(TEXT_DIM)
             p.drawText(QRectF(text_left, top - 4, r.width() - 2 * PAD_X, STATUS_H),
                        Qt.AlignmentFlag.AlignVCenter, self.status.upper())

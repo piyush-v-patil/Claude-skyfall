@@ -70,7 +70,9 @@ from PySide6.QtWidgets import QLineEdit, QMenu, QPushButton, QSystemTrayIcon, QW
 
 import fx
 import os_control as osc
-from cursor_label import ClickRing, CursorLabel
+from cursor_label import ClickRing
+from marks import MarksLayer, ShownMarks, logical_rect
+from marks_api import Anchor, MarkInfo
 from subtitles import SubtitleBar
 
 CANVAS_W = 620
@@ -173,6 +175,7 @@ class OverlayWindow(QWidget):
     correction_submitted = Signal(str, str)
     stop_requested = Signal()
     confirm_resolved = Signal(bool)
+    suppressed_changed = Signal(bool)          # game mode: on-screen marks hide too
 
     def __init__(self, accent: str, position: str, autohide_s: float,
                  idle_handle: bool = True, hint: str = "", style: str = "refined") -> None:
@@ -667,6 +670,7 @@ class OverlayWindow(QWidget):
         if on == self.suppressed:
             return
         self.suppressed = on
+        self.suppressed_changed.emit(on)
         if on:
             self._breath.stop()
         if self.state == "idle":
@@ -1763,7 +1767,8 @@ class OverlayController(QObject):
                  idle_handle: bool = True, hint: str = "",
                  on_settings: Callable[[], None] | None = None,
                  on_update: Callable[[], None] | None = None, style: str = "refined",
-                 text_surfaces: str = "split") -> None:
+                 text_surfaces: str = "split", marks_mode: str = "smart", text_scale: float = 1.0,
+                 rect_source: Callable[[str], tuple[int, int, int, int] | None] | None = None) -> None:
         super().__init__()
         self.on_result: Callable[[str, str], None] | None = None   # e.g. read the result aloud
         self.on_confirm_needed: Callable[[str, str], None] | None = None
@@ -1776,29 +1781,33 @@ class OverlayController(QObject):
         self.confirm_flag = confirm_flag  # GlobalHotkeys.confirm_pending
 
         self._sig_state.connect(self.window.set_state)
-        # Split text surfaces (like Skydive): your words and Skyfall's replies in subtitles at the top,
-        # the step being carried out in a label at the mouse pointer.
+        # Like Skydive: the top bar says what Skyfall is doing and why (your words, its intent, its
+        # reply); marks pinned to the controls it acts on or points at say where. No pointer label.
         self.text_surfaces = text_surfaces
         self.subtitles: SubtitleBar | None = None
-        self.cursor_label: CursorLabel | None = None
-        self.click_ring: ClickRing | None = None
-        self._labels: list[str] = []
+        self.click_ring = ClickRing(accent)
         self._intent_fresh = True
         if text_surfaces == "split":
             self.subtitles = SubtitleBar(accent)
-            self.cursor_label = CursorLabel(accent)
-            self.click_ring = ClickRing(accent)
+            self.subtitles.scale = text_scale
             self.window.compact_text = True
             if position == "top_center":
                 self.subtitles.top_offset = 78      # below the capsule
             self._sig_state.connect(self._route_state)
             self._sig_text.connect(self._route_text)
             self._sig_caption.connect(self._route_caption)
-            self._sig_plan.connect(self._route_plan)
-            self._sig_plan_add.connect(self._route_plan_add)
-            self._sig_step.connect(self._route_step)
-            self._sig_click.connect(self.click_ring.flash_at_native)
             self._sig_followup.connect(self.subtitles.show_waiting)
+        # On-screen marks (both layouts: a review card and "show me where" must work either way).
+        self.marks = MarksLayer(accent, mode=marks_mode, scale=text_scale, avoid=self._mark_avoid)
+        self.set_rect_source(rect_source)
+        self.marks_mode = self.marks.mode
+        self._shown = ShownMarks()
+        self.marks.removed.connect(self._shown.remove)
+        self.window.suppressed_changed.connect(self.marks.set_suppressed)
+        self._sig_click.connect(self._on_clicked)
+        self._review_lock = threading.Lock()
+        self._review_event: threading.Event | None = None
+        self._review_result = True
         self._sig_text.connect(self.window.append_text)
         self._sig_plan.connect(self.window.set_plan)
         self._sig_plan_add.connect(self.window.add_step)
@@ -1859,8 +1868,8 @@ class OverlayController(QObject):
         "refusal": "Declined", "stopped": "Stopped", "confirm": "Needs you"}
 
     def _route_state(self, name: str, info: dict) -> None:
-        sub, label = self.subtitles, self.cursor_label
-        if sub is None or label is None:
+        sub = self.subtitles
+        if sub is None:
             return
         if name in self.STATUS_WORDS:
             sub.set_status(self.STATUS_WORDS[name])
@@ -1869,19 +1878,14 @@ class OverlayController(QObject):
                 sub.clear()                         # you started talking: the old answer goes
         elif name == "thinking":
             self._intent_fresh = True
-        elif name == "observing":
-            label.hide_soon(450)
         elif name in TERMINAL_STATES and name != "ready":
-            label.hide_soon(250)
             msg = str(info.get("message") or "")
             if msg:
                 sub.show_reply(msg)
             elif sub.kind in ("intent", "you"):
                 sub.fade_out(400)
-        elif name == "idle":
-            label.hide_soon(250)
-            if sub.kind in ("intent", "you"):
-                sub.fade_out(300)
+        elif name == "idle" and sub.kind in ("intent", "you"):
+            sub.fade_out(300)
 
     def _route_text(self, delta: str) -> None:
         if self.subtitles is None:
@@ -1896,29 +1900,121 @@ class OverlayController(QObject):
         if self.subtitles is not None:
             self.subtitles.show_user(text)
 
-    def _route_plan(self, labels: list) -> None:
-        self._labels = [str(x) for x in labels]
-
-    def _route_plan_add(self, label: str) -> None:
-        self._labels.append(label)
-
-    def _route_step(self, index: int, status: str) -> None:
-        if self.cursor_label is None:
-            return
-        if status == "running" and 0 <= index < len(self._labels):
-            self.cursor_label.show_label(self._labels[index])
-        elif status in ("error", "denied"):
-            self.cursor_label.hide_soon(600)
-
     def followup_open(self, seconds: float) -> None:
         """Hands-free: Skyfall is listening for your reply for ``seconds`` (safe from any thread)."""
         if self.subtitles is not None:
             self._sig_followup.emit(float(seconds))
 
     def clicked(self, x: int, y: int) -> None:
-        """Skyfall clicked at (x, y) in physical pixels (from the agent thread): flash the ring there."""
-        if self.click_ring is not None:
-            self._sig_click.emit(int(x), int(y))
+        """Skyfall clicked at (x, y) in physical pixels (from the agent thread)."""
+        self._sig_click.emit(int(x), int(y))
+
+    def _on_clicked(self, x: int, y: int) -> None:
+        # A ring only for a bare screen point: a known control already got its outline (highlight).
+        if self.marks.mode == "smart" and not self.marks.suppressed and not self.marks.covers(x, y):
+            self.click_ring.flash_at_native(x, y)
+
+    # ------------------------------------------------------- on-screen marks
+    def _mark_avoid(self) -> list[QRectF]:
+        """Marks never cover the capsule or the top bar."""
+        rects = [logical_rect(self.window)]
+        if self.subtitles is not None:
+            rects.append(logical_rect(self.subtitles))
+        return [r for r in rects if not r.isEmpty()]
+
+    def set_marks_mode(self, mode: str) -> None:
+        """Settings: "smart", "asked" or "off" (safe from any thread)."""
+        if mode == "off":
+            self._shown.clear()
+        self.marks_mode = mode
+        self.call_soon(lambda: self.marks.set_mode(mode))
+
+    def set_text_scale(self, scale: float) -> None:
+        """"Make the text bigger / smaller": the top bar and the marks (safe from any thread)."""
+        def apply() -> None:
+            self.marks.set_scale(scale)
+            if self.subtitles is not None:
+                self.subtitles.scale = self.marks.scale
+                if self.subtitles.isVisible():
+                    self.subtitles.update()
+        self.call_soon(apply)
+
+    def set_rect_source(self, source: Callable[[str], tuple[int, int, int, int] | None] | None) -> None:
+        """Where a pinned control is now, by its pin key (``perception.element_rect``: a short UI
+        Automation re-query; None = gone, scrolled away or slow), so its mark follows scrolling."""
+        self.marks.rect_source = (lambda a: source(a.element_id)) if source is not None else None
+
+    def highlight(self, anchor: Anchor) -> None:
+        self.call_soon(lambda: self.marks.highlight(anchor))
+
+    def note(self, anchor: Anchor, text: str, ttl_s: float) -> None:
+        self.call_soon(lambda: self.marks.note(anchor, text, ttl_s))
+
+    def point(self, anchor: Anchor, text: str, number: int | None) -> str:
+        """A mark that stays until closed. Returns its id at once (the window appears on the UI thread)."""
+        if self.marks_mode == "off":
+            return ""
+        mark_id = self._shown.new_id()
+        self._shown.add(MarkInfo(mark_id, "point", " ".join((text or "").split()), number, anchor.element_id))
+        self.call_soon(lambda: self.marks.pin(anchor, text, number, mark_id))
+        return mark_id
+
+    def clear_marks(self) -> None:
+        self._shown.clear()
+        self.call_soon(self.marks.clear)
+
+    def marks_shown(self) -> list[MarkInfo]:
+        return self._shown.snapshot()
+
+    def review(self, anchor: Anchor, title: str, seconds: float) -> bool:
+        """Countdown before a send: blocks the agent thread. True = go ahead (time ran out, or Enter),
+        False = stopped (Esc, Stop / Esc Esc, the mouse moved, or ``cancel_review``)."""
+        if seconds <= 0:
+            return True
+        with self._review_lock:
+            ev = threading.Event()
+            self._review_event = ev
+            self._review_result = True
+            if self.confirm_flag is not None:
+                self.confirm_flag.set()            # the hotkeys send Enter / Esc to resolve_confirm
+            self.call_soon(lambda: self.marks.show_review(anchor, title, seconds))
+            deadline = time.monotonic() + seconds
+            try:
+                while not ev.wait(0.05):
+                    if osc.ABORT_EVENT.is_set() or osc.TAKEOVER_EVENT.is_set():
+                        self._review_result = False
+                        break
+                    if time.monotonic() >= deadline:
+                        break
+                return self._review_result
+            finally:
+                if self.confirm_flag is not None:
+                    self.confirm_flag.clear()
+                self._review_event = None
+                self.call_soon(self.marks.hide_review)
+
+    def cancel_review(self) -> bool:
+        """Stop a pending review (safe from any thread). True if one was pending."""
+        ev = self._review_event
+        if ev is None:
+            return False
+        self._review_result = False
+        ev.set()
+        return True
+
+    @property
+    def review_pending(self) -> bool:
+        return self._review_event is not None
+
+    def escape_pressed(self, busy: bool) -> bool:
+        """A single Esc (from main's hotkeys, any thread): stop a pending review; otherwise, when no task
+        runs, clear the pinned marks. True if Esc was used for that (Esc still reaches the app)."""
+        if self.cancel_review():
+            return True
+        if not busy and len(self._shown):
+            self.clear_marks()
+            return True
+        return False
 
     def add_voice_controls(self, state: Callable[[], tuple[bool, bool, bool]],
                            on_hands_free: Callable[[bool], None], on_conversation: Callable[[], object],
@@ -2008,8 +2104,9 @@ class OverlayController(QObject):
         self._sig_level.emit(float(value))
 
     def input_active(self, on: bool) -> None:
-        """Skyfall is (or stops) sending clicks and keys: let them pass through the capsule."""
+        """Skyfall is (or stops) sending clicks and keys: let them pass through the capsule and marks."""
         self.window.set_input_active(on)
+        self.marks.set_input_active(on)
 
     def confirm(self, title: str, detail: str, timeout_s: float) -> bool:
         """Blocks the calling (agent) thread until Allow / Deny / timeout."""
@@ -2039,6 +2136,11 @@ class OverlayController(QObject):
 
     @Slot(bool)
     def resolve_confirm(self, allow: bool) -> None:
+        review = self._review_event
+        if review is not None:                     # Enter: go now; Esc: stop
+            self._review_result = bool(allow)
+            review.set()
+            return
         ev = self._confirm_event
         if ev is not None:
             self._confirm_result = bool(allow)

@@ -170,7 +170,6 @@ def test_controller_flashes_the_ring_where_skyfall_clicked(qapp: QApplication, m
     ctl = ov.OverlayController(accent="#FF8A4C", position="bottom_center", autohide_s=4,
                                on_command=lambda _t: None, on_stop=lambda: None, on_quit=lambda: None,
                                on_open_logs=lambda: None, text_surfaces="split")
-    assert ctl.click_ring is not None
     seen: list[QPoint] = []
     monkeypatch.setattr(ctl.click_ring, "flash_at", seen.append)
     ctl.plan(["Press the Send button"])
