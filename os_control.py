@@ -578,6 +578,7 @@ class CursorWatch:
     POLL_S = 0.04
     THRESHOLD_PX = 48
     GRACE_S = 0.2                       # right after Skyfall moves, the pointer is still settling
+    AFTER_PROMPT_S = 1.2                # after Allow / Deny the user's hand is still on the mouse
 
     def __init__(self, inp: InputController, on_takeover: Callable[[], None] | None = None,
                  pos: Callable[[], tuple[int, int] | None] | None = None,
@@ -590,6 +591,7 @@ class CursorWatch:
         self._last_fg = 0
         self._stop = threading.Event()
         self._paused = 0
+        self._settle_until = 0.0
         self._baseline: tuple[int, int] | None = None
         self._thread: threading.Thread | None = None
 
@@ -620,6 +622,7 @@ class CursorWatch:
         if not self._paused:
             self._baseline = self._pos()
             self.inp.expected_pos = None
+            self._settle_until = time.monotonic() + self.AFTER_PROMPT_S
 
     def _safe_foreground(self) -> int:
         try:
@@ -638,6 +641,9 @@ class CursorWatch:
         pos = self._pos()
         if pos is None:
             return False                 # the secure desktop (UAC, lock screen): nothing to compare
+        if time.monotonic() < self._settle_until:
+            self._rebaseline(pos)        # just answered a prompt: follow the hand until it rests
+            return False
         if self._snap_to:
             # With "Snap To default button" on, Windows itself moves the pointer onto each new
             # dialog's button: a new window in front re-anchors instead of counting as the user.

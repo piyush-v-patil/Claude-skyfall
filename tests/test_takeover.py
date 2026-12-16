@@ -80,6 +80,7 @@ def test_pause_and_resume_rebaseline() -> None:
     assert not watch.check()
     watch.resume()
     assert not watch.check()                                             # where it is now is the new rest
+    watch._settle_until = time.monotonic() - 1                           # the hand has come to rest
     pointer.at = (200, 900)
     assert watch.check()
 
@@ -234,3 +235,19 @@ def test_watch_is_paused_around_confirmations() -> None:
     obs = types.SimpleNamespace(window_title="Notes")
     assert ex._confirm_if_risky(step, obs, "", "")  # type: ignore[arg-type]
     assert events == ["pause", "confirm", "resume"]
+
+
+def test_moving_the_hand_away_after_allow_is_not_a_takeover() -> None:
+    pos = [(100, 100)]
+    inp = osc.InputController()
+    watch = osc.CursorWatch(inp, pos=lambda: pos[0])
+    watch._baseline = pos[0]
+    watch.pause()
+    pos[0] = (900, 500)                       # clicks Allow on the prompt
+    watch.resume()
+    pos[0] = (1300, 700)                      # ...and moves the hand away
+    assert not watch.check()
+    watch._settle_until = time.monotonic() - 1  # the settle time is over: the hand is at rest here
+    assert not watch.check()
+    pos[0] = (1500, 900)                      # a real move later still counts
+    assert watch.check()
