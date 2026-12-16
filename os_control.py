@@ -201,6 +201,9 @@ if IS_WINDOWS:
     user32.MonitorFromPoint.restype = wintypes.HMONITOR
     user32.GetMonitorInfoW.argtypes = (wintypes.HMONITOR, ctypes.POINTER(MONITORINFOEXW))
     user32.GetCursorPos.argtypes = (ctypes.POINTER(wintypes.POINT),)
+    user32.GetCursorPos.restype = wintypes.BOOL
+    user32.SystemParametersInfoW.argtypes = (wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT)
+    user32.SystemParametersInfoW.restype = wintypes.BOOL
     user32.SetCursorPos.argtypes = (ctypes.c_int, ctypes.c_int)
     user32.SetWindowDisplayAffinity.argtypes = (wintypes.HWND, wintypes.DWORD)
     user32.GetWindowLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int)
@@ -384,11 +387,27 @@ def clamp_to_screen(x: float, y: float, vs: Rect) -> tuple[int, int]:
     return int(max(vs.left, min(vs.right - 1, round(x)))), int(max(vs.top, min(vs.bottom - 1, round(y))))
 
 
-def cursor_pos() -> tuple[int, int]:
+def cursor_pos() -> tuple[int, int] | None:
+    """The pointer in physical desktop pixels, or None when Windows won't say (the secure desktop:
+    a UAC prompt, the lock screen, Ctrl+Alt+Del), rather than a misleading (0, 0)."""
     _require_windows()
     pt = wintypes.POINT()
-    user32.GetCursorPos(ctypes.byref(pt))
+    if not user32.GetCursorPos(ctypes.byref(pt)):
+        return None
     return int(pt.x), int(pt.y)
+
+
+SPI_GETSNAPTODEFBUTTON = 0x005F
+
+
+def snap_to_default_button() -> bool:
+    """Windows' "Snap To default button" mouse setting: the pointer jumps to each new dialog's button."""
+    if not IS_WINDOWS:
+        return False
+    on = wintypes.BOOL()
+    if not user32.SystemParametersInfoW(SPI_GETSNAPTODEFBUTTON, 0, ctypes.byref(on), 0):
+        return False
+    return bool(on.value)
 
 
 # =============================================================================
@@ -561,10 +580,14 @@ class CursorWatch:
     GRACE_S = 0.2                       # right after Skyfall moves, the pointer is still settling
 
     def __init__(self, inp: InputController, on_takeover: Callable[[], None] | None = None,
-                 pos: Callable[[], tuple[int, int]] | None = None) -> None:
+                 pos: Callable[[], tuple[int, int] | None] | None = None,
+                 foreground: Callable[[], int] | None = None, snap_to: bool | None = None) -> None:
         self.inp = inp
         self.on_takeover = on_takeover
         self._pos = pos or cursor_pos
+        self._foreground = foreground or foreground_window
+        self._snap_to = snap_to
+        self._last_fg = 0
         self._stop = threading.Event()
         self._paused = 0
         self._baseline: tuple[int, int] | None = None
@@ -575,6 +598,10 @@ class CursorWatch:
         self._stop.clear()
         self._baseline = self._pos()
         self.inp.expected_pos = None
+        if self._snap_to is None:
+            self._snap_to = snap_to_default_button()
+        if self._snap_to:
+            self._last_fg = self._safe_foreground()
         self._thread = threading.Thread(target=self._loop, name="cursor-watch", daemon=True)
         self._thread.start()
 
@@ -594,14 +621,36 @@ class CursorWatch:
             self._baseline = self._pos()
             self.inp.expected_pos = None
 
+    def _safe_foreground(self) -> int:
+        try:
+            return int(self._foreground() or 0)
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def _rebaseline(self, pos: tuple[int, int] | None) -> None:
+        self._baseline = pos
+        self.inp.expected_pos = None
+
     def check(self) -> bool:
         """One poll. True if the user has taken over."""
         if self._paused or time.monotonic() - self.inp.moved_at < self.GRACE_S:
             return False
+        pos = self._pos()
+        if pos is None:
+            return False                 # the secure desktop (UAC, lock screen): nothing to compare
+        if self._snap_to:
+            # With "Snap To default button" on, Windows itself moves the pointer onto each new
+            # dialog's button: a new window in front re-anchors instead of counting as the user.
+            fg = self._safe_foreground()
+            if fg and fg != self._last_fg:
+                self._last_fg = fg
+                self._rebaseline(pos)
+                return False
         ref = self.inp.expected_pos or self._baseline
         if ref is None:
+            self._rebaseline(pos)        # no reference yet (it couldn't be read at the start)
             return False
-        x, y = self._pos()
+        x, y = pos
         return abs(x - ref[0]) + abs(y - ref[1]) > self.THRESHOLD_PX
 
     def _loop(self) -> None:
@@ -854,8 +903,8 @@ class InputController:
             _send([_mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
                                 | MOUSEEVENTF_MOVE_NOCOALESCE, ax, ay)])
             # Normalised coordinates can round by a pixel on very wide desktops; snap exactly.
-            cx, cy = cursor_pos()
-            if abs(cx - px) > 0 or abs(cy - py) > 0:
+            pos = cursor_pos()
+            if pos is not None and pos != (px, py):
                 user32.SetCursorPos(px, py)
             self.moved_at = time.monotonic()
         return px, py

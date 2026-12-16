@@ -173,6 +173,20 @@ RING_SIZE = 64
 RING_MS = 420
 
 
+def native_to_logical(x: int, y: int, screens: list[Any] | None = None) -> QPoint:
+    """Physical desktop pixels (SendInput, GetCursorPos) -> Qt's logical coordinates.
+
+    With per-monitor DPI, Qt keeps each screen's top-left at its physical position and scales
+    the rest of the screen by its device pixel ratio, so the mapping is per screen.
+    """
+    for scr in screens if screens is not None else QGuiApplication.screens():
+        g = scr.geometry()
+        dpr = scr.devicePixelRatio() or 1.0
+        if g.x() <= x < g.x() + g.width() * dpr and g.y() <= y < g.y() + g.height() * dpr:
+            return QPoint(int(round(g.x() + (x - g.x()) / dpr)), int(round(g.y() + (y - g.y()) / dpr)))
+    return QPoint(int(x), int(y))
+
+
 class ClickRing(QWidget):
     """A soft ring that blooms and fades where Skyfall just clicked, so you can follow what it does."""
 
@@ -190,6 +204,10 @@ class ClickRing(QWidget):
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim.valueChanged.connect(self._on_t)
         self._anim.finished.connect(self.hide)
+
+    def flash_at_native(self, x: int, y: int) -> None:
+        """Flash at a point in physical desktop pixels (where Skyfall's click landed)."""
+        self.flash_at(native_to_logical(x, y))
 
     def flash_at(self, pos: QPoint) -> None:
         self.move(pos.x() - RING_SIZE // 2, pos.y() - RING_SIZE // 2)
