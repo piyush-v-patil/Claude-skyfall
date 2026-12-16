@@ -356,3 +356,30 @@ def test_on_it_only_when_still_working() -> None:
     timer.join(3)
     assert said == ["On it."]
     _ = Future                                                            # (imported for symmetry)
+
+
+@pytest.mark.parametrize("said, shown", [("did you feed the cat", False), ("hey Skyfall open notepad", True)])
+def test_captions_only_appear_once_speech_is_for_skyfall(monkeypatch: pytest.MonkeyPatch, said: str,
+                                                         shown: bool) -> None:
+    monkeypatch.setattr(voice_input, "CAPTION_EVERY_S", 0.05)
+    cfg = dataclasses.replace(SkyfallConfig(), ECHO_CANCEL=False, AUDIO_DUCK_MODE="off", HANDS_FREE=True,
+                              LIVE_CAPTIONS=True, AUDIO_MIN_MS=0)
+    captions: list[str] = []
+    states: list[str] = []
+    lst = voice_input.VoiceCommandListener(
+        cfg, speculative_capture=lambda: None, on_command=lambda *_a: None,
+        on_state=lambda name, _i: states.append(name), on_level=lambda _v: None, on_caption=captions.append)
+    lst.recorder._stream = object()
+    monkeypatch.setattr(lst.transcriber, "transcribe", lambda _a, partial=False: said)
+    monkeypatch.setattr(voice_input, "has_speech", lambda _a: True)
+    lst._hf_thread = threading.Thread(target=lst._hands_free_loop, daemon=True)
+    lst._hf_thread.start()
+    feed(lst, np.concatenate([room(1.0), voice(2.0)]))                   # still talking: captions are live
+    time.sleep(0.4)
+    if shown:
+        assert captions and captions[-1] == "open notepad" and "listening" in states   # wake word left off
+    else:
+        assert captions == [] and states == []                           # someone else's chat: nothing shown
+    feed(lst, room(1.5))
+    settle(lst)
+    lst.stop()

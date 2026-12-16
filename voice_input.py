@@ -779,13 +779,15 @@ class VoiceCommandListener:
             self.recorder.start(self._preroll_limit())
             self._phase = "recording"
             if quiet:
-                # Probably not for Skyfall: record silently; it only shows up if it starts with the wake word.
+                # Probably not for Skyfall: record silently. Nothing shows on screen (not even captions)
+                # unless the wake word turns up in what is being said.
                 self._spec_future = Future()
                 self._spec_future.set_result(None)
+                self._start_captions()
                 return
             self._show_listening()
 
-    def _show_listening(self) -> None:
+    def _show_listening(self, captions: bool = True) -> None:
         """Called with _state_lock held: the visible part of starting to listen."""
         # Start early: look at the screen while you are still talking (a stale look is discarded later),
         # and make sure the connection to Claude is warm.
@@ -793,6 +795,10 @@ class VoiceCommandListener:
         if self._on_speech_start is not None:
             threading.Thread(target=self._on_speech_start, name="speech-start", daemon=True).start()
         self._on_state("listening", {})
+        if captions:
+            self._start_captions()
+
+    def _start_captions(self) -> None:
         if self._on_caption is not None:
             self._caption_gen += 1
             threading.Thread(target=self._caption_loop, args=(self._caption_gen,), name="live-captions",
@@ -839,6 +845,19 @@ class VoiceCommandListener:
             if self._auto:
                 # Hands-free: wait longer before ending the turn if the words so far stop mid-phrase.
                 self.detector.mid_phrase = ends_mid_phrase(text)
+                woke, rest = self.addressee.strip_wake(text)
+                if self._quiet:
+                    # Ordinary talk (a call, game chat, someone in the room) never shows on screen:
+                    # only once the wake word is heard does this turn become visible.
+                    if not woke:
+                        continue
+                    with self._state_lock:
+                        if not (self._phase == "recording" and self._quiet and gen == self._caption_gen):
+                            continue
+                        self._quiet = False
+                        self._show_listening(captions=False)    # this loop carries on as the caption loop
+                if woke:
+                    text = rest
             if text and text != shown and self._phase == "recording" and gen == self._caption_gen:
                 shown = text
                 self._on_caption(text)
