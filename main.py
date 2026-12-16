@@ -148,6 +148,9 @@ class SkyfallApp:
                 sound_at=lambda: self.speaker.sound_at, is_speaking=lambda: self.speaker.speaking,
                 on_barge_in=self.speaker.stop, on_speech_start=self._warm_up_for_command)
             self.voice.start()
+        if self.voice is not None:
+            self.ui.add_voice_controls(self._voice_menu_state, on_hands_free=self.set_hands_free,
+                                       on_conversation=self.toggle_conversation, on_mute=self.set_mic_muted)
         self._talk_spec = cfg.HOTKEY_VOICE
         self._wire_mic_switch(cfg.HOTKEY_VOICE)
 
@@ -282,6 +285,13 @@ class SkyfallApp:
         if self.voice is not None:
             self.voice.set_hands_free(on)
         save_settings({"HANDS_FREE": bool(on)})
+
+    def _voice_menu_state(self) -> tuple[bool, bool, bool]:
+        """(hands-free on, conversation open, muted), for the tray menu."""
+        v = self.voice
+        if v is None:
+            return False, False, False
+        return bool(v.hands_free), bool(v.addressee.session_open), bool(v.addressee.muted)
 
     def set_conversation(self, on: bool) -> None:
         """Open or close a conversation session: everything said is a command until it is closed,

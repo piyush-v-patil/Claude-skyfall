@@ -1840,6 +1840,10 @@ class OverlayController(QObject):
         menu.addAction(act_logs)
         menu.addAction(act_quit)
         self._menu = menu
+        self._voice_state: Callable[[], tuple[bool, bool, bool]] | None = None
+        self.act_hands_free: QAction | None = None
+        self.act_conversation: QAction | None = None
+        self.act_mute: QAction | None = None
         self.tray.setContextMenu(menu)
         self.tray.messageClicked.connect(self._notice_clicked)
         self.tray.show()
@@ -1908,6 +1912,38 @@ class OverlayController(QObject):
         """Skyfall clicked at (x, y) in physical pixels (from the agent thread): flash the ring there."""
         if self.click_ring is not None:
             self._sig_click.emit(int(x), int(y))
+
+    def add_voice_controls(self, state: Callable[[], tuple[bool, bool, bool]],
+                           on_hands_free: Callable[[bool], None], on_conversation: Callable[[], object],
+                           on_mute: Callable[[bool], None]) -> None:
+        """Tray items for hands-free listening. ``state`` -> (hands-free on, conversation open, muted);
+        the items are refreshed from it each time the menu opens, so they never show a stale state."""
+        menu = self._menu
+        first = menu.actions()[3] if len(menu.actions()) > 3 else None     # after Type / Stop / Show last
+        self._voice_state = state
+        self.act_hands_free = QAction("Hands-free", menu, checkable=True)
+        self.act_hands_free.triggered.connect(lambda on: on_hands_free(bool(on)))
+        self.act_conversation = QAction("Start conversation", menu)
+        self.act_conversation.triggered.connect(lambda _checked=False: on_conversation())   # drop the checked flag
+        self.act_mute = QAction("Mute microphone", menu, checkable=True)
+        self.act_mute.triggered.connect(lambda on: on_mute(bool(on)))
+        for act in (self.act_hands_free, self.act_conversation, self.act_mute):
+            menu.insertAction(first, act)
+        menu.insertSeparator(first)
+        menu.aboutToShow.connect(self.refresh_voice_controls)
+        self.refresh_voice_controls()
+
+    def refresh_voice_controls(self) -> None:
+        if self._voice_state is None or self.act_hands_free is None:
+            return
+        try:
+            hands_free, session, muted = self._voice_state()
+        except Exception:  # noqa: BLE001 - a menu must still open
+            return
+        self.act_hands_free.setChecked(bool(hands_free))
+        self.act_conversation.setText("End conversation" if session else "Start conversation")
+        self.act_mute.setChecked(bool(muted))
+        self.act_mute.setEnabled(bool(hands_free or session))
 
     def call_soon(self, fn: Callable[[], None]) -> None:
         """Run ``fn`` on the UI thread (safe from any thread)."""

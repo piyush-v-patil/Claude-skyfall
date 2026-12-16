@@ -429,6 +429,7 @@ class SettingsWindow(QWidget):
             self._mic_test_row(),
             self._vocab_row(),
         ]))
+        voice.addWidget(self._section("HANDS-FREE", self._hands_free_rows()))
         voice.addWidget(self._section("BACKGROUND AUDIO", [
             self._toggle_row("ECHO_CANCEL", "Echo cancellation",
                              "Remove your PC's own sound from the microphone, so you can talk over "
@@ -443,6 +444,9 @@ class SettingsWindow(QWidget):
         safety.addWidget(self._section("CONFIRMATIONS", [
             self._toggle_row("CONFIRM_DESTRUCTIVE", "Ask before risky actions",
                              "Confirm deletes, closing unsaved windows and similar actions.", True),
+            self._toggle_row("MOUSE_TAKEOVER", "Pause when you move the mouse",
+                             "Your hand always wins: moving the mouse during a task pauses it at once. "
+                             "Say \u201ccontinue\u201d to pick up where it left off.", True),
         ]))
 
         # Speaking
@@ -464,6 +468,11 @@ class SettingsWindow(QWidget):
             self._toggle_row("GAME_MODE", "Game mode",
                              "While a full-screen game or video is in front, hide Skyfall and free its GPU "
                              "memory. Hotkeys keep working.", True),
+        ]))
+        performance.addWidget(self._section("SPEED", [
+            self._toggle_row("STREAM_ACTIONS", "Act while Claude is still writing",
+                             "Run each step the moment Claude has written it, instead of waiting for the "
+                             "whole plan. Faster; turn off only to troubleshoot.", True),
         ]))
 
         # Appearance
@@ -500,6 +509,10 @@ class SettingsWindow(QWidget):
             self._combo_row("OVERLAY_STYLE", "Style", "How Skyfall looks while it listens, works and answers.",
                             [("refined", "Refined"), ("glow", "Glow ring"), ("edge", "Screen-edge glow"),
                              ("island", "Top island"), ("swarm", "Swarm"), ("orb", "Orb")]),
+            self._combo_row("TEXT_SURFACES", "Where text appears",
+                            "Your words and Skyfall's replies at the top of the screen, and each step next to "
+                            "the pointer. Or everything in the capsule. Applies after a restart.",
+                            [("split", "Top and next to the pointer"), ("capsule", "Everything in the capsule")]),
             self._toggle_row("OVERLAY_IDLE_HANDLE", "Resting handle",
                              "A slim handle stays at the screen edge while idle. Hover for hotkeys, click to type.",
                              True),
@@ -915,6 +928,43 @@ class SettingsWindow(QWidget):
                       "Pressing the talk key stops it.", switch),
             self._row("Voice", "Runs on your PC. The first use downloads it (120 MB).", self._wrap(preview, voice)),
             self._row("Speed", "How fast Skyfall talks.", speed),
+        ]
+
+    def _hands_free_rows(self) -> list[QWidget]:
+        app = self._talk
+        live = app is not None and hasattr(app, "set_hands_free")
+        sw = ToggleSwitch(bool(getattr(self.cfg, "HANDS_FREE", False)))
+        if live:
+            sw.toggled.connect(lambda on: app.set_hands_free(bool(on)))      # applies now, and is saved
+        else:
+            sw.toggled.connect(lambda on: self._save("HANDS_FREE", bool(on), True))
+        self.hands_free_switch = sw
+        wake = QLineEdit(str(getattr(self.cfg, "HANDS_FREE_WAKE_WORD", "Skyfall")))
+        wake.setFixedWidth(160)
+
+        def save_wake() -> None:
+            word = wake.text().strip()
+            if any(ch.isalpha() for ch in word):
+                self._save("HANDS_FREE_WAKE_WORD", word, True)
+            else:
+                wake.setText(str(getattr(self.cfg, "HANDS_FREE_WAKE_WORD", "Skyfall")))   # needs letters
+
+        wake.editingFinished.connect(save_wake)
+        follow = QSpinBox()
+        follow.setRange(0, 120)
+        follow.setValue(int(getattr(self.cfg, "HANDS_FREE_FOLLOWUP_S", 30)))
+        follow.setSuffix(" s")
+        follow.setFixedWidth(96)
+        follow.setAlignment(Qt.AlignmentFlag.AlignRight)
+        follow.valueChanged.connect(lambda v: self._save("HANDS_FREE_FOLLOWUP_S", int(v), True))
+        return [
+            self._row("Hands-free", "No key to hold: Skyfall notices when you start and stop talking. Start with "
+                      "the wake word, or just talk right after a reply. Talk over Skyfall to stop or redirect "
+                      "it. For a conversation, use Start conversation in the tray menu.", sw),
+            self._row("Wake word", "Say it first when Skyfall hasn't just spoken to you, e.g. "
+                      "\u201cSkyfall, open Spotify\u201d. Applies after a restart.", wake),
+            self._row("Follow-up time", "How long after a reply you can just keep talking, without the wake "
+                      "word. Applies after a restart.", follow),
         ]
 
     def _location_row(self) -> QWidget:
