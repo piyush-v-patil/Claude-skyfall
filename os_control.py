@@ -571,10 +571,13 @@ EVENT_OBJECT_UNCLOAKED = 0x8018
 OBJID_WINDOW = 0
 WINEVENT_OUTOFCONTEXT = 0x0000
 WINEVENT_SKIPOWNPROCESS = 0x0002
+# Only whole-window events. Not LOCATIONCHANGE / SHOW / FOCUS / SELECTION...: those fire for the caret
+# and every moving child object (hundreds a second in browser and Electron apps while you type or
+# scroll), and each would cost a Python callback on the UI thread.
 _WINEVENT_RANGES = ((EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
                     (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
                     (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-                    (EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE),
+                    (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
                     (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED))
 if IS_WINDOWS:
     _WinEventProc = ctypes.WINFUNCTYPE(None, wintypes.HANDLE, wintypes.DWORD, wintypes.HWND, wintypes.LONG,

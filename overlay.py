@@ -1811,6 +1811,10 @@ class OverlayController(QObject):
         self._shown = ShownMarks()
         self.marks.removed.connect(self._shown.remove)
         self.window.suppressed_changed.connect(self.marks.set_suppressed)
+        # While a task runs, pinned marks don't query other apps' controls (Skyfall's own screen reads
+        # share that thread).
+        self._sig_state.connect(lambda name, _info: self.marks.set_busy(name in BUSY_STATES or name == "confirm"))
+        self._last_idle_esc = 0.0
         self._sig_click.connect(self._on_clicked)
         self._review_lock = threading.Lock()
         self._review_event: threading.Event | None = None
@@ -2013,15 +2017,33 @@ class OverlayController(QObject):
     def review_pending(self) -> bool:
         return self._review_event is not None
 
+    ESC_PAIR_S: ClassVar[float] = 1.0
+
     def escape_pressed(self, busy: bool) -> bool:
-        """A single Esc (from main's hotkeys, any thread): stop a pending review; otherwise, when no task
-        runs, clear the pinned marks. True if Esc was used for that (Esc still reaches the app)."""
+        """An Esc press (from main's hotkeys, any thread). One Esc stops a pending send review. With no
+        task running, Esc pressed twice within a second clears the pinned marks: a single Esc is for
+        the app (closing its menu or dialog), and a guide you are following must not vanish with it.
+        True if Esc was used for that (Esc still reaches the app either way)."""
         if self.cancel_review():
+            self._last_idle_esc = 0.0
             return True
-        if not busy and len(self._shown):
+        if busy or not len(self._shown):
+            self._last_idle_esc = 0.0
+            return False
+        now = time.monotonic()
+        if now - self._last_idle_esc <= self.ESC_PAIR_S:
+            self._last_idle_esc = 0.0
             self.clear_marks()
             return True
+        self._last_idle_esc = now
         return False
+
+    def close(self) -> None:
+        """At shutdown: unhook window events, stop the marks' timers and their lookup thread."""
+        try:
+            self.marks.close()
+        except Exception:  # noqa: BLE001 - shutting down anyway
+            pass
 
     def add_voice_controls(self, state: Callable[[], tuple[bool, bool, bool]],
                            on_hands_free: Callable[[bool], None], on_conversation: Callable[[], object],

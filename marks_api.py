@@ -9,6 +9,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+#: A rectangle lookup that couldn't finish in time (the UI Automation thread was busy, or a hung app).
+#: Unlike None ("the element is gone or offscreen") it means: keep the mark where it was.
+RECT_UNKNOWN = "unknown"
+
 
 @dataclass(frozen=True)
 class Anchor:
@@ -20,6 +24,9 @@ class Anchor:
     element_id: str = ""                               # "e12" from the latest UIA walk, if any
     hwnd: int = 0                                      # the element's top-level window
     pid: int = 0                                       # and its process (window-move tracking)
+    # Other controls close to it (physical px), so a note can avoid covering their text: a neighbouring
+    # list row's price, say. A soft preference, never a hard rule.
+    nearby: tuple[tuple[int, int, int, int], ...] = ()
 
     @property
     def point(self) -> tuple[int, int]:

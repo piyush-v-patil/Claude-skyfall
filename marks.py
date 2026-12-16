@@ -54,7 +54,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 import os_control as osc
-from marks_api import Anchor
+from marks_api import RECT_UNKNOWN, Anchor
 from subtitles import font, make_overlay_window, paint_glass, protect, text_layout
 
 MARGIN = 18                    # shadow room around every mark's body
@@ -67,9 +67,15 @@ HL_RADIUS = 9.0
 POINT_RING_R = 16.0            # vision anchors (no control rectangle): a ring of this radius
 HIGHLIGHT_S = 1.2              # an action highlight stays this long, then fades
 MAX_PINNED = 4
-TRACK_MS = 200                 # pinned marks: control position refresh (5 Hz)
-FOLLOW_MS = 33                 # while their window is being moved
-FOLLOW_SETTLE_S = 0.3
+TRACK_FAST_MS = 200            # pinned marks: control position refresh, 5 Hz just after a change...
+TRACK_SLOW_MS = 1000           # ...then 1 Hz (a query into the app's accessibility layer each time)
+TRACK_BOOST_S = 5.0            # how long "just after" a pin or a window event lasts
+FOLLOW_MS = 33                 # while their window is being dragged (between move-size start and end)
+FOLLOW_MAX_S = 30.0            # a missed "move ended" event can't leave the follow timer running
+PIN_MAX_AGE_S = 600.0          # guide marks nobody closed go away after 10 minutes
+WIDE_RATIO = 3.0               # a control at least 3x as wide as tall...
+WIDE_MAX_H = 64.0              # ...and at most this tall (logical px) is a row: notes go beside it
+NEARBY_WEIGHT = 0.25           # how much covering a neighbouring control counts against a placement
 TEXT = QColor(240, 240, 244)
 TEXT_DIM = QColor(160, 160, 172)
 INK = QColor(14, 14, 18)
@@ -116,6 +122,14 @@ def anchor_target(anchor: Anchor, screens: Sequence[Any] | None = None) -> QRect
     return QRectF(c.x() - POINT_RING_R, c.y() - POINT_RING_R, 2 * POINT_RING_R, 2 * POINT_RING_R)
 
 
+def nearby_logical(anchor: Anchor, screens: Sequence[Any] | None = None,
+                   shift: tuple[int, int] = (0, 0)) -> list[QRectF]:
+    """The anchor's neighbouring controls in logical coordinates (moved along if the control moved)."""
+    dx, dy = shift
+    return [native_rect_to_logical((r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy), screens)
+            for r in anchor.nearby]
+
+
 def work_area_for(target: QRectF, screens: Sequence[Any] | None = None) -> QRectF:
     screens = list(screens) if screens is not None else _screens()
     c = target.center().toPoint()
@@ -137,9 +151,23 @@ def _overlap(a: QRectF, b: QRectF) -> float:
     return 0.0 if r.isEmpty() else r.width() * r.height()
 
 
+def is_wide(target: QRectF) -> bool:
+    """A list row, table row or menu item: wide and short, with neighbours above and below it."""
+    return target.height() <= WIDE_MAX_H and target.width() >= WIDE_RATIO * max(1.0, target.height())
+
+
 def side_order(target: QRectF, pointer: QPointF | None) -> list[str]:
     """Below first, as people read down; but never on the side the pointer is on, so a note doesn't sit
-    under the hand (or under Skyfall's own next click)."""
+    under the hand (or under Skyfall's own next click).
+
+    A wide, short target (a row) is different: above or below it are the neighbouring rows, whose text a
+    note would cover, so it goes beside the row (right, then left: the pointer only swaps those two),
+    and only then below or above."""
+    if is_wide(target):
+        order = ["right", "left", "bottom", "top"]
+        if pointer is not None and pointer.x() > target.center().x():
+            order[0], order[1] = "left", "right"
+        return order
     order = list(SIDES)
     if pointer is None:
         return order
@@ -157,22 +185,27 @@ def side_order(target: QRectF, pointer: QPointF | None) -> list[str]:
 
 
 def place_box(target: QRectF, size: QSizeF, area: QRectF, avoid: Sequence[QRectF] = (),
-              pointer: QPointF | None = None, gap: float = GAP, pad: float = EDGE_PAD) -> tuple[QRectF, str]:
+              pointer: QPointF | None = None, gap: float = GAP, pad: float = EDGE_PAD,
+              nearby: Sequence[QRectF] = ()) -> tuple[QRectF, str]:
     """Where a box of ``size`` goes next to ``target`` (all logical coordinates).
 
-    Tries each side in order; on a side, centres the box on the target, then slides it along that side
-    to stay inside ``area`` (minus ``pad``). A side that would need the box to cover the target is out
-    unless nothing else works; among sides that fit, the one overlapping ``avoid`` least wins (ties: the
-    preferred order). -> (box, side)
+    Tries each side in order; on a side, centres the box on the target (a row's note: aligned to its
+    right end, where rows are usually emptier), then slides it along that side to stay inside ``area``
+    (minus ``pad``). A side that would need the box to cover the target is out unless nothing else
+    works; among sides that fit, the one overlapping ``avoid`` least wins, with covering ``nearby``
+    controls counting a quarter as much (ties: the preferred order). -> (box, side)
     """
     inner = area.adjusted(pad, pad, -pad, -pad)
     w, h = size.width(), size.height()
+    wide = is_wide(target)
     best: tuple[float, int, QRectF, str] | None = None
     for rank, side in enumerate(side_order(target, pointer)):
         if side == "bottom":
-            x, y = target.center().x() - w / 2, target.bottom() + gap
+            x = target.right() - w if wide else target.center().x() - w / 2
+            y = target.bottom() + gap
         elif side == "top":
-            x, y = target.center().x() - w / 2, target.top() - gap - h
+            x = target.right() - w if wide else target.center().x() - w / 2
+            y = target.top() - gap - h
         elif side == "right":
             x, y = target.right() + gap, target.center().y() - h / 2
         else:
@@ -184,7 +217,8 @@ def place_box(target: QRectF, size: QSizeF, area: QRectF, avoid: Sequence[QRectF
         y = min(max(y, inner.top()), max(inner.top(), inner.bottom() - h))
         box = QRectF(x, y, w, h)
         covers = _overlap(box, target.adjusted(-2, -2, 2, 2)) > 0
-        score = (0.0 if fits and not covers else 1e12) + sum(_overlap(box, a) for a in avoid)
+        score = (0.0 if fits and not covers else 1e12) + sum(_overlap(box, a) for a in avoid) \
+            + NEARBY_WEIGHT * sum(_overlap(box, n) for n in nearby)
         if best is None or (score, rank) < (best[0], best[1]):
             best = (score, rank, box, side)
     assert best is not None
@@ -364,9 +398,10 @@ class Note(_MarkWindow):
         h = max(text_h, self._badge()) + 2 * pad_y
         return QSizeF(math.ceil(pad_x + lead + text_w + tail + pad_x + 1), math.ceil(h))
 
-    def place(self, target: QRectF, area: QRectF, avoid: Sequence[QRectF], pointer: QPointF | None) -> QRectF:
+    def place(self, target: QRectF, area: QRectF, avoid: Sequence[QRectF], pointer: QPointF | None,
+              nearby: Sequence[QRectF] = ()) -> QRectF:
         self.target = QRectF(target)
-        self.box, self.side = place_box(target, self.body_size(), area, avoid, pointer)
+        self.box, self.side = place_box(target, self.body_size(), area, avoid, pointer, nearby=nearby)
         geo = self.box.adjusted(-MARGIN, -MARGIN, MARGIN, MARGIN).toAlignedRect()
         if geo != self.geometry():
             self.setGeometry(geo)
@@ -624,6 +659,7 @@ class MarksLayer(QObject):
         self.scale = scale
         self.suppressed = False
         self.input_active = False
+        self.busy = False                 # a task is running: no accessibility queries into other apps
         self.motion = osc.animations_enabled()
         self.avoid = avoid or (lambda: [])
         self.rect_source = rect_source
@@ -644,12 +680,14 @@ class MarksLayer(QObject):
         self.review = ReviewCard(self.accent)
         self.last_highlight: tuple[float, tuple[int, int, int, int] | None] = (0.0, None)
         self._track = QTimer(self)
-        self._track.setInterval(TRACK_MS)
+        self._track.setInterval(TRACK_FAST_MS)
         self._track.timeout.connect(self._tick)
+        self._boost_until = 0.0
         self._follow = QTimer(self)
         self._follow.setInterval(FOLLOW_MS)
         self._follow.timeout.connect(self._follow_tick)
-        self._last_event = 0.0
+        self._follow_since = 0.0
+        self._event_pending = False
         self.hook = osc.WinEventHook(self._on_win_event)
         self._rects_ready.connect(self._apply_rects)
         self._apply_style()
@@ -675,10 +713,23 @@ class MarksLayer(QObject):
         windows = self._all_windows()
         if on:
             for w in windows:
-                w.hide_now()
-        else:
+                if w is not self.review and w is not self.review_hl:   # a send review stays visible
+                    w.hide_now()
+            self._stop_tracking()            # nothing polls while a game is in front
+        elif self.pinned:
             for pin in self.pinned:
                 self._show_pin(pin)
+            self._start_tracking()
+
+    def set_busy(self, on: bool) -> None:
+        """A task is running (thinking, acting, looking): don't query other apps' controls meanwhile;
+        Skyfall's own screen reads use the same accessibility thread. Window moves are still followed."""
+        if on == self.busy:
+            return
+        self.busy = on
+        if not on and self.pinned and not self.suppressed:
+            self._boost()
+            self._refresh_rects()
 
     def set_input_active(self, on: bool) -> None:
         """Safe from any thread: a plain window-style change on the pinned notes."""
@@ -722,7 +773,9 @@ class MarksLayer(QObject):
         target = anchor_target(anchor, self.screens())
         n = self.note_win
         n.text, n.number = text, None
-        n.place(target, work_area_for(target, self.screens()), self._avoid_for(None), self.pointer())
+        screens = self.screens()
+        n.place(target, work_area_for(target, screens), self._avoid_for(None), self.pointer(),
+                nearby_logical(anchor, screens))
         n.appear(ttl_s)
         return True
 
@@ -754,6 +807,7 @@ class MarksLayer(QObject):
         note.text, note.number = " ".join((text or "").split()), number
         pin = Pinned(mark_id, anchor, note.text, number, hl, note, rect=anchor.rect,
                      frame=self.window_frame(anchor.hwnd) if anchor.hwnd else None)
+        pin.extra["t"] = time.monotonic()
         note.closed.connect(lambda mid=mark_id: self.unpin(mid))
         self.pinned.append(pin)
         self._apply_style()
@@ -801,7 +855,11 @@ class MarksLayer(QObject):
         if pin.note.text or pin.number is not None:
             if not pin.note.text:
                 pin.note.text = "Here"
-            pin.note.place(target, work_area_for(target, screens), self._avoid_for(pin), None)
+            shift = (0, 0)
+            if pin.rect is not None and pin.anchor.rect is not None:
+                shift = (pin.rect[0] - pin.anchor.rect[0], pin.rect[1] - pin.anchor.rect[1])
+            pin.note.place(target, work_area_for(target, screens), self._avoid_for(pin), None,
+                           nearby_logical(pin.anchor, screens, shift))
 
     def _reflow(self) -> None:
         """Place the pinned notes again, in order, each avoiding every pinned control and earlier note."""
@@ -828,6 +886,9 @@ class MarksLayer(QObject):
 
     # ------------------------------------------------------------- tracking
     def _start_tracking(self) -> None:
+        if self.suppressed or not self.pinned:
+            return
+        self._boost()
         if not self._track.isActive():
             self._track.start()
         pid = next((p.anchor.pid for p in reversed(self.pinned) if p.anchor.pid), 0)
@@ -839,26 +900,56 @@ class MarksLayer(QObject):
         self._follow.stop()
         self.hook.unwatch()
 
-    def _on_win_event(self, _event: int, hwnd: int) -> None:
-        """WinEvent (UI thread): something happened to a window of the watched app, or the foreground
-        changed. Only mark it; the follow timer does the work at most every 33 ms."""
-        if any(pin.anchor.hwnd for pin in self.pinned):
-            self._last_event = time.monotonic()
+    def _boost(self) -> None:
+        """Check often for a few seconds (just pinned, or a window just changed), then settle to 1 Hz."""
+        self._boost_until = time.monotonic() + TRACK_BOOST_S
+        if self._track.interval() != TRACK_FAST_MS:
+            self._track.setInterval(TRACK_FAST_MS)
+
+    def _on_win_event(self, event: int, hwnd: int) -> None:
+        """WinEvent (UI thread): a window of the watched app moved, minimised, was cloaked or closed, or
+        the foreground changed. Dragging: follow every 33 ms until it ends. Anything else: one update."""
+        del hwnd
+        if not any(pin.anchor.hwnd for pin in self.pinned) or self.suppressed:
+            return
+        self._boost()
+        if event == osc.EVENT_SYSTEM_MOVESIZESTART:
+            self._follow_since = time.monotonic()
             if not self._follow.isActive():
                 self._follow.start()
-            del hwnd
+            return
+        if event == osc.EVENT_SYSTEM_MOVESIZEEND:
+            self._follow.stop()
+            self._apply_visibility_and_frames()
+            self._refresh_rects()                      # it settled: ask where the control is now
+            return
+        if not self._event_pending:                    # coalesce bursts into one update
+            self._event_pending = True
+            QTimer.singleShot(0, self._event_update)
+
+    def _event_update(self) -> None:
+        self._event_pending = False
+        if self.pinned and not self.suppressed:
+            self._apply_visibility_and_frames()
 
     def _follow_tick(self) -> None:
-        """While a window moves: shift its marks by the window's own movement (no UI Automation)."""
+        """While a window is dragged: shift its marks by the window's own movement (no UI Automation)."""
         self._apply_visibility_and_frames()
-        if time.monotonic() - self._last_event > FOLLOW_SETTLE_S:
-            self._follow.stop()
-            self._refresh_rects()                      # once it settles, ask where the control is now
+        if time.monotonic() - self._follow_since > FOLLOW_MAX_S:
+            self._follow.stop()                        # the "move ended" event never came
 
     def _tick(self) -> None:
-        if not self.pinned:
+        if not self.pinned or self.suppressed:
             self._stop_tracking()
             return
+        now = time.monotonic()
+        for pin in list(self.pinned):                  # guide marks nobody closed
+            if now - float(pin.extra.get("t", now)) > PIN_MAX_AGE_S:
+                self.unpin(pin.id)
+        if not self.pinned:
+            return
+        if now > self._boost_until and self._track.interval() != TRACK_SLOW_MS:
+            self._track.setInterval(TRACK_SLOW_MS)
         self._apply_visibility_and_frames()
         self._refresh_rects()
 
@@ -887,7 +978,7 @@ class MarksLayer(QObject):
                 self._show_pin(pin)
 
     def _refresh_rects(self) -> None:
-        if self.rect_source is None or not self.pinned or self._refreshing:
+        if self.rect_source is None or not self.pinned or self._refreshing or self.busy or self.suppressed:
             return
         work = [(pin.id, pin.anchor) for pin in self.pinned if not pin.hidden and pin.anchor.element_id]
         if not work:
@@ -918,6 +1009,8 @@ class MarksLayer(QObject):
             if pin.id not in rects:
                 continue
             rect = rects[pin.id]
+            if isinstance(rect, str) and rect == RECT_UNKNOWN:
+                continue                               # the lookup was busy or slow: keep it where it is
             if rect is None:                           # scrolled away or gone: hide until it returns
                 if not pin.hidden:
                     pin.extra["lost"] = True
@@ -937,9 +1030,8 @@ class MarksLayer(QObject):
 
     # --------------------------------------------------------------- review
     def show_review(self, anchor: Anchor, title: str, seconds: float) -> None:
-        """Shown whatever the marks setting (it is a safety step with its own setting)."""
-        if self.suppressed:
-            return
+        """Shown whatever the marks setting (it is a safety step with its own setting), and even in game
+        mode: a send must never count down invisibly."""
         self._apply_style()
         target = anchor_target(anchor, self.screens())
         self.review_hl.set_target(target, round_=anchor.rect is None)

@@ -40,6 +40,7 @@ from PIL import Image
 
 import os_control as osc
 from config import SkyfallConfig
+from marks_api import RECT_UNKNOWN
 from telemetry import Stopwatch, now_ms
 
 log = logging.getLogger("skyfall.perception")
@@ -542,6 +543,7 @@ class UiaWalker:
         # pinned ones ("e12#3") outlive later walks until evicted (a persistent mark keeps its element).
         self._walk_map: dict[str, Any] = {}
         self._pins: collections.OrderedDict[str, Any] = collections.OrderedDict()
+        self._rect_future: Future | None = None
         self._pin_seq = 0
         self._exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="uia",
                                         initializer=self._init_com)
@@ -616,16 +618,24 @@ class UiaWalker:
     def unpin(self, key: str) -> None:
         self._pins.pop(key, None)
 
-    def element_rect(self, key: str, timeout_s: float = 0.12) -> tuple[int, int, int, int] | None:
+    def element_rect(self, key: str, timeout_s: float = 0.12) -> tuple[int, int, int, int] | str | None:
         """Where an element is now (physical px): a pin key, or an id from the latest walk.
-        None if it is gone, offscreen or the lookup is slow (a hung app)."""
+        None if it is gone or offscreen; RECT_UNKNOWN if the lookup couldn't run or finish in time."""
         el = self._pins.get(key) if "#" in key else self._walk_map.get(key)
         if el is None:
             return None
+        # Never queue behind Skyfall's own screen reads, and never more than one lookup at a time: a
+        # backlog here would delay focused() / element_at(), which the typing checks rely on.
+        if self._busy.is_set():
+            return RECT_UNKNOWN
+        pending = self._rect_future
+        if pending is not None and not pending.done():
+            return RECT_UNKNOWN
         try:
-            return self._exec.submit(self._rect_of, el).result(timeout=timeout_s)
+            self._rect_future = fut = self._exec.submit(self._rect_of, el)
+            return fut.result(timeout=timeout_s)
         except (FutureTimeout, RuntimeError):
-            return None
+            return RECT_UNKNOWN              # slow (a busy or hung app): keep the mark where it was
 
     def focused(self, timeout_s: float = 0.15) -> HitInfo | None:
         try:
@@ -880,9 +890,9 @@ class Perception:
         """Keep an element of the latest look so a persistent mark can follow it (-> key, "" if unknown)."""
         return self.uia.pin_element(element_id)
 
-    def element_rect(self, key: str) -> tuple[int, int, int, int] | None:
-        """Where an element is now, in physical px (None if gone/offscreen). The marks layer polls this
-        slowly while a persistent mark is shown, to follow scrolling inside the app."""
+    def element_rect(self, key: str) -> tuple[int, int, int, int] | str | None:
+        """Where an element is now, in physical px (None if gone/offscreen, RECT_UNKNOWN if the lookup
+        was busy or slow). The marks layer polls this slowly while a persistent mark is shown."""
         return self.uia.element_rect(key)
 
     def stop(self) -> None:
