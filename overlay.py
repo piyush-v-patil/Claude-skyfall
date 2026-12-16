@@ -26,11 +26,12 @@ Qt signals that are delivered on the GUI thread.
 from __future__ import annotations
 
 import math
+import re
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ClassVar
 
 from PySide6.QtCore import (
     QEasingCurve,
@@ -69,6 +70,8 @@ from PySide6.QtWidgets import QLineEdit, QMenu, QPushButton, QSystemTrayIcon, QW
 
 import fx
 import os_control as osc
+from cursor_label import ClickRing, CursorLabel
+from subtitles import SubtitleBar
 
 CANVAS_W = 620
 CANVAS_H = 440
@@ -138,6 +141,21 @@ def _text_layout(text: str, font: QFont, width: float,
     return layout, max(y, line_h), line_h
 
 
+COMPACT_CHARS = 44
+CLICK_VERBS = {"Click", "Double-click", "Right-click", "Middle-click"}
+
+
+def compact_line(text: str, limit: int = COMPACT_CHARS) -> str:
+    """A short status for the capsule when the full text is shown in the subtitles."""
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    first = re.split(r"(?<=[.!?])\s", text, maxsplit=1)[0]
+    if len(first) <= limit:
+        return first
+    return text[:limit].rsplit(" ", 1)[0].rstrip(",;:") + "…"
+
+
 @dataclass
 class StepView:
     label: str
@@ -197,6 +215,9 @@ class OverlayWindow(QWidget):
         self._voice_result = False
         self._editing_voice = ""
         self.last_result: tuple[str, str] | None = None
+        # "split" text surfaces: words go to the top subtitles, the capsule keeps a short status.
+        self.compact_text = False
+        self.full_text = ""
 
         self._pill_w, self._pill_h = HANDLE_W, HANDLE_H
         self._target = (HANDLE_W, HANDLE_H)
@@ -275,7 +296,7 @@ class OverlayWindow(QWidget):
         return button
 
     def _copy(self) -> None:
-        QGuiApplication.clipboard().setText(self.headline)
+        QGuiApplication.clipboard().setText(self.full_text or self.headline)
         self.copy_btn.setText("Copied")
         self._copy_timer.start(1500)
 
@@ -286,6 +307,8 @@ class OverlayWindow(QWidget):
 
     def _expand(self) -> None:
         self.expanded = not self.expanded
+        if self.compact_text and self.full_text and self._is_toast():
+            self.headline = self.full_text if self.expanded else compact_line(self.full_text)
         self.expand_btn.setText("Compact" if self.expanded else "Expand")
         self._scroll = 0.0
         self._set_toast_hover(self.hover)
@@ -582,13 +605,16 @@ class OverlayWindow(QWidget):
             self.headline, self.subline = "", "Checking the screen…"
         elif state in TERMINAL_STATES:
             self.headline = msg or {"done": "Done", "stopped": "Stopped"}.get(state, state.capitalize())
+            self.full_text = self.headline
+            if self.compact_text:
+                self.headline = compact_line(self.headline)     # the whole text is in the subtitles
             self.subline = ""
             self.steps = []
             self._hide_confirm()
             if state != "ready":
                 self._result_command = info.get("command", "")
                 self._voice_result = bool(info.get("voice"))
-                self.last_result = (state, self.headline)
+                self.last_result = (state, self.full_text)
             self._hide_timer.start(self._reading_ms())
 
         if state != "command":
@@ -934,8 +960,8 @@ class OverlayWindow(QWidget):
         p.drawText(box, align, shown)
 
     def set_caption(self, text: str) -> None:
-        if self.state not in ("listening", "transcribing"):
-            return
+        if self.state not in ("listening", "transcribing") or self.compact_text:
+            return                     # split text: your words are in the top subtitles instead
         old, new = self.caption.split(), text.split()
         same = 0
         while same < min(len(old), len(new)) and old[same] == new[same]:
@@ -1510,7 +1536,8 @@ class OverlayController(QObject):
                  confirm_flag: threading.Event | None = None,
                  idle_handle: bool = True, hint: str = "",
                  on_settings: Callable[[], None] | None = None,
-                 on_update: Callable[[], None] | None = None, style: str = "refined") -> None:
+                 on_update: Callable[[], None] | None = None, style: str = "refined",
+                 text_surfaces: str = "split") -> None:
         super().__init__()
         self.on_result: Callable[[str, str], None] | None = None   # e.g. read the result aloud
         self.on_confirm_needed: Callable[[str, str], None] | None = None
@@ -1523,6 +1550,27 @@ class OverlayController(QObject):
         self.confirm_flag = confirm_flag  # GlobalHotkeys.confirm_pending
 
         self._sig_state.connect(self.window.set_state)
+        # Split text surfaces (like Skydive): your words and Skyfall's replies in subtitles at the top,
+        # the step being carried out in a label at the mouse pointer.
+        self.text_surfaces = text_surfaces
+        self.subtitles: SubtitleBar | None = None
+        self.cursor_label: CursorLabel | None = None
+        self.click_ring: ClickRing | None = None
+        self._labels: list[str] = []
+        self._intent_fresh = True
+        if text_surfaces == "split":
+            self.subtitles = SubtitleBar(accent)
+            self.cursor_label = CursorLabel(accent)
+            self.click_ring = ClickRing(accent)
+            self.window.compact_text = True
+            if position == "top_center":
+                self.subtitles.top_offset = 78      # below the capsule
+            self._sig_state.connect(self._route_state)
+            self._sig_text.connect(self._route_text)
+            self._sig_caption.connect(self._route_caption)
+            self._sig_plan.connect(self._route_plan)
+            self._sig_plan_add.connect(self._route_plan_add)
+            self._sig_step.connect(self._route_step)
         self._sig_text.connect(self.window.append_text)
         self._sig_plan.connect(self.window.set_plan)
         self._sig_plan_add.connect(self.window.add_step)
@@ -1571,6 +1619,67 @@ class OverlayController(QObject):
         self.tray.show()
         if idle_handle:
             self.window.set_state("idle", {})
+
+    # ------------------------------------------------- split text surfaces (UI thread)
+    STATUS_WORDS: ClassVar[dict[str, str]] = {"listening": "Listening",
+        "transcribing": "Listening", "thinking": "Thinking", "acting": "Working", "observing": "Working",
+        "done": "Done", "question": "Question", "error": "Problem", "impossible": "Can't do that",
+        "refusal": "Declined", "stopped": "Stopped", "confirm": "Needs you"}
+
+    def _route_state(self, name: str, info: dict) -> None:
+        sub, label = self.subtitles, self.cursor_label
+        if sub is None or label is None:
+            return
+        if name in self.STATUS_WORDS:
+            sub.set_status(self.STATUS_WORDS[name])
+        if name == "listening":
+            if sub.kind == "reply":
+                sub.clear()                         # you started talking: the old answer goes
+        elif name == "thinking":
+            self._intent_fresh = True
+        elif name == "observing":
+            label.hide_soon(450)
+        elif name in TERMINAL_STATES and name != "ready":
+            label.hide_soon(250)
+            msg = str(info.get("message") or "")
+            if msg:
+                sub.show_reply(msg)
+            elif sub.kind in ("intent", "you"):
+                sub.fade_out(400)
+        elif name == "idle":
+            label.hide_soon(250)
+            if sub.kind in ("intent", "you"):
+                sub.fade_out(300)
+
+    def _route_text(self, delta: str) -> None:
+        if self.subtitles is None:
+            return
+        if self._intent_fresh:
+            self._intent_fresh = False
+            self.subtitles.show_intent(delta)
+        else:
+            self.subtitles.append_intent(delta)
+
+    def _route_caption(self, text: str) -> None:
+        if self.subtitles is not None:
+            self.subtitles.show_user(text)
+
+    def _route_plan(self, labels: list) -> None:
+        self._labels = [str(x) for x in labels]
+
+    def _route_plan_add(self, label: str) -> None:
+        self._labels.append(label)
+
+    def _route_step(self, index: int, status: str) -> None:
+        if self.cursor_label is None:
+            return
+        if status == "running" and 0 <= index < len(self._labels):
+            self.cursor_label.show_label(self._labels[index])
+        elif status in ("error", "denied"):
+            self.cursor_label.hide_soon(600)
+        elif (status == "done" and self.click_ring is not None and 0 <= index < len(self._labels)
+              and self._labels[index].split(" ", 1)[0] in CLICK_VERBS):
+            self.click_ring.flash_at(QCursor.pos())          # Skyfall put the pointer where it clicked
 
     def call_soon(self, fn: Callable[[], None]) -> None:
         """Run ``fn`` on the UI thread (safe from any thread)."""

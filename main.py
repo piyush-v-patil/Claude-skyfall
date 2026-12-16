@@ -120,6 +120,7 @@ class SkyfallApp:
             confirm_flag=self.hotkeys.confirm_pending, idle_handle=cfg.OVERLAY_IDLE_HANDLE,
             hint=_hint(cfg.HOTKEY_VOICE, cfg.HOTKEY_TEXT),
             on_settings=self.open_settings, on_update=lambda: self.check_for_updates(interactive=True),
+            text_surfaces=cfg.TEXT_SURFACES,
             style=cfg.OVERLAY_STYLE)
         self._settings_window: Any = None
 
