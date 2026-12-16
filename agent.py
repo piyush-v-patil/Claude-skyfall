@@ -537,6 +537,8 @@ class ActionExecutor:
         self.input = osc.InputController(cfg.TYPE_CHUNK_CHARS, cfg.DRAG_STEPS)
         # Opens apps and web addresses without typing (quick_commands.QuickCommands on Windows).
         self.opener: Any = None
+        # Pauses the task when the user moves the mouse (set by the agent while a task runs).
+        self.cursor_watch: osc.CursorWatch | None = None
 
     # ------------------------------------------------------------- guards
     def _check_not_covered(self, obs: Observation, nx: int, ny: int, element_id: str | None) -> None:
@@ -642,9 +644,14 @@ class ActionExecutor:
         if verdict is None:
             return True
         self._input_active(False)              # the Allow / Deny buttons must take the user's click
+        watch = self.cursor_watch
+        if watch is not None:
+            watch.pause()                      # moving the mouse to Allow / Deny is not a takeover
         try:
             return self.ui.confirm(verdict.title, verdict.detail, self.cfg.CONFIRM_TIMEOUT_SEC)
         finally:
+            if watch is not None:
+                watch.resume()
             self._input_active(True)
 
     def _input_active(self, on: bool) -> None:
@@ -834,6 +841,24 @@ class BatchRun:
         self.executor.input.release_all()
         if self._started:
             self.executor._input_active(False)  # noqa: SLF001
+
+
+PAUSED_MESSAGE = "Paused because you moved the mouse. Say \u201ccontinue\u201d to pick up where I left off."
+PAUSED_TOOL_RESULT = ("Not finished: the user moved the mouse, so Skyfall paused here and the rest of this "
+                      "batch did not run. Look at the screen again before acting.")
+RESUMABLE = ("needs_user", "limit", "paused")   # a follow-up within 5 minutes continues these
+
+
+def close_open_tool_calls(messages: list[dict[str, Any]], note: str) -> None:
+    """A task that stopped mid-batch leaves tool calls without results, which the API rejects on the next
+    request: answer each one, so the conversation can be continued."""
+    if not messages or messages[-1].get("role") != "assistant":
+        return
+    ids = [getattr(b, "id", None) or (b.get("id") if isinstance(b, dict) else None)
+           for b in messages[-1].get("content") or []
+           if (getattr(b, "type", None) or (b.get("type") if isinstance(b, dict) else None)) == "tool_use"]
+    if ids:
+        messages.append({"role": "user", "content": [tool_result(i, note, is_error=True) for i in ids]})
 
 
 # =============================================================================
@@ -1061,6 +1086,10 @@ class SkyfallAgent:
 
     def abort(self) -> None:
         osc.ABORT_EVENT.set()
+        self._close_stream()
+
+    def _close_stream(self) -> None:
+        """End the Claude request in flight (kill switch, or the user took over the mouse)."""
         with self._stream_lock:
             stream = self._current_stream
         if stream is not None:
@@ -1156,8 +1185,7 @@ class SkyfallAgent:
                 live_by_index: dict[int, LiveBatch] = {}
                 self._live_halted = False
                 for event in stream:
-                    if osc.ABORT_EVENT.is_set():
-                        raise osc.AbortedError("Stopped by kill switch")
+                    osc.InputController.check_abort()      # kill switch, or the user moved the mouse
                     etype = getattr(event, "type", "")
                     if etype == "content_block_start":
                         block = event.content_block
@@ -1201,15 +1229,20 @@ class SkyfallAgent:
             "sound and by what is on screen, e.g. 'open crow' -> Chrome"
             + (f"; words this user often says: {self.cfg.SPEECH_VOCAB}" if self.cfg.SPEECH_VOCAB.strip() else "")
             + ")")
-        resume = (prev is not None and prev.ended_status in ("needs_user", "limit")
+        resume = (prev is not None and prev.ended_status in RESUMABLE
                   and time.monotonic() - prev.ended_at < 300)
         if resume:
             assert prev is not None
             turn = prev.turn_counter
-            prev.messages.append({"role": "user", "content": [
+            follow_up = [
                 {"type": "text", "text": f"{label.replace('User command', 'User follow-up')}: {command}"},
                 *observation_blocks(obs, turn),
-            ]})
+            ]
+            last = prev.messages[-1] if prev.messages else None
+            if last is not None and last["role"] == "user" and isinstance(last["content"], list):
+                last["content"].extend(follow_up)      # the turn closed on a user message: keep one
+            else:
+                prev.messages.append({"role": "user", "content": follow_up})
             prev.command = f"{prev.command} → {command}"
             prev.ended_status = ""
             return prev
@@ -1227,6 +1260,45 @@ class SkyfallAgent:
         self._conversation = conv
         return conv
 
+    def _start_cursor_watch(self) -> osc.CursorWatch | None:
+        """Watch for the user moving the mouse while this task runs (Windows only)."""
+        inp = getattr(self.executor, "input", None)
+        if not (osc.IS_WINDOWS and self.cfg.MOUSE_TAKEOVER and inp is not None):
+            return None
+        try:
+            watch = osc.CursorWatch(inp, on_takeover=self._close_stream)
+            watch.start()
+        except Exception:  # a task must still run without it
+            log.debug("cursor watch unavailable", exc_info=True)
+            return None
+        self.executor.cursor_watch = watch
+        return watch
+
+    def _note_live_progress(self, conv: _Conversation | None) -> None:
+        """Paused while Claude was still writing: its reply is lost, so tell it what already ran."""
+        done = [step_label(step, live.run.obs) for live in self._live.values()
+                for step, r in zip(live.steps, live.run.results, strict=False) if r.ok]
+        if conv is None or not done or not conv.messages or conv.messages[-1]["role"] != "user":
+            return
+        content = conv.messages[-1]["content"]
+        if isinstance(content, list):
+            content.append({"type": "text", "text": "Skyfall paused because the user moved the mouse. "
+                                                    "Already done before the pause: " + "; ".join(done) + "."})
+
+    @staticmethod
+    def _end_conversation(conv: _Conversation, status: str) -> None:
+        if status == "paused":
+            close_open_tool_calls(conv.messages, PAUSED_TOOL_RESULT)   # so "continue" can pick it up
+        conv.ended_status = status
+        conv.ended_at = time.monotonic()
+
+    def _stop_cursor_watch(self, watch: osc.CursorWatch | None) -> None:
+        if watch is not None:
+            watch.stop()
+        if hasattr(self.executor, "cursor_watch"):
+            self.executor.cursor_watch = None
+        osc.TAKEOVER_EVENT.clear()                     # never leaks into the next task
+
     def note_finished(self, command: str, status: str) -> None:
         """Remember a command finished elsewhere (an instant command), as context for the next ones."""
         self._recent.append(f"{command} ({status})")
@@ -1241,6 +1313,8 @@ class SkyfallAgent:
         self.perception.grabber.acquire_active()
         status, message = "error", ""
         conv: _Conversation | None = None
+        osc.TAKEOVER_EVENT.clear()
+        watch = self._start_cursor_watch()
         try:
             osc.InputController.check_abort()
             # Only compare a speculative capture after restarting the idle frame grabber.
@@ -1258,8 +1332,7 @@ class SkyfallAgent:
             status = "limit"
             message = f"Paused after {self.cfg.MAX_TURNS} turns. Say “continue” to keep going."
             while turn < self.cfg.MAX_TURNS:
-                if osc.ABORT_EVENT.is_set():
-                    raise osc.AbortedError("Stopped by kill switch")
+                osc.InputController.check_abort()          # kill switch, or the user moved the mouse
                 if time.monotonic() > deadline:
                     message = f"Paused after {self.cfg.MAX_TASK_SECONDS // 60} minutes. Say “continue” to keep going."
                     break
@@ -1413,6 +1486,9 @@ class SkyfallAgent:
                     break
             else:
                 status = "limit"
+        except osc.TookOverError:
+            status, message = "paused", PAUSED_MESSAGE
+            self._note_live_progress(conv)
         except osc.AbortedError:
             status, message = "stopped", "Stopped."
         except anthropic.AuthenticationError:
@@ -1428,26 +1504,32 @@ class SkyfallAgent:
         except anthropic.APIConnectionError:
             if osc.ABORT_EVENT.is_set():
                 status, message = "stopped", "Stopped."
+            elif osc.TAKEOVER_EVENT.is_set():          # the stream was closed because you moved the mouse
+                status, message = "paused", PAUSED_MESSAGE
             else:
                 status, message = "error", "Network error talking to the Claude API."
         except Exception as exc:
-            log.exception("task %s crashed", task_id)
-            status, message = "error", f"{type(exc).__name__}: {exc}"
+            if osc.TAKEOVER_EVENT.is_set():            # e.g. the closed stream raised on its way out
+                status, message = "paused", PAUSED_MESSAGE
+            else:
+                log.exception("task %s crashed", task_id)
+                status, message = "error", f"{type(exc).__name__}: {exc}"
         finally:
+            self._stop_cursor_watch(watch)
             self._close_live()
             self.perception.grabber.release_active()
 
         wall = now_ms() - t_start
         if conv is not None:
-            conv.ended_status = status
-            conv.ended_at = time.monotonic()
+            self._end_conversation(conv, status)
         if status in ("done", "impossible", "stopped", "refusal"):
             self._recent.append(f"{command} ({status})")
             self._recent = self._recent[-10:]
         self.session.event("task_end", task_id=task_id, status=status, message=message,
                            wall_ms=round(wall, 1), turns=len(rows))
         print_task_summary(task_id, command, rows, status, wall)
-        self.ui.state({"done": "done", "needs_user": "question", "limit": "question"}.get(status, status),
+        self.ui.state({"done": "done", "needs_user": "question", "limit": "question",
+                       "paused": "question"}.get(status, status),
                       {"message": message, "command": command, "voice": (meta or {}).get("source") == "voice"})
         return TaskOutcome(status, message, len(rows), wall)
 

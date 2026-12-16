@@ -408,6 +408,10 @@ class SkyfallApp:
     # ------------------------------------------------------ notifications
     def _announce_outcome(self, status: str, message: str, command: str = "") -> None:
         """When a task ends: say it and show a Windows notification (not for tasks you stopped)."""
+        if status == "paused":
+            # You moved the mouse: you know why it stopped, so just a soft chime (no voice, no toast).
+            self.speaker.say("", sound="attention")
+            return
         kind = OUTCOME_KIND.get(status)
         if kind is None or not message:
             return

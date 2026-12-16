@@ -85,6 +85,9 @@ class SkyfallConfig:
     WEB_ANSWERS: bool = True
     # Run each action the moment Claude has written it, instead of waiting for the whole batch.
     STREAM_ACTIONS: bool = True
+    # Moving the mouse during a task pauses it: your hand always wins over Skyfall's, and the task
+    # can be picked up again by saying "continue".
+    MOUSE_TAKEOVER: bool = True
     # Optional, for weather and "near me": "City, Region, CC" (CC = two-letter country code).
     USER_LOCATION: str = ""
     # Everyday commands (open/switch apps, close windows, media, volume, web search) done on the PC
