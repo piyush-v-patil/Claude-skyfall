@@ -285,9 +285,9 @@ def test_speaking_during_a_task_stops_it_and_carries_on(monkeypatch: pytest.Monk
     thread = threading.Thread(target=task)
     thread.start()
     app = types.SimpleNamespace(
-        _busy=busy, _lifecycle=threading.Lock(), _task_thread=thread,
+        _busy=busy, _lifecycle=threading.Lock(), _task_thread=thread, _pending_interrupt=None,
         speaker=types.SimpleNamespace(stop=lambda: None),
-        agent=types.SimpleNamespace(abort=lambda reason="stop": aborted.append(reason)))
+        agent=types.SimpleNamespace(abort=lambda reason="stop", task=None: aborted.append(reason), task_serial=1))
     app._on_voice_command = lambda text, spec, meta: redirected.append((text, meta))
     main.SkyfallApp._interrupt_with(app, "actually make it blue", {"hands_free": True})
     end = time.monotonic() + 3

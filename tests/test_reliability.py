@@ -208,6 +208,7 @@ def test_app_opens_first_then_hands_over(monkeypatch: pytest.MonkeyPatch) -> Non
         session=types.SimpleNamespace(event=lambda kind, **d: None),
         start_task=lambda text, spec, meta: tasks.append((text, meta)))
     app._try_open_then = lambda text, source: main.SkyfallApp._try_open_then(app, text, source)
+    app._open_followup_after = lambda status, wait_s=30.0: main.SkyfallApp._open_followup_after(app, status, wait_s)
     assert main.SkyfallApp._try_quick(app, "open notepad and type hello", "voice")
     end = time.monotonic() + 2
     while not tasks and time.monotonic() < end:
@@ -273,6 +274,7 @@ def _quick_app(quick: QuickCommands) -> tuple[Any, list[Any], list[Any]]:
         start_task=lambda text, spec, meta: tasks.append(text))
     app._is_personal = lambda text: main.SkyfallApp._is_personal(app, text)
     app._try_open_then = lambda text, source: main.SkyfallApp._try_open_then(app, text, source)
+    app._open_followup_after = lambda status, wait_s=30.0: main.SkyfallApp._open_followup_after(app, status, wait_s)
     return app, tasks, states
 
 

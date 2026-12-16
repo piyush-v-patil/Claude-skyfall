@@ -1748,6 +1748,7 @@ class OverlayController(QObject):
     _sig_plan = Signal(list)
     _sig_plan_add = Signal(str)
     _sig_click = Signal(int, int)
+    _sig_followup = Signal(float)
     _sig_step = Signal(int, str)
     _sig_level = Signal(float)
     _sig_caption = Signal(str)
@@ -1797,6 +1798,7 @@ class OverlayController(QObject):
             self._sig_plan_add.connect(self._route_plan_add)
             self._sig_step.connect(self._route_step)
             self._sig_click.connect(self.click_ring.flash_at_native)
+            self._sig_followup.connect(self.subtitles.show_waiting)
         self._sig_text.connect(self.window.append_text)
         self._sig_plan.connect(self.window.set_plan)
         self._sig_plan_add.connect(self.window.add_step)
@@ -1907,6 +1909,11 @@ class OverlayController(QObject):
             self.cursor_label.show_label(self._labels[index])
         elif status in ("error", "denied"):
             self.cursor_label.hide_soon(600)
+
+    def followup_open(self, seconds: float) -> None:
+        """Hands-free: Skyfall is listening for your reply for ``seconds`` (safe from any thread)."""
+        if self.subtitles is not None:
+            self._sig_followup.emit(float(seconds))
 
     def clicked(self, x: int, y: int) -> None:
         """Skyfall clicked at (x, y) in physical pixels (from the agent thread): flash the ring there."""

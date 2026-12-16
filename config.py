@@ -98,11 +98,12 @@ class SkyfallConfig:
     SHARE_WINDOW_CONTEXT: bool = True
     # Show your words in the capsule while you talk (re-transcribes as you speak; costs some CPU).
     LIVE_CAPTIONS: bool = True
-    # Hands-free: no talk key. Skyfall notices when you speak; within HANDS_FREE_FOLLOWUP_S of your
-    # last command (or its last answer) everything you say is a command, otherwise only sentences
-    # that start with the wake word. Talking over Skyfall stops its voice; a new command stops a task.
+    # Hands-free: no talk key. Skyfall notices when you speak. For HANDS_FREE_FOLLOWUP_S after it has
+    # answered or asked something (once it has finished speaking), what you say is taken as the reply;
+    # otherwise only sentences that start with the wake word count. Short on purpose: a long window turns
+    # ordinary talk in the room into commands. Talking over Skyfall stops its voice.
     HANDS_FREE: bool = False
-    HANDS_FREE_FOLLOWUP_S: float = 30.0
+    HANDS_FREE_FOLLOWUP_S: float = 10.0
     HANDS_FREE_WAKE_WORD: str = "Skyfall"
     # Echo cancellation: subtract what the PC is playing (speaker loopback) from the microphone.
     ECHO_CANCEL: bool = True

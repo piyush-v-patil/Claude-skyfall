@@ -79,6 +79,13 @@ class EchoCanceller:
             self._thread = None
 
     @property
+    def ready(self) -> bool:
+        """Running and capturing the speaker mix, so the PC's own sound can be removed whenever it plays
+        (``active`` is only True while something is actually playing)."""
+        thread = self._thread
+        return self._apm is not None and not self._failed and thread is not None and thread.is_alive()
+
+    @property
     def active(self) -> bool:
         """True while the canceller is running and the speaker mix is being received."""
         return self._apm is not None and not self._failed and (time.monotonic() - self._last_ref) < 2.0

@@ -106,6 +106,7 @@ class SkyfallApp:
 
         self._busy = threading.Lock()
         self._lifecycle = threading.Lock()  # Reset cancellation before accepting the next command.
+        self._pending_interrupt: tuple[str, dict] | None = None    # hands-free: the newest words win
         self._task_thread: threading.Thread | None = None
         self._task_token: object | None = None
 
@@ -146,8 +147,11 @@ class SkyfallApp:
                 cfg, speculative_capture=self._speculative_capture, on_command=self._on_voice_command,
                 on_state=self.ui.state, on_level=self.ui.level, on_caption=self.ui.caption,
                 sound_at=lambda: self.speaker.sound_at, is_speaking=lambda: self.speaker.speaking,
-                on_barge_in=self.speaker.stop, on_speech_start=self._warm_up_for_command)
+                on_barge_in=self.speaker.stop, on_speech_start=self._warm_up_for_command,
+                speaking_since=lambda: self.speaker.started_at)
             self.voice.start()
+            # What Skyfall says, so its own words coming back through the microphone aren't a command.
+            self.speaker.on_say = self.voice.addressee.spoke
         if self.voice is not None:
             self.ui.add_voice_controls(self._voice_menu_state, on_hands_free=self.set_hands_free,
                                        on_conversation=self.toggle_conversation, on_mute=self.set_mic_muted)
@@ -270,8 +274,16 @@ class SkyfallApp:
 
         print_event(f"🎙  “{text}”  (STT {meta.get('stt_ms', 0):.0f} ms on {meta.get('stt_device')})",
                     style="bold")
-        if meta.get("hands_free") and self._busy.locked():
-            self._interrupt_with(text, meta)
+        if meta.get("hands_free") and self._busy.locked() and not meta.get("interrupting"):
+            # Talking to Skyfall while it works stops the task and carries on with your new words, but only
+            # when it was clearly for Skyfall (the wake word, or an open conversation) and echo cancellation
+            # is running: without it, a video or call the task opened could be heard as you. Otherwise the
+            # talk key or Esc Esc are the way in.
+            voice = self.voice
+            if meta.get("addressed") in ("wake", "session") and voice is not None and voice.echo_ready():
+                self._interrupt_with(text, meta)
+            else:
+                self.log.debug("hands-free words while working ignored (addressed by %s)", meta.get("addressed"))
             return
         if self._try_quick(text, "voice"):
             return
@@ -298,7 +310,8 @@ class SkyfallApp:
         muted, or idle (like Skydive's session). Not saved: each session is opened on purpose."""
         if self.voice is not None:
             self.voice.set_conversation(on)
-            self.ui.state("idle", {"message": "Conversation on - just talk" if on else "Conversation ended"})
+            if not self._busy.locked():         # never cover a task's progress card
+                self.ui.state("idle", {"message": "Conversation on - just talk" if on else "Conversation ended"})
 
     def toggle_conversation(self) -> bool:
         """For a hotkey or tray item. Returns whether a session is now open."""
@@ -313,21 +326,55 @@ class SkyfallApp:
 
     def _interrupt_with(self, text: str, meta: dict) -> None:
         """Hands-free: you spoke while Skyfall was working. Stop that task and carry on with what you
-        just said, in the same conversation (Claude sees it as a follow-up that adjusts the task)."""
+        just said, in the same conversation (Claude sees it as a follow-up that adjusts the task).
+        Said twice quickly: one stop, and the newest words win."""
+        with self._lifecycle:
+            already = self._pending_interrupt is not None
+            self._pending_interrupt = (text, meta)
+            task = self.agent.task_serial
+        if already:
+            return                              # the stop in progress will run these newer words
+
         def run() -> None:
             self.speaker.stop()
             with self._lifecycle:
                 if self._busy.locked():         # it may have just finished on its own
-                    self.agent.abort(reason="interrupt")
+                    self.agent.abort(reason="interrupt", task=task)
             thread = self._task_thread
             if thread is not None:
                 thread.join(timeout=10)
+            deadline = time.monotonic() + 3.0
+            while self._busy.locked() and time.monotonic() < deadline:
+                time.sleep(0.02)                # the worker releases it right after the thread ends
             with self._lifecycle:
                 if not self._busy.locked():
                     osc.ABORT_EVENT.clear()
-            self._on_voice_command(text, None, {**meta, "hands_free": True, "interrupting": True})
+                pending, self._pending_interrupt = self._pending_interrupt, None
+            if pending is not None:
+                said, said_meta = pending
+                self._on_voice_command(said, None, {**said_meta, "hands_free": True, "interrupting": True})
 
         threading.Thread(target=run, name="interrupt", daemon=True).start()
+
+    def _open_followup_after(self, status: str, wait_s: float = 30.0) -> None:
+        """After an answer (done) or a question, you can reply without the wake word for a short while.
+        Never after a task was stopped, paused, interrupted or failed: then nothing is waiting for an
+        answer, and ordinary talk must not become a command. The window starts once Skyfall has finished
+        speaking (you can't reply before it has asked), and the top bar says it is listening."""
+        voice = getattr(self, "voice", None)
+        if voice is None or status not in ("done", "needs_user"):
+            return
+
+        def run() -> None:
+            deadline = time.monotonic() + wait_s
+            while self.speaker.speaking and time.monotonic() < deadline:
+                time.sleep(0.05)
+            voice.open_followup()
+            ui = getattr(self, "ui", None)
+            if ui is not None and getattr(voice, "listening_hands_free", False):
+                ui.followup_open(float(self.cfg.HANDS_FREE_FOLLOWUP_S))
+
+        threading.Thread(target=run, name="follow-up", daemon=True).start()
 
     def _say_on_it_later(self, token: object) -> threading.Timer:
         """Hands-free: if Claude is still working 1.2 s in and nothing has been said, say "On it." """
@@ -353,6 +400,7 @@ class SkyfallApp:
                  if meta.get("hands_free") and self.cfg.SPEAK_RESULTS else None)
 
         def _worker() -> None:
+            status = "error"
             try:
                 obs = None
                 if spec is not None:
@@ -361,6 +409,7 @@ class SkyfallApp:
                     except Exception:  # noqa: BLE001
                         obs = None
                 outcome = self.agent.run_task(command, obs, meta)
+                status = outcome.status
                 if outcome.status == "done" and self.quick is not None and self.cfg.QUICK_COMMANDS:
                     self.quick.remember(command)
                 self._announce_outcome(outcome.status, outcome.message, command)
@@ -370,8 +419,7 @@ class SkyfallApp:
                 if on_it is not None:
                     on_it.cancel()
                 self._task_token = None
-                if self.voice is not None:
-                    self.voice.open_followup()      # hands-free: a reply can follow without the wake word
+                self._open_followup_after(status)    # hands-free: a reply can follow without the wake word
                 with self._lifecycle:
                     osc.ABORT_EVENT.clear()
                     self._busy.release()
@@ -441,8 +489,7 @@ class SkyfallApp:
                 return
             self.agent.note_finished(text, "done")
             self.quick.remember(text, plan)
-            if self.voice is not None:
-                self.voice.open_followup()
+            self._open_followup_after("done")
             self.ui.state("done", {"message": label, "command": text, "voice": source == "voice"})
             self.speaker.say("", sound="done")
 

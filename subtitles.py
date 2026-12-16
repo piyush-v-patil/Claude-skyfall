@@ -251,6 +251,18 @@ class SubtitleBar(QWidget):
         self._hold = hold
         self._next_chunk()
 
+    def show_waiting(self, seconds: float, text: str = "Listening for a reply") -> None:
+        """Hands-free: for ``seconds`` you can reply without the wake word. Say so, without hiding a reply
+        that is still on screen (it only changes the small word above it)."""
+        if self.isVisible() and self.kind == "reply":
+            self.set_status(text)
+            if not self._chunks:
+                self.fade_out(int(seconds * 1000))
+            return
+        self.status = "Listening"
+        self._set("waiting", text + "\u2026", 0)
+        self.fade_out(int(seconds * 1000))
+
     def fade_out(self, delay_ms: int = 0) -> None:
         self._chunk_timer.stop()
         if delay_ms:

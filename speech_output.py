@@ -197,8 +197,11 @@ class Speaker:
         self._texts: queue.Queue[tuple[int, str, str, float]] = queue.Queue()
         self._audio: queue.Queue[tuple[int, np.ndarray | None]] = queue.Queue(maxsize=4)
         self._stopped = threading.Event()
+        self._stopped.set()             # nothing queued yet: not speaking (hands-free listens from the start)
         self._closing = False
         self.sound_at = 0.0             # time.monotonic() of the last sound sent to the speakers
+        self.started_at = 0.0           # time.monotonic() when the current reply started to play
+        self.on_say: Callable[[str], None] | None = None     # told what is about to be said (echo check)
         threading.Thread(target=self._synth_loop, name="tts-synth", daemon=True).start()
         threading.Thread(target=self._play_loop, name="tts-play", daemon=True).start()
 
@@ -220,6 +223,11 @@ class Speaker:
         gen = self._gen
         if play_sound:
             self._audio.put((gen, chime(sound)))
+        if text and self.on_say is not None:
+            try:
+                self.on_say(text)
+            except Exception:  # noqa: BLE001 - only a hint for hands-free
+                pass
         for piece in sentences(text):
             self._texts.put((gen, piece, voice or self.voice, speed or self.speed))
 
@@ -306,6 +314,7 @@ class Speaker:
                 if out is None:
                     out = sd.OutputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32")
                     out.start()
+                    self.started_at = time.monotonic()
                     out_gen = gen
                     out.write(np.zeros((int(SAMPLE_RATE * LEAD_IN_S), 1), np.float32))
                 block = SAMPLE_RATE // 10                           # 100 ms: stop() is near-instant

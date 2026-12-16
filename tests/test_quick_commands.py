@@ -172,6 +172,7 @@ def _app_with(quick: QuickCommands) -> tuple[Any, dict[str, list[Any]]]:
         ui=types.SimpleNamespace(state=lambda name, info: seen["state"].append((name, info.get("message")))),
         start_task=lambda text, spec, meta: seen["tasks"].append((text, meta)))
     app._try_open_then = lambda text, source: main.SkyfallApp._try_open_then(app, text, source)
+    app._open_followup_after = lambda status, wait_s=30.0: main.SkyfallApp._open_followup_after(app, status, wait_s)
     return app, seen
 
 

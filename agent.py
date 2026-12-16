@@ -657,7 +657,10 @@ class ActionExecutor:
         if watch is not None:
             watch.pause()                      # moving the mouse to Allow / Deny is not a takeover
         try:
-            return self.ui.confirm(verdict.title, verdict.detail, self.cfg.CONFIRM_TIMEOUT_SEC)
+            allowed = self.ui.confirm(verdict.title, verdict.detail, self.cfg.CONFIRM_TIMEOUT_SEC)
+            # Esc Esc, your new words or a takeover while the prompt was up end the task, not a denial.
+            osc.InputController.check_abort()
+            return allowed
         finally:
             if watch is not None:
                 watch.resume()
@@ -910,17 +913,39 @@ def split_at_fallback(content: list[Any]) -> tuple[list[Any], int]:
     return kept + list(content[boundary:]), boundary
 
 
-def close_open_tool_calls(messages: list[dict[str, Any]],
-                          note: str = "Not run: the task was stopped before this ran.") -> None:
+STOPPED_BEFORE = "Not run: the task was stopped before this ran."
+
+
+def close_open_tool_calls(messages: list[dict[str, Any]], note: str = STOPPED_BEFORE,
+                          answered: dict[str, dict[str, Any]] | None = None,
+                          running: dict[str, list[StepResult]] | None = None, why: str = "") -> None:
     """A task that stopped mid-batch leaves tool calls without results, which the API rejects on the next
-    request: answer each one, so the conversation can be continued."""
+    request: answer each one, so the conversation can be continued.
+
+    ``answered``: results already built for this turn (the batch ran, then the task stopped before they
+    were sent); ``running``: the steps that ran of a batch stopped part-way. Both are reported as they
+    happened, so Claude never repeats work that is already done. ``why`` says how it stopped.
+    """
     if not messages or messages[-1].get("role") != "assistant":
         return
     ids = [getattr(b, "id", None) or (b.get("id") if isinstance(b, dict) else None)
            for b in messages[-1].get("content") or []
            if (getattr(b, "type", None) or (b.get("type") if isinstance(b, dict) else None)) == "tool_use"]
-    if ids:
-        messages.append({"role": "user", "content": [tool_result(i, note, is_error=True) for i in ids]})
+    if not ids:
+        return
+    then = f" Then {why}: nothing after this ran." if why else ""
+    content = []
+    for i in ids:
+        done = (answered or {}).get(i)
+        ran = (running or {}).get(i)
+        if done is not None:
+            result = {**done, "content": [*done["content"], {"type": "text", "text": then.strip()}]} if then else done
+            content.append(result)
+        elif ran:
+            content.append(tool_result(i, f"{ran_summary(ran)}. Don't repeat them.{then}", is_error=True))
+        else:
+            content.append(tool_result(i, note, is_error=True))
+    messages.append({"role": "user", "content": content})
 
 
 # =============================================================================
@@ -1129,6 +1154,10 @@ class _Conversation:
     turn_counter: int = 0
     container_id: str | None = None    # web search's code container (dynamic filtering), kept for the conversation
     memo: ObsMemo = field(default_factory=ObsMemo)
+    # This turn's tool results so far, and batches still running: if the task stops before they are sent
+    # (you moved the mouse, or said something new), the next request says what really ran.
+    answered: dict[str, dict[str, Any]] = field(default_factory=dict)
+    running: dict[str, BatchRun] = field(default_factory=dict)
 
 
 def web_search_tool(location: str = "") -> dict[str, Any]:
@@ -1195,6 +1224,7 @@ class SkyfallAgent:
         self._live_halted = False
         self._declined: list[LiveBatch] = []           # streamed batches of a reply a fallback model replaced
         self._abort_reason = "stop"
+        self._task_serial = 0
         self._current_stream: Any = None
         self._conversation: _Conversation | None = None
         self._recent: list[str] = []
@@ -1284,9 +1314,17 @@ class SkyfallAgent:
             except Exception as exc:  # noqa: BLE001
                 log.info("cache pre-warm skipped for %s: %s", model, exc)
 
-    def abort(self, reason: str = "stop") -> None:
+    @property
+    def task_serial(self) -> int:
+        """Changes with every task: an interrupt names the task it was meant for."""
+        return self._task_serial
+
+    def abort(self, reason: str = "stop", task: int | None = None) -> None:
         """Stop the running task. reason "interrupt": the user said something new (hands-free), so the
-        task ends as "interrupted" and the next command carries on in the same conversation."""
+        task ends as "interrupted" and the next command carries on in the same conversation.
+        ``task``: the task_serial the interrupt was meant for; if another task has started since, ignore it."""
+        if task is not None and task != self._task_serial:
+            return
         self._abort_reason = reason
         osc.ABORT_EVENT.set()
         self._close_stream()
@@ -1544,8 +1582,14 @@ class SkyfallAgent:
 
     @staticmethod
     def _end_conversation(conv: _Conversation, status: str) -> None:
-        if status == "paused":
-            close_open_tool_calls(conv.messages, PAUSED_TOOL_RESULT)   # so "continue" can pick it up
+        if status in ("paused", "interrupted"):
+            # So "continue" (or your new words) can pick it up, saying exactly what already ran.
+            why = "the user moved the mouse" if status == "paused" else "the user said something new"
+            note = PAUSED_TOOL_RESULT if status == "paused" else STOPPED_BEFORE
+            close_open_tool_calls(conv.messages, note, conv.answered,
+                                  {k: r.results for k, r in conv.running.items()}, why)
+        conv.answered.clear()
+        conv.running.clear()
         conv.ended_status = status
         conv.ended_at = time.monotonic()
 
@@ -1592,6 +1636,8 @@ class SkyfallAgent:
     def run_task(self, command: str, initial_obs: Observation | None = None,
                  meta: dict[str, Any] | None = None) -> TaskOutcome:
         task_id = uuid.uuid4().hex[:6]
+        self._task_serial += 1
+        self._abort_reason = "stop"           # an interrupt that came after the last task ended is not ours
         t_start = now_ms()
         rows: list[TurnMetrics] = []
         router = ModelRouter(self.cfg)
@@ -1665,6 +1711,14 @@ class SkyfallAgent:
                     break
 
                 tool_results: list[dict[str, Any]] = []
+                conv.answered.clear()
+
+                def answer(result: dict[str, Any], _conv: _Conversation = conv,
+                           _results: list[dict[str, Any]] = tool_results) -> None:
+                    _results.append(result)
+                    _conv.answered[result["tool_use_id"]] = result
+                    _conv.running.pop(result["tool_use_id"], None)
+
                 finished: FinishCall | None = None
                 batch_for_routing: ActionBatch | None = None
                 markers: list[tuple[float, float, str]] = []
@@ -1675,17 +1729,17 @@ class SkyfallAgent:
                     if block.name == "finish":
                         try:
                             finished = FinishCall.model_validate(block.input)
-                            tool_results.append(tool_result(block.id, "Task closed."))
+                            answer(tool_result(block.id, "Task closed."))
                         except ValidationError as exc:
-                            tool_results.append(tool_result(block.id, f"Invalid finish input: {exc.errors()[:3]}",
+                            answer(tool_result(block.id, f"Invalid finish input: {exc.errors()[:3]}",
                                                             is_error=True))
                         continue
                     if block.name != "execute_actions":
-                        tool_results.append(tool_result(block.id, f"Unknown tool {block.name}", is_error=True))
+                        answer(tool_result(block.id, f"Unknown tool {block.name}", is_error=True))
                         continue
                     not_run = self._batch_not_run(block, final.stop_reason, declined_ran, m)
                     if not_run is not None:
-                        tool_results.append(not_run)
+                        answer(not_run)
                         continue
                     live = self._live.pop(block.id, None)
                     try:
@@ -1696,7 +1750,7 @@ class SkyfallAgent:
                         if live is not None:
                             live.run.close()
                         note = ran_summary(done_live) if done_live else "nothing executed"
-                        tool_results.append(tool_result(
+                        answer(tool_result(
                             block.id, f"Invalid action batch, {note}. {errs}", is_error=True))
                         m.action_ok = False
                         continue
@@ -1704,10 +1758,22 @@ class SkyfallAgent:
                     if live is None:
                         self.ui.plan([step_label(s, obs) for s in batch.actions])
                         self.ui.state("acting", {"stop_condition": batch.stop_condition})
-                        results = self.executor.run(batch, obs)
+                        if hasattr(self.executor, "start_batch"):
+                            run = self.executor.start_batch(obs)
+                            conv.running[block.id] = run     # if the task stops part-way, say what ran
+                            try:
+                                for step in batch.actions:
+                                    if not run.step(step):
+                                        break
+                            finally:
+                                run.close()
+                            results = run.results
+                        else:
+                            results = self.executor.run(batch, obs)
                     else:
                         # Most steps already ran while Claude was writing; finish any the stream left.
                         run = live.run
+                        conv.running[block.id] = run
                         try:
                             if not live.error:
                                 for step in batch.actions[len(live.steps):]:
@@ -1729,7 +1795,7 @@ class SkyfallAgent:
                         break
                     summary = [{"i": r.index, "type": r.type, "ok": r.ok, "detail": r.detail} for r in results]
                     skipped = len(batch.actions) - len(results)
-                    tool_results.append(tool_result(
+                    answer(tool_result(
                         block.id, json.dumps({"results": summary, "not_run": skipped}, ensure_ascii=False),
                         is_error=not all(r.ok for r in results)))
                 m.exec_ms = exec_sw.ms
@@ -1759,6 +1825,8 @@ class SkyfallAgent:
                 m.screen_changed = new_obs.changed
                 obs_extra = {"screen_changed": new_obs.changed, "settled": new_obs.settled}
                 fresh = needs_fresh_image(batch_for_routing, tool_results, new_obs.changed)
+                conv.answered.clear()                    # sent now, with the observation
+                conv.running.clear()
                 messages.append({"role": "user", "content": attach_observation(
                     tool_results, observation_blocks(new_obs, conv.turn_counter, obs_extra,
                                                      memo=conv.memo, send_image=fresh))})

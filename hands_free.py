@@ -11,6 +11,10 @@ Everything here runs locally and cheaply. ``SpeechDetector`` looks at each 20 ms
 * otherwise only an utterance that starts with the wake word ("Skyfall ...", "hey Skyfall ...")
   counts. Anything else is dropped on the PC and never sent anywhere.
 
+The wake word must be said as a call, not mentioned: "Skyfall, what's the weather" and "Skyfall open
+Spotify" count; "Skyfall is the best Bond film", "a sky full of stars" or "hey sky, fall back" don't.
+Words Skyfall itself just said that come back through the microphone are never taken as a command.
+
 Timings follow common voice-agent defaults: a turn ends after ~0.55 s of quiet, held up to 1.2 s
 when the words so far stop mid-phrase ("open Spotify and"); talking over Skyfall only cuts its
 voice after ~0.5 s of continuous speech, so a cough or a click never does.
@@ -182,7 +186,7 @@ def ends_mid_phrase(text: str) -> bool:
     return last in _TRAILING_JOINERS
 
 
-_LEAD_IN = re.compile(r"^(?:(?:hey|hi|ok|okay|yo|so|um|uh|oh|and)\b[\s,.!?-]*)+", re.I)
+_LEAD_IN = re.compile(r"^(?:(?:hey|he|hay|hi|ok|okay|yo|so|um|uh|oh|and)\b[\s,.!?-]*)+", re.I)   # "he": a heard "hey"
 _PUNCT = re.compile(r"[^\w\s'-]")
 
 
@@ -190,12 +194,28 @@ def _squash(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", text.lower())
 
 
+WAKE_MATCH = 0.9               # how close a heard word must be to the wake word ("skyfal" yes, "skyball" no)
+_PAUSE_AFTER = re.compile(r"[,.!?:;\u2026-]$")
+# Straight after the wake word (no pause), these make it the subject of a sentence about it, not a call:
+# "Skyfall is the best Bond film", "sky fall of the empire", "Skyfall and Spectre", "Skyfall's theme".
+_STATEMENT_WORDS = {"is", "was", "are", "were", "be", "been", "has", "had", "have", "of", "and", "or", "nor",
+                    "by", "from", "season", "soundtrack", "movie", "film", "song", "theme", "trailer", "itself",
+                    "too", "also", "s"}
+ECHO_AFTER_S = 5.0             # Skyfall's own words can come back through the mic this long after it stops
+ECHO_MATCH = 0.6               # this share of an utterance's words in what Skyfall just said: its echo
+_SPEAK_CPS = 15.0              # roughly how fast Skyfall speaks, to know when it will have finished
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9']+", text.lower())
+
+
 class Addressee:
     """Was this utterance for Skyfall? See the module docstring."""
 
     SESSION_IDLE_S = 120.0                    # a conversation session closes after this long with nothing said
 
-    def __init__(self, wake_word: str = "Skyfall", followup_s: float = 30.0,
+    def __init__(self, wake_word: str = "Skyfall", followup_s: float = 10.0,
                  clock: object = time.monotonic, session_idle_s: float = SESSION_IDLE_S) -> None:
         self.wake = _squash(wake_word) or "skyfall"
         self.followup_s = followup_s
@@ -205,6 +225,8 @@ class Addressee:
         self._session = False
         self._session_seen = 0.0
         self.muted = False                    # session muted: nothing is heard until unmuted
+        self.reason = ""                      # why the last accepted utterance counted: wake | session | window
+        self._said: list[tuple[float, list[str]]] = []      # (until, words) Skyfall said recently
 
     # ------------------------------------------------------- conversation session
     def open_session(self) -> None:
@@ -240,30 +262,87 @@ class Addressee:
         """Is what you say now taken as a command without the wake word?"""
         return self.session_open or self._clock() < self._open_until
 
+    def _is_wake(self, head: str) -> bool:
+        return bool(head) and (head == self.wake or (
+            len(head) >= 4 and difflib.SequenceMatcher(None, head, self.wake).ratio() >= WAKE_MATCH))
+
     def strip_wake(self, text: str) -> tuple[bool, str]:
-        """(starts with the wake word, the rest). Tolerates "hey", and how speech recognition spells it."""
+        """(said the wake word as a call, the rest). Tolerates "hey"/"ok" first, the wake word split in
+        two ("sky fall") and one-letter slips ("skyfal"); not a mention of it in a sentence."""
         rest = _LEAD_IN.sub("", text.strip())
         words = rest.split()
-        for n in (1, 2, 3):
+        for n in (1, 2):
             if len(words) < n:
                 break
-            head = _squash(" ".join(words[:n]))
-            if not head:
+            if n == 2 and _PAUSE_AFTER.search(words[0]):
+                break                           # "hey sky, fall back": a pause splits it, so not the name
+            if not self._is_wake(_squash(" ".join(words[:n]))):
                 continue
-            if head == self.wake or (len(head) >= 4 and
-                                     difflib.SequenceMatcher(None, head, self.wake).ratio() >= 0.8):
-                tail = " ".join(words[n:]).lstrip(" ,.!?:;-")
-                return True, tail
+            tail_words = words[n:]
+            paused = bool(_PAUSE_AFTER.search(words[n - 1]))
+            if tail_words and not paused:
+                nxt = re.sub(r"[^\w']", "", tail_words[0].lower())
+                if nxt in _STATEMENT_WORDS or nxt.startswith("'"):
+                    return False, text.strip()  # a sentence about the word, not a call to Skyfall
+            return True, " ".join(tail_words).lstrip(" ,.!?:;-\u2026")
         return False, text.strip()
 
-    def accept(self, text: str) -> str | None:
-        """The command to run, "" for the wake word alone, or None: not for Skyfall (drop it)."""
+    def maybe_wake(self, text: str) -> bool:
+        """A lenient first look (a cut-off moment of speech is often misheard, "Hey Skyford"): could this
+        start with the wake word? Only decides whether to keep listening; the strict check on the whole
+        utterance decides whether it is a command."""
+        words = _LEAD_IN.sub("", text.strip()).split()
+        for n in (1, 2):
+            head = _squash(" ".join(words[:n])) if len(words) >= n else ""
+            if head and (head[:3] == self.wake[:3] or
+                         difflib.SequenceMatcher(None, head, self.wake).ratio() >= 0.6):
+                return True
+        return False
+
+    # --------------------------------------------------------- its own voice
+    def spoke(self, text: str, until: float | None = None) -> None:
+        """Skyfall is saying ``text`` (until about ``until``): if those words come back through the
+        microphone in the next few seconds, they are its own echo, not a command."""
+        words = _words(text)
+        if not words:
+            return
+        now = self._clock()
+        end = until if until is not None else now + len(text) / _SPEAK_CPS
+        self._said = [(t, w) for t, w in self._said if t + ECHO_AFTER_S > now] + [(end, words)]
+
+    def is_echo(self, text: str) -> bool:
+        """Is this mostly words Skyfall itself has just said?"""
+        heard = _words(text)
+        if len(heard) < 2:
+            return False
+        now = self._clock()
+        for until, said in self._said:
+            if now > until + ECHO_AFTER_S:
+                continue
+            blocks = difflib.SequenceMatcher(None, heard, said, autojunk=False).get_matching_blocks()
+            if sum(b.size for b in blocks) / len(heard) >= ECHO_MATCH:
+                return True
+        return False
+
+    # ------------------------------------------------------------- the verdict
+    def listening_freely(self, window_ok: bool = True) -> bool:
+        """Is what you say now a command without the wake word? ``window_ok`` False: the follow-up
+        window doesn't count (no echo cancellation, so the PC's own audio could be taken as you)."""
+        return self.session_open or (window_ok and self.window_open)
+
+    def accept(self, text: str, window_ok: bool = True) -> str | None:
+        """The command to run, "" for the wake word alone, or None: not for Skyfall (drop it).
+        Sets ``reason``: "wake", "session" or "window"."""
+        if self.is_echo(text):
+            return None                         # Skyfall hearing itself
         woke, rest = self.strip_wake(text)
         if woke:
+            self.reason = "wake"
             self.open_window()
             self.heard()
             return rest if any(ch.isalnum() for ch in rest) else ""
-        if self.window_open:
+        if self.session_open or (window_ok and self.window_open):
+            self.reason = "session" if self.session_open else "window"
             self.heard()
             return text.strip()
         return None

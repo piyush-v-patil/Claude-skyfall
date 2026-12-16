@@ -952,7 +952,7 @@ class SettingsWindow(QWidget):
         wake.editingFinished.connect(save_wake)
         follow = QSpinBox()
         follow.setRange(0, 120)
-        follow.setValue(int(getattr(self.cfg, "HANDS_FREE_FOLLOWUP_S", 30)))
+        follow.setValue(int(getattr(self.cfg, "HANDS_FREE_FOLLOWUP_S", 10)))
         follow.setSuffix(" s")
         follow.setFixedWidth(96)
         follow.setAlignment(Qt.AlignmentFlag.AlignRight)
@@ -963,8 +963,9 @@ class SettingsWindow(QWidget):
                       "it. For a conversation, use Start conversation in the tray menu.", sw),
             self._row("Wake word", "Say it first when Skyfall hasn't just spoken to you, e.g. "
                       "\u201cSkyfall, open Spotify\u201d. Applies after a restart.", wake),
-            self._row("Follow-up time", "How long after a reply you can just keep talking, without the wake "
-                      "word. Applies after a restart.", follow),
+            self._row("Follow-up time", "How long after Skyfall answers or asks you something you can reply "
+                      "without the wake word. The top bar says when it is listening. Applies after a restart.",
+                      follow),
         ]
 
     def _location_row(self) -> QWidget:

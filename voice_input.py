@@ -311,6 +311,8 @@ class AudioRecorder:
 
 
 SELF_HEARING_TAIL_S = 0.4    # hands-free without echo cancellation: stay deaf this long after Skyfall spoke
+REPLY_ONSET_S = 0.3          # the first moment of each spoken reply never counts as you talking over it
+WAKE_LOOK_S = (1.3, 2.2)     # a quiet turn is checked once for the wake word: cut at a gap between words here
 HF_CONFIRM_S = 0.6           # how much just-heard audio the voice detector checks before a hands-free turn
 BARGE_PREROLL_S = 1.0        # pre-roll for a turn that talked over Skyfall (echo cancellation on)
 SHORT_PREROLL_S = 0.3        # the pre-roll right after Skyfall has spoken (what it always was before)
@@ -542,8 +544,10 @@ class VoiceCommandListener:
         is_speaking: Callable[[], bool] | None = None,
         on_barge_in: Callable[[], None] | None = None,
         on_speech_start: Callable[[], None] | None = None,
+        speaking_since: Callable[[], float] | None = None,
     ) -> None:
         self._is_speaking = is_speaking
+        self._speaking_since = speaking_since       # time.monotonic() when Skyfall began its current reply
         self._on_barge_in = on_barge_in
         self._on_speech_start = on_speech_start
         # When Skyfall's own voice last played (time.monotonic()), so the pre-roll can leave it out.
@@ -628,6 +632,10 @@ class VoiceCommandListener:
         """Skyfall just answered or finished: the next thing said is taken as a command (no wake word)."""
         self.addressee.open_window(seconds)
 
+    def echo_ready(self) -> bool:
+        """Echo cancellation is running: the PC's own sound (videos, music, Skyfall) can't be taken as you."""
+        return self.echo is not None and bool(getattr(self.echo, "ready", False))
+
     def _skyfall_speaking(self) -> bool:
         try:
             if self._is_speaking is not None and self._is_speaking():
@@ -646,6 +654,16 @@ class VoiceCommandListener:
             # Without echo cancellation Skyfall would hear its own voice: don't listen while it talks.
             self.detector.reset()
             return
+        if speaking and self._speaking_since is not None:
+            try:
+                onset = time.monotonic() - self._speaking_since() < REPLY_ONSET_S
+            except Exception:  # noqa: BLE001
+                onset = False
+            if onset:
+                # Echo cancellation needs a moment to lock onto each new reply: its first syllables
+                # leaking through must not count as you talking over it.
+                self.detector.reset()
+                return
         if self._reject_pending:
             self._reject_pending = False
             self.detector.reject()
@@ -682,7 +700,7 @@ class VoiceCommandListener:
             self._on_barge_in()                 # you talked over Skyfall: it stops talking at once
         # Talking over Skyfall: its voice is cancelled from the mic, and you started ~0.6 s ago,
         # so keep a longer stretch from before (the usual short one would cut your first words).
-        self._begin(auto=True, quiet=not self.addressee.window_open,
+        self._begin(auto=True, quiet=not self.addressee.listening_freely(self.echo_ready()),
                     preroll_s=BARGE_PREROLL_S if speaking else None)
 
     def _auto_end(self) -> None:
@@ -794,7 +812,13 @@ class VoiceCommandListener:
                 # unless the wake word turns up in what is being said.
                 self._spec_future = Future()
                 self._spec_future.set_result(None)
-                self._start_captions()
+                if self._on_caption is not None:
+                    # With live captions on, look once for the wake word so a call to Skyfall shows at
+                    # once, and drop ordinary talk early. Without captions, the single transcription at
+                    # the end of the turn decides: one pass over a long stretch is cheaper than short ones.
+                    self._caption_gen += 1
+                    threading.Thread(target=self._wake_watch, args=(self._caption_gen,), name="wake-watch",
+                                     daemon=True).start()
                 return
             self._show_listening()
 
@@ -814,6 +838,48 @@ class VoiceCommandListener:
             self._caption_gen += 1
             threading.Thread(target=self._caption_loop, args=(self._caption_gen,), name="live-captions",
                              daemon=True).start()
+
+    def _wake_watch(self, gen: int) -> None:
+        """A turn that isn't (yet) known to be for Skyfall: a couple of short looks at its start for the
+        wake word. If it isn't there, this is ordinary talk: drop the turn at once instead of
+        transcribing all of it (live captions would re-read it several times a second)."""
+        sr = self.cfg.AUDIO_SAMPLE_RATE
+        lo, need = int(WAKE_LOOK_S[0] * sr), int(WAKE_LOOK_S[1] * sr)
+
+        def current() -> bool:
+            return self._phase == "recording" and self._quiet and gen == self._caption_gen
+
+        text = ""
+        for _attempt in range(3):               # a look can come back empty if another pass is running
+            while True:
+                if not current():
+                    return                      # the turn ended (the final pass decides) or was claimed
+                audio = self.recorder.snapshot()
+                if audio.size >= need:
+                    break
+                time.sleep(0.05)
+            cut = quietest_point(audio, lo, need, sr)      # never in the middle of "Skyfall"
+            try:
+                text = self.transcriber.transcribe(audio[:cut], partial=True)
+            except Exception as exc:  # noqa: BLE001 - never break listening over a look
+                log.debug("wake-word look failed: %s", exc)
+                return
+            if text:
+                break
+            time.sleep(0.2)
+        if not text:
+            return                              # couldn't look: the final pass at the end decides
+        woke, _rest = self.addressee.strip_wake(text)
+        if woke:
+            with self._state_lock:
+                if current():
+                    self._quiet = False
+                    self._show_listening()      # now it shows, with live captions
+            return
+        if self.addressee.maybe_wake(text):
+            return                              # sounds like it might be: keep listening quietly, the end decides
+        if current():
+            self._auto_cancel()                 # no wake word at the start: not for Skyfall
 
     def _preroll_limit(self) -> float | None:
         """The full pre-roll catches words started before the press. Right after Skyfall has spoken,
@@ -938,7 +1004,7 @@ class VoiceCommandListener:
                     self._on_state("idle", {})
                 return
             if auto:
-                command = self.addressee.accept(text)
+                command = self.addressee.accept(text, window_ok=self.echo_ready())
                 if command is None:             # not for Skyfall: dropped here, never sent anywhere
                     if not quiet:
                         self._on_state("idle", {})
@@ -947,8 +1013,9 @@ class VoiceCommandListener:
                     self._on_state("idle", {"message": "Listening - go ahead"})
                     return
                 text = command
-            self.addressee.open_window()
             meta = {"stt_ms": sw.ms, "speech_ms": held_ms, "stt_device": self.transcriber.device,
                     "mic_peak": round(float(np.max(np.abs(audio))), 3), "mic_dropped": dropped,
                     "hands_free": auto}
+            if auto:
+                meta["addressed"] = self.addressee.reason       # wake | session | window
             self._on_command(text, spec, meta)

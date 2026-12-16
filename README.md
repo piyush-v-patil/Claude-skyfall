@@ -148,7 +148,7 @@ Click **Refresh** to check again after a download. **Appearance** previews the o
 | Claude account | Shows whether Skyfall is connected and lets you sign in again or switch to an API key. |
 | Voice input | Hold-to-talk on or off. Off: type commands only. |
 | Hands-free | No key to hold: Skyfall notices when you start and stop talking (see [Real-time mode](#real-time-mode)). Start with the wake word, or just keep talking right after a reply. Talk over Skyfall to stop or redirect it. Applies at once; also in the tray menu. |
-| Wake word, Follow-up time | The word that tells hands-free you're talking to Skyfall (default `Skyfall`; "hey"/"ok" in front is fine), and how long after a reply you can carry on without it (default 30 s). |
+| Wake word, Follow-up time | The word that tells hands-free you're talking to Skyfall (default `Skyfall`; "hey"/"ok" in front is fine), and how long after Skyfall answers or asks something you can reply without it (default 10 s, starting once it has finished speaking). |
 | Talk button | What you hold to talk. **Detect** learns your push-to-talk button: press and hold it and Skyfall recognises a key or key combo (USB mic buttons, foot pedals and Stream Decks usually send one, often F13-F24), a mouse button (4, 5 or middle), or a microphone's own push-to-talk switch, which only mutes the mic (Skyfall then starts when sound arrives from the mic and runs the command when it goes silent). **Reset** returns to Ctrl+Shift+Space. Applies at once. |
 | Microphone | Which microphone to listen to. **Windows default** follows your sound settings. |
 | Speech recognition | **Parakeet** (default): NVIDIA Parakeet TDT 0.6B v2 on GPU or CPU, 2.4 GB. **Parakeet compact**: 630 MB, slightly less accurate. **Whisper**: large-v3-turbo on the GPU. If Parakeet can't load, Skyfall uses Whisper. |
@@ -365,13 +365,19 @@ ran, so nothing is done twice.
 **Hands-free conversation.**
 - *No key to hold.* Skyfall's local speech detector notices when you start talking and when you've finished
   (about half a second of quiet; longer if you trailed off mid-phrase, like "open Spotify and...").
-- *Who it's for.* Outside a conversation, start with the wake word ("Skyfall, open Spotify"). Right after a reply
-  (30 s by default) you can just keep talking. **Start conversation** in the tray works like a call: everything
-  you say counts until you end it, mute it, or it's idle for two minutes. Anything else is transcribed on your
-  PC and dropped: it never reaches Claude and never shows on screen.
-- *Talk over it.* With echo cancellation on, speaking for about half a second stops Skyfall's voice. Speaking
-  while it works stops the task and carries on with what you just said, as a follow-up in the same conversation
-  ("no, the other window").
+- *Who it's for.* Outside a conversation, start with the wake word as a call ("Skyfall, open Spotify"); a
+  sentence that only mentions it ("Skyfall is a great film") doesn't count. When Skyfall has answered or asked you
+  something, you can reply without it for 10 s after it finishes speaking (the top bar says "Listening for a
+  reply"). **Start conversation** in the tray works like a call: everything you say counts until you end it, mute
+  it, or it's idle for two minutes. Anything else is dropped on your PC (with live captions on, after one quick
+  look at its first two seconds for the wake word): it never reaches Claude and never shows on screen. Skyfall's own words coming back
+  through the microphone are never taken as a command.
+- *Without echo cancellation* (turned off, or unavailable), the PC's own sound could be heard as you, so the wake
+  word is always needed outside a conversation, and hands-free never interrupts a running task.
+- *Talk over it.* With echo cancellation on, speaking for about half a second stops Skyfall's voice. Saying the
+  wake word (or speaking in a conversation) while it works stops the task and carries on with what you just said,
+  as a follow-up in the same conversation ("Skyfall, no, the other window"). Claude is told exactly which steps
+  had already run, so nothing is done twice.
 - *"On it."* If a spoken task is still running after a moment, Skyfall says so, so you know it heard you.
 - *Started early.* The screenshot and the connection to Claude are prepared while you are still speaking.
 
