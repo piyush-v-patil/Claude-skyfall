@@ -27,7 +27,7 @@ import threading
 import time
 import urllib.request
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, Protocol
@@ -625,6 +625,8 @@ class ActionExecutor:
         self.perception = perception
         self.ui = ui
         self.input = osc.InputController(cfg.TYPE_CHUNK_CHARS, cfg.DRAG_STEPS)
+        # Early start: True while the talk key that started this task is still held (voice_input).
+        self.hold_while: Callable[[], bool] | None = None
         # Opens apps and web addresses without typing (quick_commands.QuickCommands on Windows).
         self.opener: Any = None
         # Pauses the task when the user moves the mouse (set by the agent while a task runs).
@@ -731,6 +733,23 @@ class ActionExecutor:
             self._input_active(True)
 
     # ------------------------------------------------------------- guards
+    TALK_TURN_WAIT_S = 30.0
+
+    def _wait_for_talk_turn(self) -> None:
+        """Started early, while you're still holding the talk key: Claude has been thinking meanwhile, but
+        the first click or key waits until you let go (the held key would turn typing into shortcuts)."""
+        hold = self.hold_while
+        if hold is None:
+            return
+        deadline = time.monotonic() + self.TALK_TURN_WAIT_S
+        while time.monotonic() < deadline:
+            try:
+                if not hold():
+                    return
+            except Exception:  # noqa: BLE001 - a broken probe must not block the task
+                return
+            self.input._sleep(20)  # noqa: SLF001 - abort-aware
+
     def _check_not_covered(self, obs: Observation, nx: int, ny: int, element_id: str | None) -> None:
         """An element from the last look may since be hidden behind another app's window: don't click that."""
         if not osc.IS_WINDOWS or not obs.fg_hwnd:
@@ -1056,6 +1075,7 @@ class BatchRun:
         ex = self.executor
         if not self._started and step.type not in MARK_ONLY_ACTIONS:
             self._started = True
+            ex._wait_for_talk_turn()  # noqa: SLF001 - early start: never act while the talk key is held
             ex._input_active(True)  # noqa: SLF001
             if not ex.input.wait_for_physical_modifiers_released():
                 self.results.append(StepResult(0, step.type, False,
@@ -1123,6 +1143,7 @@ def split_at_fallback(content: list[Any]) -> tuple[list[Any], int]:
 
 
 STOPPED_BEFORE = "Not run: the task was stopped before this ran."
+GUIDE_RESUME_S = 1800.0          # "next" in guide mode, with marks still on screen
 
 
 def close_open_tool_calls(messages: list[dict[str, Any]], note: str = STOPPED_BEFORE,
@@ -1730,7 +1751,9 @@ class SkyfallAgent:
             + (f"; words this user often says: {self.cfg.SPEECH_VOCAB}" if self.cfg.SPEECH_VOCAB.strip() else "")
             + ")")
         marks = self._marks_extra()
-        recent = prev is not None and time.monotonic() - prev.ended_at < 300
+        # Guide marks still up: "next" may come much later (you were following the steps), so allow
+        # 30 minutes; otherwise a follow-up continues within 5 minutes.
+        recent = prev is not None and time.monotonic() - prev.ended_at < (GUIDE_RESUME_S if marks else 300)
         # Marks still on screen (guide mode, "show me…"): the next command ("next", "and then?")
         # carries on in the same conversation, so Claude knows what it pointed at.
         resume = recent and prev is not None and (
@@ -1826,9 +1849,11 @@ class SkyfallAgent:
 
     @staticmethod
     def _end_conversation(conv: _Conversation, status: str) -> None:
-        if status in ("paused", "interrupted"):
-            # So "continue" (or your new words) can pick it up, saying exactly what already ran.
-            why = "the user moved the mouse" if status == "paused" else "the user said something new"
+        if status in ("paused", "interrupted", "stopped"):
+            # So "continue" (or your new words, or "next" with guide marks up) can pick it up, saying
+            # exactly what already ran.
+            why = {"paused": "the user moved the mouse", "interrupted": "the user said something new",
+                   "stopped": "the user stopped the task"}[status]
             note = PAUSED_TOOL_RESULT if status == "paused" else STOPPED_BEFORE
             close_open_tool_calls(conv.messages, note, conv.answered,
                                   {k: r.results for k, r in conv.running.items()}, why)
@@ -1889,7 +1914,13 @@ class SkyfallAgent:
         status, message = "error", ""
         conv: _Conversation | None = None
         osc.TAKEOVER_EVENT.clear()
+        meta = dict(meta or {})
+        hold = meta.pop("hold_while", None)              # not logged: a function, not data
+        if hasattr(self.executor, "hold_while"):
+            self.executor.hold_while = hold if callable(hold) else None
         watch = self._start_cursor_watch()
+        if watch is not None and callable(hold):
+            watch.hold_while = hold                       # your hand on the talk button is not a takeover
         try:
             osc.InputController.check_abort()
             # Only compare a speculative capture after restarting the idle frame grabber.
@@ -2037,6 +2068,13 @@ class SkyfallAgent:
                     if any(r.log_record.get("denied") for r in results):
                         denied = True
                         send_cancelled = any(r.log_record.get("review_cancelled") for r in results)
+                        ran = [r for r in results if not r.log_record.get("denied")]
+                        what = ("the user cancelled the send" if send_cancelled
+                                else "the user denied this action")
+                        # Kept for the next request ("next", "continue"): what ran, and that this was a
+                        # decision of the user's, so Claude neither repeats the typing nor retries the send.
+                        answer(tool_result(block.id, (f"{ran_summary(ran)}. Don't repeat them. " if ran else "")
+                                           + f"Stopped: {what}. Do not retry it.", is_error=True))
                         break
                     summary = [{"i": r.index, "type": r.type, "ok": r.ok, "detail": r.detail} for r in results]
                     skipped = len(batch.actions) - len(results)

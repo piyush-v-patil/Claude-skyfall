@@ -692,6 +692,9 @@ class CursorWatch:
         self._last_fg = 0
         self._stop = threading.Event()
         self._paused = 0
+        # Early start: True while the talk key/button that started the task is still held. Your hand on
+        # the mouse button you talk with is not a takeover; nothing is compared until you let go.
+        self.hold_while: Callable[[], bool] | None = None
         self._settle_until = 0.0
         self._baseline: tuple[int, int] | None = None
         self._thread: threading.Thread | None = None
@@ -742,6 +745,14 @@ class CursorWatch:
         pos = self._pos()
         if pos is None:
             return False                 # the secure desktop (UAC, lock screen): nothing to compare
+        if self.hold_while is not None:
+            try:
+                held = bool(self.hold_while())
+            except Exception:  # noqa: BLE001
+                held = False
+            if held:
+                self._rebaseline(pos)    # follow the hand until the talk turn ends
+                return False
         if time.monotonic() < self._settle_until:
             self._rebaseline(pos)        # just answered a prompt: follow the hand until it rests
             return False
@@ -1344,7 +1355,9 @@ class GlobalHotkeys:
                 self._queue.put(lambda: self._cb_confirm(allow))
                 self._swallow_up.add(vk)
                 if vk == 0x1B:
-                    self._register_esc()
+                    # That Esc answered the prompt (Deny / cancel the send): it doesn't count towards
+                    # Esc-Esc, so a second Esc a moment later (e.g. to close a dialog) can't stop Skyfall.
+                    self._last_esc = 0.0
                 self._suppress()
                 return False
             # ---- Esc-Esc kill switch (never suppressed: apps still get Esc)

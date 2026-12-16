@@ -233,9 +233,18 @@ class SkyfallApp:
     def _on_text_hotkey(self) -> None:
         self.speaker.stop()
         if self._busy.locked():
-            # Typing while Skyfall works redirects it, like talking does: what you type stops the task
-            # and carries on as a follow-up in the same conversation.
+            # Typing while Skyfall works redirects it, like talking does. The task stops the moment the
+            # bar opens (its keystrokes would otherwise land in the bar, which now has the focus); what
+            # you type carries on as a follow-up in the same conversation, and an empty bar leaves it
+            # stopped where it was, so "continue" picks it up.
+            with self._lifecycle:
+                if self._busy.locked():
+                    self.agent.abort(reason="interrupt", task=self.agent.task_serial)
             self._text_spec = None
+            window = getattr(self.ui, "window", None)
+            if window is not None:
+                window.bar_cancel_state = ("question", {"message": "Stopped so you can type. "
+                                                                  "Say or type \u201ccontinue\u201d to carry on."})
             self.ui.open_command_bar(self.perception.target_window())
             return
         prev_fg = self.perception.target_window()

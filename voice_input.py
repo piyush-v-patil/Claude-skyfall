@@ -950,6 +950,10 @@ class VoiceCommandListener:
             if self.early_start and not self._early_text and not self._quiet and text:
                 self._maybe_start_early(text, audio, woke, gen)
 
+    def key_turn_active(self) -> bool:
+        """True while you're holding the talk key or button (not a hands-free turn)."""
+        return self._phase == "recording" and not self._auto
+
     def _maybe_start_early(self, text: str, audio: np.ndarray, woke: bool, gen: int) -> None:
         """Early start: you paused, and what you've said so far reads like a whole command ("open
         Spotify", not "open Spotify and"): send it now instead of waiting for the end of your turn.
@@ -982,6 +986,10 @@ class VoiceCommandListener:
             auto = self._auto
         meta: dict[str, Any] = {"early": True, "hands_free": auto, "stt_device": self.transcriber.device,
                                 "speech_ms": (time.perf_counter() - self._pressed_at) * 1000}
+        if not auto:
+            # Talk key (or mouse button) still held: Claude can start thinking now, but the task's first
+            # click or key waits until you let go, and your hand on the mouse isn't a takeover meanwhile.
+            meta["hold_while"] = self.key_turn_active
         if auto:
             meta["addressed"] = reason
             self.addressee.heard()

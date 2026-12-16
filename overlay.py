@@ -764,17 +764,24 @@ class OverlayWindow(QWidget):
         text = self.input.text().strip()
         self.close_command_bar()
         if text:
+            self.bar_cancel_state = ("idle", {})
             if self._editing_voice:
                 self.correction_submitted.emit(self._editing_voice, text)
                 self._editing_voice = ""
             self.command_submitted.emit(text)
         else:
-            self.set_state("idle", {})
+            self._leave_bar()
+
+    def _leave_bar(self) -> None:
+        """Nothing typed: show what the bar is closing on (e.g. a task it stopped), then forget it."""
+        state, info = getattr(self, "bar_cancel_state", ("idle", {}))
+        self.bar_cancel_state = ("idle", {})
+        self.set_state(state, dict(info))
 
     def keyPressEvent(self, event) -> None:  # noqa: ANN001, N802 - Qt override
         if self.state == "command" and event.key() == Qt.Key.Key_Escape:
             self.close_command_bar()
-            self.set_state("idle", {})
+            self._leave_bar()
             return
         super().keyPressEvent(event)
 

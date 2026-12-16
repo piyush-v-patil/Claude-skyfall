@@ -118,8 +118,16 @@ def test_a_new_command_clears_old_marks_but_next_keeps_them() -> None:
 
 def test_typing_while_busy_redirects_the_task() -> None:
     app = _app(busy=True)
+    aborted: list[Any] = []
+    app._lifecycle = threading.Lock()
+    app.agent = types.SimpleNamespace(task_serial=7, abort=lambda **k: aborted.append(k))
+    app.ui.window = types.SimpleNamespace()
     app._on_text_hotkey()
     assert app.ui.bar == [42]                                           # the bar opens during a task
+    # ...and the task stops at once, so Skyfall's keystrokes can't land in the bar you're typing in
+    assert aborted == [{"reason": "interrupt", "task": 7}]
+    state, info = app.ui.window.bar_cancel_state                        # an empty bar says how to go on
+    assert state == "question" and "continue" in info["message"]
     app._on_text_command("actually use Firefox")
     assert app.interrupted == [("actually use Firefox", {"source": "text"})] and app.started == []
 
