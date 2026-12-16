@@ -78,6 +78,11 @@ CARD_RADIUS = 18.0
 STEP_ROW = 24
 MAX_STEPS_SHOWN = 6
 HANDLE_W, HANDLE_H = 44.0, 7.0
+ORB_REST_SIZE = 26.0          # the orb style's resting handle (a small breathing orb)
+ORB_REST_RADIUS = 8.0
+# The orb's inner light: ember orange, rose and violet, around a warm core.
+ORB_COLORS = ("#FF8A4C", "#FF5C8A", "#8C6BFF")
+ORB_CORE = "#FFE0C2"
 N_BARS = 15
 TOAST_MAX_W = 520.0  # long results wrap onto more lines at this width
 TOOLS_H = 44
@@ -225,6 +230,11 @@ class OverlayWindow(QWidget):
         # this costs nothing at rest; at 30 fps the waveform, spinner and glow looked choppy.
         self._ticker.setInterval(16)
         self._ticker.timeout.connect(self._tick)
+        # The orb breathes while it rests: a slow, cheap timer that repaints only the orb itself.
+        self._breath = QTimer(self)
+        self._breath.setInterval(50)
+        self._breath.timeout.connect(self._breathe)
+        self._orb_layer: QImage | None = None
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(lambda: self.set_state("idle", {}))
@@ -362,6 +372,8 @@ class OverlayWindow(QWidget):
         if st == "idle":
             if self.hover:
                 return self._text_w(self.hint, 9) + 40, 30.0
+            if self.style == "orb":
+                return ORB_REST_SIZE, ORB_REST_SIZE
             return HANDLE_W, HANDLE_H
         if st == "command":
             return 540.0, 44.0
@@ -372,6 +384,8 @@ class OverlayWindow(QWidget):
                 return 300.0, float(PILL_H)
             if self.style == "swarm":
                 return 260.0, float(PILL_H)
+            if self.style == "orb":
+                return 120.0, float(PILL_H)
             return 128.0, float(PILL_H)
         if st == "confirm":
             return 440.0, 124.0
@@ -478,6 +492,8 @@ class OverlayWindow(QWidget):
             return -30.0, -26.0, 30.0, 30.0
         if self.style == "swarm":
             return -56.0, -60.0, 56.0, 24.0
+        if self.style == "orb":
+            return -40.0, -48.0, 40.0, 30.0
         return -24.0, -16.0, 24.0, 26.0
 
     def _update_mask(self) -> None:
@@ -527,6 +543,8 @@ class OverlayWindow(QWidget):
         self.stop_btn.hide()
         if state == "idle":
             self._ticker.stop()
+            if self.style == "orb" and self.idle_handle and not self.suppressed:
+                self._breath.start()
             self.input.hide()
             self._hide_confirm()
             self.headline = self.subline = ""
@@ -545,6 +563,7 @@ class OverlayWindow(QWidget):
                 self._ticker.stop()
             self.update()
             return
+        self._breath.stop()
         self.hover = False
         if prev == "idle" or not self.isVisible():
             self._place_on_active_screen()
@@ -619,6 +638,8 @@ class OverlayWindow(QWidget):
         if on == self.suppressed:
             return
         self.suppressed = on
+        if on:
+            self._breath.stop()
         if self.state == "idle":
             self.set_state("idle", {})
 
@@ -812,7 +833,10 @@ class OverlayWindow(QWidget):
         radius = r.height() / 2 if capsule else CARD_RADIUS
 
         if self.state == "idle" and not self.hover:
-            self._paint_handle(p, r)
+            if self.style == "orb":
+                self._paint_orb_rest(p, r)
+            else:
+                self._paint_handle(p, r)
             p.end()
             return
 
@@ -827,6 +851,10 @@ class OverlayWindow(QWidget):
                 self._paint_shadow(p, back, 14, blur=10, dy=0, opacity=0.55, spread=4)
                 self._paint_surface(p, back, 14, QColor(6, 6, 9, 200))
                 self._paint_caption(p, back.adjusted(14, 0, -14, 0), self.caption, center=True)
+            p.end()
+            return
+        if self.style == "orb" and st in ("listening", "transcribing") and not self.caption:
+            self._paint_orb_listener(p, r)            # no capsule: the orb is the listener
             p.end()
             return
         self._paint_body(p, r, radius)
@@ -852,7 +880,11 @@ class OverlayWindow(QWidget):
             else:
                 self._paint_bars(p, r)
         elif st == "command":
-            self._paint_dot(p, QPointF(r.left() + 22, r.center().y()), self.accent, pulse=False)
+            if self.style == "orb":
+                self._paint_orb(p, QPointF(r.left() + 22, r.center().y()), 8.0, energy=0.35, speed=0.6,
+                                halo=0.35)
+            else:
+                self._paint_dot(p, QPointF(r.left() + 22, r.center().y()), self.accent, pulse=False)
             self._paint_keycap(p, r, "Enter")
         elif st == "confirm":
             self._paint_confirm(p, r)
@@ -967,6 +999,11 @@ class OverlayWindow(QWidget):
         if self.style == "swarm":
             self._paint_swarm(p, QRectF(left, row_mid - 13, 26, 26), "tight")
             label_x = left + 36
+        elif self.style == "orb":
+            loud = _clamp01(self.level * 1.6) if self.state == "listening" else 0.25
+            self._paint_orb(p, QPointF(left + 10, row_mid), 8.5 + 2.0 * loud, energy=0.3 + 0.7 * loud,
+                            speed=1.0 + 2.5 * loud, halo=0.4 + 0.3 * loud)
+            label_x = left + 30
         else:
             self._paint_bars(p, r, right=left + BARS_COMPACT_W, max_h=14.0, mid=row_mid,
                              color=self.accent if self.style == "island" else None)
@@ -1150,6 +1187,9 @@ class OverlayWindow(QWidget):
         p.drawEllipse(c, 4, 4)
 
     def _paint_icon(self, p: QPainter, c: QPointF, state: str) -> None:
+        if self.style == "orb":
+            self._paint_orb_icon(p, c, state)
+            return
         if state in BUSY_STATES and self.style == "island":
             self._paint_spinner(p, c)
             return
@@ -1181,6 +1221,178 @@ class OverlayWindow(QWidget):
         else:
             p.drawLine(QPointF(c.x() - 2.7, c.y() - 2.7), QPointF(c.x() + 2.7, c.y() + 2.7))
             p.drawLine(QPointF(c.x() + 2.7, c.y() - 2.7), QPointF(c.x() - 2.7, c.y() + 2.7))
+
+    # ------------------------------------------------------------------ orb
+    def _orb_canvas(self, px: int) -> QImage:
+        """A reusable scratch image for compositing the orb (no allocation per frame)."""
+        img = self._orb_layer
+        if img is None or img.width() != px:
+            img = self._orb_layer = QImage(px, px, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        return img
+
+    def _paint_orb(self, p: QPainter, c: QPointF, radius: float, *, energy: float, speed: float,
+                   halo: float = 0.5, colors: tuple[str, ...] = ORB_COLORS, toward: QPointF | None = None,
+                   glyph: str = "") -> None:
+        """The orb: dark glass with coloured light swirling inside it.
+
+        energy (0..1): how bright and full the inner light is. speed: how fast it swirls.
+        halo: the light it casts around itself. toward: a point it leans its light at (the pointer).
+        """
+        t = self.phase
+        dpr = max(1.0, self.devicePixelRatioF())
+        px = max(12, int(math.ceil(radius * 2 * dpr)))
+        size = float(px)
+        bucket = 64 if px <= 48 else 128 if px <= 112 else 256
+        smooth = QPainter.RenderHint.SmoothPixmapTransform
+        if halo > 0.01:
+            hs = radius * (3.4 + 1.4 * energy)
+            p.save()
+            p.setRenderHint(smooth)
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+            p.setOpacity(_clamp01(halo * (0.55 + 0.45 * energy)))
+            p.drawImage(QRectF(c.x() - hs / 2, c.y() - hs / 2, hs, hs), fx.orb_halo(colors[0]))
+            if len(colors) > 1:                      # a second, offset tint so the halo isn't one flat colour
+                p.setOpacity(_clamp01(halo * 0.45 * energy))
+                drift = radius * 0.35
+                p.drawImage(QRectF(c.x() - hs * 0.42 + drift * math.cos(t * 0.5), c.y() - hs * 0.42
+                                   + drift * math.sin(t * 0.4), hs * 0.84, hs * 0.84), fx.orb_halo(colors[1]))
+            p.restore()
+        img = self._orb_canvas(px)
+        q = QPainter(img)
+        q.setRenderHint(QPainter.RenderHint.Antialiasing)
+        q.setRenderHint(smooth)
+        full = QRectF(0, 0, size, size)
+        q.drawImage(full, fx.orb_shell(bucket, colors[0]))
+        q.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+        for k, col in enumerate(colors[:3]):
+            ang = t * speed * (0.8 + 0.31 * k) + k * 2.09
+            orbit = size * (0.25 + 0.06 * math.sin(t * 0.73 + k * 1.3))
+            bx = size / 2 + orbit * math.cos(ang)
+            by = size * 0.56 + orbit * 0.8 * math.sin(ang)
+            bs = size * (0.78 + 0.14 * math.sin(t * 1.27 + k * 1.7)) * (0.85 + 0.3 * energy)
+            q.setOpacity(_clamp01(0.34 + 0.46 * energy))
+            q.drawImage(QRectF(bx - bs / 2, by - bs / 2, bs, bs), fx.orb_blob(col))
+        cs = size * (0.42 + 0.3 * energy)
+        q.setOpacity(_clamp01(0.08 + 0.34 * energy))
+        q.drawImage(QRectF(size / 2 - cs / 2, size * 0.6 - cs / 2, cs, cs), fx.orb_blob(ORB_CORE))
+        q.setOpacity(1.0)
+        q.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        q.drawImage(full, fx.orb_disk(bucket))
+        q.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        q.drawImage(full, fx.orb_specular(bucket))
+        if glyph:
+            self._paint_orb_glyph(q, QPointF(size / 2, size / 2), size / 2, glyph)
+        q.end()
+        p.save()
+        p.setRenderHint(smooth)
+        p.drawImage(QRectF(c.x() - radius, c.y() - radius, 2 * radius, 2 * radius), img)
+        if toward is not None:
+            dx, dy = toward.x() - c.x(), toward.y() - c.y()
+            dist = math.hypot(dx, dy)
+            if dist > radius:
+                ux, uy = dx / dist, dy / dist
+                pulse = 0.5 + 0.5 * math.sin(t * 6.0)
+                p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+                for j, (reach, size_k, alpha) in enumerate(((1.0, 1.15, 0.95), (1.55, 0.8, 0.55),
+                                                            (2.1, 0.55, 0.3))):
+                    out = radius * (reach + 0.35 * pulse * (j + 1) / 3)
+                    s = radius * size_k * (0.85 + 0.3 * pulse)
+                    p.setOpacity(_clamp01(alpha * (0.55 + 0.45 * pulse)))
+                    p.drawImage(QRectF(c.x() + ux * out - s / 2, c.y() + uy * out - s / 2, s, s),
+                                fx.bloom_sprite(colors[0]))
+        p.restore()
+
+    def _paint_orb_glyph(self, q: QPainter, c: QPointF, r: float, glyph: str) -> None:
+        """A status mark engraved on the glass (done, question, problem, stopped)."""
+        ink = QColor(255, 255, 255, 235)
+        w = max(1.4, r * 0.2)
+        q.setPen(QPen(ink, w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        q.setBrush(Qt.BrushStyle.NoBrush)
+        k = r * 0.42
+        if glyph == "done":
+            path = QPainterPath(QPointF(c.x() - k, c.y() + 0.05 * k))
+            path.lineTo(c.x() - 0.3 * k, c.y() + 0.72 * k)
+            path.lineTo(c.x() + k, c.y() - 0.62 * k)
+            q.drawPath(path)
+        elif glyph == "stop":
+            q.setPen(Qt.PenStyle.NoPen)
+            q.setBrush(ink)
+            q.drawRoundedRect(QRectF(c.x() - 0.7 * k, c.y() - 0.7 * k, 1.4 * k, 1.4 * k), 0.3 * k, 0.3 * k)
+        elif glyph in ("?", "!"):
+            f = _font(max(6.0, r * 0.62), QFont.Weight.Bold)
+            f.setPixelSize(max(6, int(r * 1.05)))
+            q.setFont(f)
+            q.setPen(ink)
+            q.drawText(QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r), Qt.AlignmentFlag.AlignCenter, glyph)
+        else:
+            q.drawLine(QPointF(c.x() - 0.75 * k, c.y() - 0.75 * k), QPointF(c.x() + 0.75 * k, c.y() + 0.75 * k))
+            q.drawLine(QPointF(c.x() + 0.75 * k, c.y() - 0.75 * k), QPointF(c.x() - 0.75 * k, c.y() + 0.75 * k))
+
+    def _orb_tint(self, state: str) -> tuple[str, ...]:
+        base = STATUS_COLOR.get(state, TEXT_DIM) if state != "confirm" else QColor("#FFB84C")
+        return (base.name(), base.lighter(125).name(), base.darker(130).name())
+
+    def _paint_orb_icon(self, p: QPainter, c: QPointF, state: str) -> None:
+        t = self.phase
+        if state == "thinking":
+            self._paint_orb(p, c, 11.0, energy=0.55 + 0.2 * math.sin(t * 2.2), speed=2.8, halo=0.55)
+        elif state == "acting":
+            pointer = QPointF(self.mapFromGlobal(QCursor.pos()))
+            self._paint_orb(p, c, 11.0, energy=0.7, speed=1.8, halo=0.6, toward=pointer)
+        elif state == "observing":
+            self._paint_orb(p, c, 11.0, energy=0.45 + 0.15 * math.sin(t * 3.0), speed=1.1, halo=0.45)
+        elif state == "ready":
+            self._paint_orb(p, c, 10.0, energy=0.35, speed=0.6, halo=0.35)
+        else:
+            glyph = {"done": "done", "question": "?", "confirm": "!", "stopped": "stop"}.get(state, "x")
+            self._paint_orb(p, c, 10.5, energy=0.5, speed=0.5, halo=0.4, colors=self._orb_tint(state),
+                            glyph=glyph)
+
+    def _orb_rest_center(self, r: QRectF) -> QPointF:
+        return QPointF(r.center().x(), r.center().y())
+
+    def _paint_orb_rest(self, p: QPainter, r: QRectF) -> None:
+        """At rest: a small orb that breathes slowly."""
+        breath = 0.5 + 0.5 * math.sin(self.phase * 1.5)
+        c = self._orb_rest_center(r)
+        self._paint_orb(p, c, ORB_REST_RADIUS * (0.96 + 0.06 * breath), energy=0.18 + 0.17 * breath,
+                        speed=0.35, halo=0.28 + 0.2 * breath)
+
+    def _breathe(self) -> None:
+        if self.state != "idle" or self.hover or self.style != "orb" or not self.isVisible():
+            self._breath.stop()
+            return
+        self.phase = time.perf_counter() - self._t0
+        c = self._orb_rest_center(self._pill_rect())
+        reach = ORB_REST_RADIUS * 3.0
+        self.update(QRectF(c.x() - reach, c.y() - reach, 2 * reach, 2 * reach).toAlignedRect())
+
+    def _paint_orb_listener(self, p: QPainter, r: QRectF) -> None:
+        """Listening: a bigger orb that swells and brightens with your voice, with ripples on loud words."""
+        t = self.phase
+        listening = self.state == "listening"
+        loud = _clamp01(self.level * 1.6) if listening else 0.0
+        c = QPointF(r.center().x(), r.center().y() - 4)
+        plate, m = fx.soft_rrect(72, 72, 36.0, 22, (0, 0, 0), 0.42)
+        p.drawImage(QPointF(c.x() - 36 - m, c.y() - 36 - m), plate)
+        if listening:
+            p.save()
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for k in range(2):                        # ripples travel out faster and brighter as you speak
+                f = (t * (0.5 + 0.8 * loud) + k / 2) % 1.0
+                ring = QColor(ORB_COLORS[k % len(ORB_COLORS)])
+                ring.setAlpha(int(60 * math.sin(math.pi * f) * (1 - f) * (0.15 + 0.85 * loud)))
+                p.setPen(QPen(ring, 1.0))
+                rad = 22 + 24 * f
+                p.drawEllipse(c, rad, rad)
+            p.restore()
+            radius = 16.0 + 6.0 * loud + 0.8 * math.sin(t * 2.0)
+            self._paint_orb(p, c, radius, energy=0.35 + 0.65 * loud, speed=1.0 + 3.0 * loud,
+                            halo=0.55 + 0.45 * loud)
+        else:                                         # transcribing: gathers in, swirling fast
+            pulse = 0.5 + 0.5 * math.sin(t * 5.0)
+            self._paint_orb(p, c, 14.5 + 1.2 * pulse, energy=0.5 + 0.2 * pulse, speed=4.0, halo=0.5)
 
     def _paint_status(self, p: QPainter, r: QRectF) -> None:
         mid = r.top() + PILL_H / 2
@@ -1333,7 +1545,7 @@ class OverlayWindow(QWidget):
             p.drawEllipse(c, 2.2, 2.2)
 
 
-STYLES = ("refined", "glow", "edge", "island", "swarm")
+STYLES = ("refined", "glow", "edge", "island", "swarm", "orb")
 BARS_COMPACT_W = N_BARS * 2.5 + (N_BARS - 1) * 2.6      # the waveform beside a live caption
 CAPTION_CARD_W = 460.0     # live captions: one steady width, like a chat app's dictation box
 CAPTION_LINES = 3          # ...growing a line at a time up to this many, newest at the bottom

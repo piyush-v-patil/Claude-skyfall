@@ -499,7 +499,7 @@ class SettingsWindow(QWidget):
             self._row("Position", "Where the capsule appears on screen.", combo),
             self._combo_row("OVERLAY_STYLE", "Style", "How Skyfall looks while it listens, works and answers.",
                             [("refined", "Refined"), ("glow", "Glow ring"), ("edge", "Screen-edge glow"),
-                             ("island", "Top island"), ("swarm", "Swarm")]),
+                             ("island", "Top island"), ("swarm", "Swarm"), ("orb", "Orb")]),
             self._toggle_row("OVERLAY_IDLE_HANDLE", "Resting handle",
                              "A slim handle stays at the screen edge while idle. Hover for hotkeys, click to type.",
                              True),

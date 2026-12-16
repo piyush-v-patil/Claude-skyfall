@@ -219,8 +219,8 @@ class SkyfallConfig:
         need(0.5 <= self.TTS_SPEED <= 2.0, "TTS_SPEED must be between 0.5 and 2.0")
         need(self.AUDIO_DUCK_MODE in ("auto", "mute", "lower", "off"),
              "AUDIO_DUCK_MODE must be auto, mute, lower or off")
-        need(self.OVERLAY_STYLE in ("refined", "glow", "edge", "island", "swarm"),
-             "OVERLAY_STYLE must be refined, glow, edge, island or swarm")
+        need(self.OVERLAY_STYLE in ("refined", "glow", "edge", "island", "swarm", "orb"),
+             "OVERLAY_STYLE must be refined, glow, edge, island, swarm or orb")
         need(self.OVERLAY_POSITION in ("top_center", "bottom_center", "bottom_right"),
              "OVERLAY_POSITION must be top_center, bottom_center or bottom_right")
         need(self.HOTKEY_KILL.lower() in ("esc+esc", "escape+escape"), "HOTKEY_KILL only supports 'esc+esc'")
