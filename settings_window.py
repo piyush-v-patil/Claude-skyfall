@@ -11,7 +11,7 @@ import ctypes
 import sys
 import threading
 from collections.abc import Callable
-from typing import Any
+from typing import Any, ClassVar
 
 from PySide6.QtCore import (
     Property,
@@ -429,7 +429,7 @@ class SettingsWindow(QWidget):
             self._mic_test_row(),
             self._vocab_row(),
         ]))
-        voice.addWidget(self._section("HANDS-FREE", self._hands_free_rows()))
+        voice.addWidget(self._section("HANDS-FREE", [*self._hands_free_rows(), self._early_start_row()]))
         voice.addWidget(self._section("BACKGROUND AUDIO", [
             self._toggle_row("ECHO_CANCEL", "Echo cancellation",
                              "Remove your PC's own sound from the microphone, so you can talk over "
@@ -447,6 +447,10 @@ class SettingsWindow(QWidget):
             self._toggle_row("MOUSE_TAKEOVER", "Pause when you move the mouse",
                              "Your hand always wins: moving the mouse during a task pauses it at once. "
                              "Say \u201ccontinue\u201d to pick up where it left off.", True),
+            self._value_combo_row("REVIEW_SENDS_S", "Review before sending",
+                                  "Before Skyfall clicks Send, Post, Reply or Submit, a card by the button counts "
+                                  "down. Press Esc or move the mouse to stop it.",
+                                  [(0.0, "Off"), (2.0, "2 seconds"), (3.0, "3 seconds"), (5.0, "5 seconds")], True),
         ]))
 
         # Speaking
@@ -473,6 +477,10 @@ class SettingsWindow(QWidget):
             self._toggle_row("STREAM_ACTIONS", "Act while Claude is still writing",
                              "Run each step the moment Claude has written it, instead of waiting for the "
                              "whole plan. Faster; turn off only to troubleshoot.", True),
+            self._combo_row("ACTION_SPEED", "Action speed",
+                            "Deliberate: a short pause before each click, easy to follow. Fast: no pauses "
+                            "between steps.",
+                            [("fast", "Fast"), ("balanced", "Balanced"), ("deliberate", "Deliberate")]),
         ]))
 
         # Appearance
@@ -510,9 +518,18 @@ class SettingsWindow(QWidget):
                             [("refined", "Refined"), ("glow", "Glow ring"), ("edge", "Screen-edge glow"),
                              ("island", "Top island"), ("swarm", "Swarm"), ("orb", "Orb")]),
             self._combo_row("TEXT_SURFACES", "Where text appears",
-                            "Your words and Skyfall's replies at the top of the screen, and each step next to "
-                            "the pointer. Or everything in the capsule. Applies after a restart.",
-                            [("split", "Top and next to the pointer"), ("capsule", "Everything in the capsule")]),
+                            "Your words and Skyfall's replies in a bar at the top, and marks right where Skyfall "
+                            "acts or points. Or everything in the capsule. Applies after a restart.",
+                            [("split", "Top bar and marks"), ("capsule", "Everything in the capsule")]),
+            self._value_combo_row("MARKS_MODE", "On-screen marks",
+                                  "Skyfall highlights the spot it acts on, and adds a few words only when they say "
+                                  "something the top bar doesn't. Ask \u201cshow me where\u2026\u201d and it "
+                                  "points instead of clicking. Say \u201cclear the marks\u201d or press Esc to "
+                                  "remove them.",
+                                  [("smart", "Smart"), ("asked", "Only when I ask"), ("off", "Off")],
+                                  getattr(self._talk, "set_marks_mode", None) is None,
+                                  on_change=getattr(self._talk, "set_marks_mode", None)),
+            self._text_size_row(),
             self._toggle_row("OVERLAY_IDLE_HANDLE", "Resting handle",
                              "A slim handle stays at the screen edge while idle. Hover for hotkeys, click to type.",
                              True),
@@ -724,6 +741,56 @@ class SettingsWindow(QWidget):
             return list_input_devices()
         except Exception:  # noqa: BLE001
             return []
+
+    def _value_combo_row(self, field: str, name: str, desc: str, options: list[tuple[Any, str]], restart: bool,
+                         on_change: Callable[[Any], None] | None = None) -> QWidget:
+        """A choice whose saved value is a number (or other non-text value), stored as that type."""
+        combo = QComboBox()
+        current = getattr(self.cfg, field)
+        values = [v for v, _ in options]
+        if current not in values:
+            options = [*options, (current, str(current))]
+            values.append(current)
+        for value, text in options:
+            combo.addItem(text, value)
+        combo.setCurrentIndex(values.index(current))
+        combo.setMaximumWidth(220)
+
+        def changed(_i: int) -> None:
+            value = combo.currentData()
+            if on_change is not None:
+                on_change(value)
+            else:
+                self._save(field, value, restart)
+
+        combo.currentIndexChanged.connect(changed)
+        return self._row(name, desc, combo)
+
+    TEXT_SIZES: ClassVar[list[tuple[float, str]]] = [(0.9, "Small"), (1.0, "Normal"), (1.15, "Large"),
+                                                     (1.3, "Larger"), (1.5, "Largest")]
+
+    def _text_size_row(self) -> QWidget:
+        apply = getattr(self._talk, "set_text_scale", None)
+        return self._value_combo_row(
+            "TEXT_SCALE", "Text size",
+            "Size of the top bar and the marks. You can also say \u201cmake the text bigger\u201d.",
+            self.TEXT_SIZES, apply is None, on_change=apply)
+
+    def _early_start_row(self) -> QWidget:
+        captions = bool(self.cfg.LIVE_CAPTIONS)
+        desc = ("At a pause, Skyfall starts on what you've said so far, and anything you add adjusts it. "
+                "Saves a moment only when you pause before letting go; a pause mid-sentence often starts it "
+                "on the first half, which costs an extra request and can start the wrong thing.")
+        if not captions:
+            desc += " Needs Live captions: turn them on first."
+        apply = getattr(self._talk, "set_early_start", None)
+        sw = ToggleSwitch(bool(self.cfg.EARLY_START) and captions)
+        if apply is not None:
+            sw.toggled.connect(lambda on: apply(bool(on)))
+        else:
+            sw.toggled.connect(lambda on: self._save("EARLY_START", bool(on), True))
+        sw.setEnabled(captions)
+        return self._row("Start acting while I'm still talking", desc, sw)
 
     def _combo_row(self, field: str, name: str, desc: str, options: list[tuple[str, str]]) -> QWidget:
         combo = QComboBox()

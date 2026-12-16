@@ -114,8 +114,11 @@ class SkyfallApp:
             voice_hotkey=cfg.HOTKEY_VOICE, text_hotkey=cfg.HOTKEY_TEXT, kill_window_ms=cfg.KILL_WINDOW_MS,
             on_voice_press=self._on_voice_press, on_voice_release=self._on_voice_release,
             on_text=self._on_text_hotkey, on_kill=self._on_kill, on_confirm=self._on_confirm_key)
+        self._watch_single_esc()
+        self._text_scale = float(cfg.TEXT_SCALE)
 
-        self.ui = OverlayController(
+        self.ui = OverlayController(**_supported(OverlayController, marks_mode=cfg.MARKS_MODE,
+                                                 text_scale=cfg.TEXT_SCALE),
             accent=cfg.OVERLAY_ACCENT, position=cfg.OVERLAY_POSITION, autohide_s=cfg.OVERLAY_AUTOHIDE_SEC,
             on_command=self._on_text_command, on_stop=self._on_kill, on_quit=self.app.quit,
             on_open_logs=self.open_logs,
@@ -137,6 +140,11 @@ class SkyfallApp:
         # Task finished or Skyfall needs the user: a Windows notification plus a short spoken line.
         self.ui.on_confirm_needed = self._announce_confirm
         self.perception.ignore_hwnds.add(self.ui.window.hwnd)
+        # Persistent marks (guide mode, answers) re-find their element as the window scrolls or moves.
+        set_rect_source = getattr(self.ui, "set_rect_source", None)
+        rect_source = getattr(self.perception, "element_rect", None)
+        if set_rect_source is not None and rect_source is not None:
+            set_rect_source(rect_source)
 
         self.agent = SkyfallAgent(cfg, self.perception, self.ui, self.session)
         self.agent.warm_up()
@@ -225,6 +233,10 @@ class SkyfallApp:
     def _on_text_hotkey(self) -> None:
         self.speaker.stop()
         if self._busy.locked():
+            # Typing while Skyfall works redirects it, like talking does: what you type stops the task
+            # and carries on as a follow-up in the same conversation.
+            self._text_spec = None
+            self.ui.open_command_bar(self.perception.target_window())
             return
         prev_fg = self.perception.target_window()
         threading.Thread(target=self._warm_up_for_command, name="keep-warm", daemon=True).start()
@@ -265,15 +277,130 @@ class SkyfallApp:
 
     def _on_text_command(self, text: str) -> None:
         spec, self._text_spec = self._text_spec, None
+        if self._ui_command(text):
+            return
+        if self._busy.locked():
+            self._interrupt_with(text, {"source": "text"})
+            return
+        self._run_text_command(text, spec, {"source": "text"})
+
+    def _run_text_command(self, text: str, spec: Future | None, meta: dict) -> None:
+        self._new_command(text)
         if self._try_quick(text, "text"):
             return
-        self.start_task(text, spec, {"source": "text"})
+        self.start_task(text, spec, meta)
+
+    # --------------------------------------------------- on-screen marks
+    def _ui_command(self, text: str) -> bool:
+        """"Clear the marks", "make the text bigger": Skyfall's own on-screen controls, done at once."""
+        from quick_commands import next_text_scale, ui_command  # noqa: PLC0415
+
+        found = ui_command(text)
+        if found is None:
+            return False
+        kind, step = found
+        if kind == "clear_marks":
+            self._clear_marks()
+            self.ui.state("idle", {} if self._busy.locked() else {"message": "Cleared"})
+            return True
+        self.set_text_scale(next_text_scale(self._text_scale, step))
+        return True
+
+    def set_text_scale(self, scale: float) -> None:
+        """Size of the top bar and mark text, now and after restarts (voice command or Settings)."""
+        from user_settings import save_settings  # noqa: PLC0415
+
+        self._text_scale = max(0.75, min(2.0, float(scale)))
+        save_settings({"TEXT_SCALE": self._text_scale})
+        apply = getattr(self.ui, "set_text_scale", None)
+        if apply is not None:
+            try:
+                apply(self._text_scale)
+            except Exception:
+                self.log.debug("set_text_scale failed", exc_info=True)
+        if not self._busy.locked():
+            self.ui.state("idle", {"message": f"Text size {round(self._text_scale * 100)}%"
+                                   + ("" if apply is not None else " (after a restart)")})
+
+    def _clear_marks(self) -> None:
+        clear = getattr(self.ui, "clear_marks", None)
+        if clear is not None:
+            try:
+                clear()
+            except Exception:
+                self.log.debug("clear_marks failed", exc_info=True)
+
+    def _marks_visible(self) -> bool:
+        shown = getattr(self.ui, "marks_shown", None)
+        try:
+            return bool(shown()) if shown is not None else False
+        except Exception:  # noqa: BLE001 - a missing overlay feature just means no marks
+            return False
+
+    def _new_command(self, text: str) -> None:
+        """A new command starts from a clean screen: the marks of the last answer or guide go, unless you
+        are following a guide ("next", "what's next"), when Skyfall needs them until it looks again."""
+        from quick_commands import is_guide_followup  # noqa: PLC0415
+
+        if not is_guide_followup(text):
+            self._clear_marks()
+
+    def _watch_single_esc(self) -> None:
+        """One Esc with marks on screen and no task running clears them. Esc is never swallowed (the app in
+        front still gets it), and Esc twice is still the kill switch."""
+        hk = self.hotkeys
+        register = getattr(hk, "_register_esc", None)
+        queue = getattr(hk, "_queue", None)
+        if register is None or queue is None:
+            return
+
+        def on_esc() -> None:
+            register()
+            queue.put(self._on_single_esc)      # runs on the dispatcher thread, never in the keyboard hook
+
+        hk._register_esc = on_esc  # noqa: SLF001
+
+    def _on_single_esc(self) -> None:
+        """One Esc: cancels a pending send review, or clears pinned marks when no task is running."""
+        escape = getattr(self.ui, "escape_pressed", None)
+        if escape is not None:
+            try:
+                escape(busy=self._busy.locked())
+            except Exception:
+                self.log.debug("escape_pressed failed", exc_info=True)
+            return
+        if not self._busy.locked() and self._marks_visible():
+            self._clear_marks()
+
+    def set_marks_mode(self, mode: str) -> None:
+        """On-screen marks: smart | asked | off, now and after restarts (Settings)."""
+        from user_settings import save_settings  # noqa: PLC0415
+
+        save_settings({"MARKS_MODE": mode})
+        apply = getattr(self.ui, "set_marks_mode", None)
+        if apply is not None:
+            apply(mode)
+
+    def set_early_start(self, on: bool) -> None:
+        """Start acting at a pause while you're still talking (Settings). Applies at once."""
+        from user_settings import save_settings  # noqa: PLC0415
+
+        if self.voice is not None:
+            self.voice.early_start = bool(on) and bool(self.cfg.LIVE_CAPTIONS)
+        save_settings({"EARLY_START": bool(on)})
 
     def _on_voice_command(self, text: str, spec: Future | None, meta: dict) -> None:
         from telemetry import print_event  # noqa: PLC0415
 
-        print_event(f"🎙  “{text}”  (STT {meta.get('stt_ms', 0):.0f} ms on {meta.get('stt_device')})",
-                    style="bold")
+        print_event(f"🎙  “{text}”  (STT {meta.get('stt_ms', 0):.0f} ms on {meta.get('stt_device')})"
+                    + ("  [early]" if meta.get("early") else ""), style="bold")
+        if self._ui_command(text):
+            return
+        if meta.get("early_followup") and self._busy.locked() and not meta.get("interrupting"):
+            # You kept talking after Skyfall had already started on the first part: the whole sentence
+            # goes in as a follow-up that adjusts or replaces what it started.
+            self._interrupt_with(text, meta)
+            return
         if meta.get("hands_free") and self._busy.locked() and not meta.get("interrupting"):
             # Talking to Skyfall while it works stops the task and carries on with your new words, but only
             # when it was clearly for Skyfall (the wake word, or an open conversation) and echo cancellation
@@ -285,6 +412,7 @@ class SkyfallApp:
             else:
                 self.log.debug("hands-free words while working ignored (addressed by %s)", meta.get("addressed"))
             return
+        self._new_command(text)
         if self._try_quick(text, "voice"):
             return
         self.start_task(text, spec, {"source": "voice", **meta})
@@ -352,7 +480,10 @@ class SkyfallApp:
                 pending, self._pending_interrupt = self._pending_interrupt, None
             if pending is not None:
                 said, said_meta = pending
-                self._on_voice_command(said, None, {**said_meta, "hands_free": True, "interrupting": True})
+                if said_meta.get("source") == "text":
+                    self._run_text_command(said, None, {**said_meta, "interrupting": True})
+                else:
+                    self._on_voice_command(said, None, {"hands_free": True, **said_meta, "interrupting": True})
 
         threading.Thread(target=run, name="interrupt", daemon=True).start()
 
@@ -768,6 +899,17 @@ OUTCOME_KIND = {"done": "done", "needs_user": "question", "limit": "question", "
 TOAST_TITLES = {"done": "Done", "question": "Skyfall needs your answer", "failed": "Skyfall couldn't do that",
                 "error": "Something went wrong"}
 GAME_GPU_RELEASE_S = 20.0   # full-screen this long -> move the speech model to system RAM
+
+
+def _supported(cls: Any, **kwargs: Any) -> dict[str, Any]:
+    """The keyword arguments ``cls`` accepts (newer overlay options are passed only where they exist)."""
+    import inspect  # noqa: PLC0415
+
+    try:
+        params = inspect.signature(cls).parameters
+    except (TypeError, ValueError):
+        return {}
+    return {k: v for k, v in kwargs.items() if k in params}
 
 
 def _hint(voice: str, text: str) -> str:

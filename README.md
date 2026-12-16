@@ -154,7 +154,7 @@ Click **Refresh** to check again after a download. **Appearance** previews the o
 | Speech recognition | **Parakeet** (default): NVIDIA Parakeet TDT 0.6B v2 on GPU or CPU, 2.4 GB. **Parakeet compact**: 630 MB, slightly less accurate. **Whisper**: large-v3-turbo on the GPU. If Parakeet can't load, Skyfall uses Whisper. |
 | Answer questions directly | Questions are answered and spoken without opening a browser: from Claude's own knowledge when the answer doesn't change (facts, definitions, maths), or with Claude's web search for current things (weather, news, prices, scores, opening hours). At most two searches per question; each search costs about 1 cent, more than the browser route (a step with a screenshot is about $0.0003 on Haiku) but much faster. Questions about what's on your screen still look at the screen. |
 | Your location | Optional, for the weather and "near me": city and two-letter country code, e.g. `Pune, IN`. Your local time is always included. |
-| Instant commands | Everyday commands run straight away on your PC, with no wait for Claude and no API cost: open or switch to an app or website ("open Spotify", "switch to Chrome", "go to github.com"), close or minimise a window or tab, show the desktop, play/pause/next/previous, volume up/down/set/mute, lock the PC, and search the web or YouTube. For a combined command ("open Spotify and play focus music"), Skyfall opens the app at once and hands the rest to Claude. Anything else, and any window with unsaved work, goes to Claude as usual. |
+| Instant commands | Everyday commands run straight away on your PC (also "clear the marks" and "make the text bigger/smaller", which always work), with no wait for Claude and no API cost: open or switch to an app or website ("open Spotify", "switch to Chrome", "go to github.com"), close or minimise a window or tab, show the desktop, play/pause/next/previous, volume up/down/set/mute, lock the PC, and search the web or YouTube. For a combined command ("open Spotify and play focus music"), Skyfall opens the app at once and hands the rest to Claude. Anything else, and any window with unsaved work, goes to Claude as usual. |
 | Live captions | Your words appear while you talk, in a steady dictation box like a chat app's: it keeps one width and grows a line at a time (up to three, newest at the bottom). Settled words are white; the last few, which may still change, are grey. Settled stretches are locked in at natural pauses so only the newest few seconds are re-read, and a new pass starts as soon as the last one has had an equal rest (updates about every 0.8 s on a 4-core PC, faster on more cores; uses up to about half the CPU while you speak, nothing otherwise). The full transcription still runs when you let go. |
 | Test microphone | Records 4 seconds through the same path as a voice command and shows what Skyfall heard, whether your voice is too quiet or distorted, and whether audio was dropped. **Play** lets you hear the recording. |
 | Custom words | Names, apps and jargon Skyfall should recognise, separated by commas (for example `Figma, Jira`). |
@@ -162,6 +162,7 @@ Click **Refresh** to check again after a download. **Appearance** previews the o
 | While you talk | What happens to PC sound while you hold the talk key. **Automatic** (default) mutes it only when echo cancellation is not running; **Mute PC sound**, **Lower PC sound** or **Leave it** always apply. Sound comes back when you let go. |
 | Filter background sound | Ignores music, videos and other non-speech audio the microphone picks up. |
 | Ask before risky actions | Confirmation card before deletes, closing unsaved windows and similar actions. |
+| Review before sending | Before Skyfall clicks Send, Post, Reply or Submit, a card next to the button counts down (default 3 seconds). Press Esc, Stop or move the mouse to stop the send; the task ends there. Permanent deletes, payments and closing unsaved work keep the Allow / Deny card. **Off** sends at once. |
 | Pause when you move the mouse | Your hand always wins: moving the mouse during a task pauses it at once (a soft chime, no notification). Say "continue" to pick up where it left off. Answering an Allow / Deny card with the mouse doesn't count. |
 | Replies | **Short recap** (default): when a task is done Skyfall says, in a sentence or two, what it did and how it turned out, with the details that matter (the app, the file and where it is, what was sent to whom). Questions get the answer itself. **Just "Done"** keeps it to one word unless you asked something. |
 | Sound when finished | A soft chime when a task is done (two rising notes), a different one when Skyfall needs your answer or OK (two falling notes), and a low one if something went wrong. It plays before the spoken recap, and also when speaking is off. |
@@ -171,9 +172,13 @@ Click **Refresh** to check again after a download. **Appearance** previews the o
 | GPU acceleration | Use the NVIDIA GPU for vision and speech. Shows which GPU is active, or that Skyfall fell back to the CPU. |
 | Game mode | While a full-screen game or video is in front, the resting handle is hidden, and after 20 seconds Skyfall releases speech GPU memory. Hotkeys keep working; the model returns while you speak. |
 | Style | How the capsule looks: **Refined** (graphite pill, default), **Glow ring** (a rainbow ring that turns faster as you speak), **Screen-edge glow** (the edges of your screen glow while you talk and while it works; click-through and never in Claude's screenshots), **Top island** (a black pill at the top of the screen with a spinner while working) **Swarm** (coloured particles that swarm while you talk, gather while it works and settle round the answer) or **Orb** (a glass orb that breathes at rest, swells with your voice, swirls while it thinks and leans toward the pointer while it works). |
-| Where text appears | **Top and next to the pointer** (default): your words and Skyfall's replies in a bar at the top of the screen, and each step in a small label that follows the pointer, with a soft ring where it clicks. **Everything in the capsule**: the previous layout. Applies after a restart. |
+| Where text appears | **Top bar and marks** (default): your words and Skyfall's replies in a bar at the top of the screen, and marks right where Skyfall acts or points (see [Marks where it matters](#marks-where-it-matters)). **Everything in the capsule**: the previous layout. Applies after a restart. |
+| On-screen marks | **Smart** (default): a soft highlight on the control Skyfall acts on, a few words next to it only when they say something the top bar doesn't, and pointing instead of clicking when you ask "show me where…". **Only when I ask**: no highlights while it works, only pointing when you ask. **Off**. Say "clear the marks" or press Esc to remove them. |
+| Text size | Size of the top bar and the marks. You can also say "make the text bigger", "smaller" or "reset the text size". Applies at once. |
 | Position, Resting handle | Where the capsule appears, and the slim handle that waits at the screen edge (hover for the hotkeys, click to type). |
 | Act while Claude is still writing | Each step runs the moment Claude has written it, instead of after the whole plan (default on). |
+| Action speed | **Balanced** (default) runs steps at full speed. **Deliberate** pauses briefly before each click, with the highlight showing first, so you can follow and steer. **Fast** drops the short gaps between steps. |
+| Start acting while I'm still talking | Off by default. At a pause while you're still talking, Skyfall starts on what you've said so far; anything you add goes in as a follow-up that adjusts it. It saves a moment only when you pause before letting go; a natural pause mid-sentence often starts it on the first half (in tests it did at 11 of 12 such pauses), which costs an extra request and can start the wrong thing. Needs live captions. |
 | Steps / Time per task | Limits for a single task. |
 | Start with Windows | Launch Skyfall in the background when you sign in to Windows. |
 | Share open windows and web address | With each screenshot Claude also gets the other open windows (title and app, front-most first, up to 10) and, in a browser, the page's address, so it can say "switch to the budget spreadsheet" and jump straight there (a focus_window action instead of Alt+Tab). Secret-looking parts of addresses (tokens, keys, codes) are replaced with "hidden". About 200 extra tokens a step. Off: only the screenshot and the window in front. |
@@ -307,7 +312,7 @@ and reports it instead of failing silently.
 | `voice_input.py` | Always-open 16 kHz mic stream with pre-roll; hold-to-talk and hands-free turns; Whisper or Parakeet with GPU-to-CPU fallback at startup. |
 | `hands_free.py` | Hands-free listening: a cheap local speech detector (start and end of a turn, robust to clicks and music) and who-is-it-for logic (wake word, follow-up window, conversation session, mute). |
 | `subtitles.py` | The top text bar: a status word plus your live words, Skyfall's intent while it works, and its reply paced to reading speed. Click-through and kept out of screenshots. |
-| `cursor_label.py` | The label that follows the pointer while Skyfall acts, and the ring where it clicks. Click-through and kept out of screenshots. |
+| `marks.py` | On-screen marks: the highlight on the control Skyfall acts on, short notes and numbered points next to an element (guide mode and answers), and the countdown card before a send. Small click-through windows, kept out of screenshots, placed beside the element (never over it) and kept aligned as its window moves. |
 | `agent.py` | HTTP/2 client; prompt caching; rolling image pruning; Haiku/Sonnet routing; pydantic-validated action batches; UIA-first target resolution; confirmation of destructive actions. |
 | `overlay.py` | PySide6 capsule overlay: resting handle, voice-reactive waveform, action card, confirmations. Never takes focus and is excluded from screen capture. Includes the tray icon. |
 | `settings_window.py` | Tray **Settings** window and the **Connect to Claude** sign-in dialog. |
@@ -355,7 +360,7 @@ and reports it instead of failing silently.
 ## Real-time mode
 
 Skyfall acts and talks back as close to real time as a screenshot-based agent can. Everything below is on by
-default except hands-free, which you turn on in Settings or the tray menu.
+default except hands-free (Settings or the tray menu) and starting while you're still talking (Settings).
 
 **Acting while Claude writes.** Claude plans a batch of steps per look at the screen. Skyfall reads its reply as
 it streams and runs each step the moment it is complete, so clicking and typing overlap with Claude still
@@ -385,13 +390,45 @@ ran, so nothing is done twice.
 "continue" to pick up where it left off. Answering an Allow / Deny card doesn't count, and neither does Windows
 moving the pointer itself (UAC, the lock screen, "Snap To default button").
 
-**Text at the top and next to the pointer.** A bar at the top of the screen shows a status word (Listening,
-Thinking, Working, Done) with your words, Skyfall's intent and then its reply, paced to reading speed. Each
-step appears in a small label that follows the pointer, and a soft ring marks where it clicks. Both are
-click-through and never appear in Claude's screenshots. The **Orb** style adds a living orb to match.
+### Marks where it matters
+
+Two places carry text, and they never repeat each other:
+- **The top bar** says *what* and *why*: a status word (Listening, Thinking, Working, Done) with your words, then
+  Skyfall's one-line intent while it works, then its reply, paced to reading speed.
+- **Marks** say *where*, right on the thing they're about: a soft highlight on the control Skyfall is about to
+  use, and only sometimes a few words beside it, when they add something the top bar doesn't ("the cheapest
+  one", "greyed out until Wi-Fi is on", "saved here"). Routine steps get no text at all: no labels for shortcuts,
+  typing into the field that's already active, quick or repeated steps. One action mark at a time, beside the
+  element, never covering it and never following your pointer.
+
+**Show me instead of doing it.** Ask "show me where to change the chart type" or "how do I turn on night
+light?" and Skyfall points instead of clicking: numbered marks with a short note on each step, which stay until
+you say "clear the marks", press Esc, close one with its X, or give a new command. Say "next" (or "what's next")
+when you've done a step and it looks again and points at the next one. Ask "do it for me" and it acts.
+Questions about the screen get a pointed answer too ("where's the error?").
+
+**Review before sending.** Before Skyfall clicks Send, Post, Reply or Submit, a card next to the button counts
+down 3 seconds. Esc, Stop or moving the mouse stops the send. Deletes, payments and closing unsaved work still
+ask with Allow / Deny.
+
+**Steer it while it works.** Talk over it, or press the type hotkey and type: what you type stops the task and
+carries on as a follow-up ("actually, use Firefox"). Say "make the text bigger" or "clear the marks" at any
+time; these never go to Claude. **Action speed** in Settings: Deliberate shows each highlight before the click
+so you can follow along.
+
+**Start acting while you're still talking** (off by default). At a pause, Skyfall starts on what you've said so
+far; anything you add goes in as a follow-up that adjusts it. In tests (real speech recognition, synthesised
+speech, talk key released 0.35 s after speaking) it didn't start whole commands any sooner, because the pause
+wasn't seen before the key came up, and it started early at 11 of 12 natural mid-sentence pauses ("Search the
+web… for cheap flights"), each time followed by the full sentence as a follow-up. So it's a setting you choose:
+it helps most if you tend to pause before letting go.
+
+All marks and the top bar are click-through (except a persistent mark's X while Skyfall isn't acting), never
+take focus, and never appear in Claude's screenshots; Claude is told which marks are showing instead. The
+**Orb** style adds a living orb to match.
 
 <p align="center"><img alt="The top bar while listening, working and answering" src="docs/subtitles.png" width="720"></p>
-<p align="center"><img alt="The pointer label and click ring" src="docs/cursor_label.png" width="720"></p>
+<p align="center"><img alt="Marks: a highlight where Skyfall acts, a note, numbered guide marks and the review card" src="docs/marks.png" width="720"></p>
 <p align="center"><img alt="The Orb style in every state" src="docs/style_orb.png" width="760"></p>
 
 **Less sent between steps.** When a step changed nothing on screen, Claude gets a one-line note instead of the
@@ -415,7 +452,7 @@ desktops. These numbers are not from a Windows PC:
 
 **Not yet verified on Windows:** real microphones and room acoustics, Windows echo-cancellation timing, the
 pointer watch's 48-pixel threshold against a real mouse, click-through and capture exclusion of the new
-windows, placement on mixed-DPI multi-monitor setups, and how the resting orb and top bar repaint on a real
+windows, marks staying aligned while their window moves or scrolls, the single Esc that clears marks, placement on mixed-DPI multi-monitor setups, and how the resting orb and top bar repaint on a real
 compositor.
 
 ### Model routing
