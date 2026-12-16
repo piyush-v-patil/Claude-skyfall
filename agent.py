@@ -241,6 +241,7 @@ SYSTEM_PROMPT = """You are Claude-Skyfall, a fast desktop agent operating the us
    - uia_elements: interactive controls from Windows UI Automation. Each has id ("e12"), t (control type), n (accessible name) and c ([x, y] exact centre in NATIVE desktop pixels, which are NOT screenshot pixels). "pw": true marks password fields; "focus": true marks keyboard focus.
    - open_windows (if shared): the other open windows, front-most first, each with id ("w2"), title, app and "minimized": true when minimised. To switch to one, use a focus_window action with its window_id: faster and more reliable than alt+tab or the taskbar.
 3. After each batch: a result for every action, whether the screen changed, and whether it settled.
+4. When nothing on screen changed after a batch you said would not change it, the screenshot is not sent again: you get "[Screen unchanged since the turn-N screenshot ...]" and that earlier screenshot is still the current screen. Likewise "[UI context unchanged since turn N]" means the uia_elements and open_windows of turn N still apply, with the same ids. To look again anyway, send a batch with just a wait action: its result always carries a fresh screenshot.
 
 ## Choosing targets (most to least precise)
 1. element_id: use whenever the control you want is in uia_elements. It is exact even for 14 px checkboxes.
@@ -842,15 +843,62 @@ class BatchRun:
 CONTEXT_TAG = "<screen_context"
 
 
-def observation_blocks(obs: Observation, turn: int, extra: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+SCREEN_UNCHANGED = ("[Screen unchanged since the turn-{turn} screenshot, so it was not sent again. "
+                    "To look again, send a batch with just a wait action.]")
+CONTEXT_UNCHANGED = "[UI context unchanged since turn {turn}: its uia_elements and open_windows still apply] {extra}"
+
+
+@dataclass
+class ObsMemo:
+    """What the conversation already holds, so an unchanged screen or UI table is not sent twice."""
+    image_turn: int = -1
+    context_turn: int = -1
+    context_key: str = ""
+
+
+def observation_blocks(obs: Observation, turn: int, extra: dict[str, Any] | None = None,
+                       memo: ObsMemo | None = None, send_image: bool = True) -> list[dict[str, Any]]:
+    """The screenshot and the <screen_context> for ``turn``.
+
+    With ``memo``: the screenshot is left out when ``send_image`` is False (the screen did not change, so
+    the newest screenshot already in the conversation is still current; pruning always keeps the newest),
+    and an identical UI table is replaced by a one-line reference to the turn that has it.
+    """
     ctx = obs.context()
+    key = json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))
+    blocks: list[dict[str, Any]] = []
+    if send_image or memo is None or memo.image_turn < 0:
+        blocks.append({"type": "image", "source": {"type": "base64", "media_type": "image/webp",
+                                                   "data": obs.image_b64()}})
+        if memo is not None:
+            memo.image_turn = turn
+    else:
+        blocks.append({"type": "text", "text": SCREEN_UNCHANGED.format(turn=memo.image_turn)})
+    if memo is not None and memo.context_turn >= 0 and memo.context_key == key:
+        note = json.dumps(extra or {}, separators=(",", ":")) if extra else ""
+        blocks.append({"type": "text", "text": CONTEXT_UNCHANGED.format(turn=memo.context_turn, extra=note).strip()})
+        return blocks
     if extra:
         ctx.update(extra)
-    return [
-        {"type": "image", "source": {"type": "base64", "media_type": "image/webp", "data": obs.image_b64()}},
-        {"type": "text", "text": f"{CONTEXT_TAG} turn=\"{turn}\">\n"
-                                 f"{json.dumps(ctx, ensure_ascii=False, separators=(',', ':'))}\n</screen_context>"},
-    ]
+    blocks.append({"type": "text", "text": f"{CONTEXT_TAG} turn=\"{turn}\">\n"
+                                          f"{json.dumps(ctx, ensure_ascii=False, separators=(',', ':'))}"
+                                          "\n</screen_context>"})
+    if memo is not None:
+        memo.context_turn, memo.context_key = turn, key
+    return blocks
+
+
+def needs_fresh_image(batch: ActionBatch | None, tool_results: list[dict[str, Any]], changed: bool | None) -> bool:
+    """Send a new screenshot unless the screen provably did not change, as the model said it would not.
+
+    Always after a failed action (the model must see why), when the model looks again (a batch of only
+    waits), and whenever "unchanged" could hide something small the model expected (typed text can fall
+    under the change threshold, so an expected change that did not register still gets an image)."""
+    if batch is None or changed is not False or batch.expect_change:
+        return True
+    if any(r.get("is_error") for r in tool_results):
+        return True
+    return all(step.type == "wait" for step in batch.actions)
 
 
 def _iter_blocks(messages: list[dict[str, Any]]) -> Iterator[tuple[list[Any], int, Any]]:
@@ -941,6 +989,51 @@ class TaskOutcome:
     wall_ms: float
 
 
+KEEP_WARM_IDLE_S = 240.0        # idle this long and a proxy or the server may have dropped the connection
+KEEP_WARM_MIN_GAP_S = 60.0
+CACHE_REWARM_MARGIN_S = 300.0   # re-warm the cached system prompt this long before it would expire
+
+
+def _prewarm_stream_parsing() -> None:
+    """The SDK builds its streaming-event validators the first time a reply streams in (~70 ms on a
+    4-core PC), which the user's first command would otherwise wait for. Do it at startup, offline:
+    a canned reply through a local fake transport, so nothing is sent anywhere."""
+    def sse(events: list[dict[str, Any]]) -> bytes:
+        return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+
+    reply = sse([
+        {"type": "message_start", "message": {"id": "msg_0", "type": "message", "role": "assistant",
+                                              "model": "x", "content": [], "stop_reason": None,
+                                              "stop_sequence": None, "usage": {"input_tokens": 1,
+                                                                               "output_tokens": 1}}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "",
+                                                                       "signature": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "x"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "ok"}},
+        {"type": "content_block_stop", "index": 1},
+        {"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "t",
+                                                                       "name": "finish", "input": {}}},
+        {"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": "{}"}},
+        {"type": "content_block_stop", "index": 2},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+         "usage": {"output_tokens": 2}},
+        {"type": "message_stop"}])
+    try:
+        transport = httpx2.MockTransport(lambda _req: httpx2.Response(
+            200, headers={"content-type": "text/event-stream"}, content=reply))
+        with anthropic.Anthropic(api_key="offline-prewarm", http_client=httpx2.Client(transport=transport),
+                                 max_retries=0) as client, client.beta.messages.stream(
+                model="x", max_tokens=1, messages=[{"role": "user", "content": "x"}],
+                betas=[THINKING_BINDING_BETA]) as stream:
+            for _event in stream:
+                pass
+            stream.get_final_message()
+    except Exception:
+        log.debug("stream pre-warm skipped", exc_info=True)
+
+
 @dataclass
 class _Conversation:
     messages: list[dict[str, Any]]
@@ -949,6 +1042,7 @@ class _Conversation:
     ended_at: float = 0.0
     turn_counter: int = 0
     container_id: str | None = None    # web search's code container (dynamic filtering), kept for the conversation
+    memo: ObsMemo = field(default_factory=ObsMemo)
 
 
 def web_search_tool(location: str = "") -> dict[str, Any]:
@@ -1018,46 +1112,89 @@ class SkyfallAgent:
         self._recent: list[str] = []
         self._web_disabled = False
         self._ttl = cfg.STATIC_CACHE_TTL
+        self._last_api_at = 0.0        # time.monotonic() of the last request (keep_warm)
+        self._last_warm_at = -1e9
+        self._last_cache_at = -1e9     # when the static prefix was last written or read
 
     # ----------------------------------------------------------- lifecycle
     def warm_up(self) -> None:
         """TLS + HTTP/2 handshake and prompt-cache pre-warm, off the critical path."""
         def _run() -> None:
-            sw = Stopwatch()
-            try:
-                self.client.models.retrieve(self.cfg.FAST_MODEL)
-                print_event(f"API connection warm in {sw.ms:.0f} ms")
-            except anthropic.AuthenticationError:
-                print_event("Not connected to Claude - close Skyfall and run install.bat -SignIn "
-                            "(or `ant auth login`).", style="bold red")
-                return
-            except anthropic.APIError as exc:
-                print_event(f"API warm-up failed: {exc}", style="yellow")
-                return
-            if not self.cfg.PREWARM_CACHE:
-                return
-            for model in dict.fromkeys((self.cfg.FAST_MODEL, self.cfg.REASONING_MODEL)):
-                try:
-                    params = self._request_params(model, [{"role": "user", "content": "warm-up"}])
-                    params["max_tokens"] = 0
-                    params.pop("fallbacks", None)
-                    if FALLBACK_BETA in params.get("betas", []):
-                        params["betas"] = [b for b in params["betas"] if b != FALLBACK_BETA]
-                    resp = self.client.beta.messages.create(**params)
-                    u = resp.usage
-                    print_event(f"cache pre-warmed for {model}: "
-                                f"{(u.cache_creation_input_tokens or 0) + (u.cache_read_input_tokens or 0)} "
-                                f"static tokens")
-                except anthropic.BadRequestError as exc:
-                    if self._tools() is not TOOLS and _is_web_tool_error(exc):
-                        log.warning("web search rejected at warm-up, turning it off: %s", exc)
-                        self._web_disabled = True
-                    else:
-                        log.info("cache pre-warm skipped for %s: %s", model, exc)
-                except anthropic.APIError as exc:
-                    log.info("cache pre-warm skipped for %s: %s", model, exc)
+            _prewarm_stream_parsing()
+            self._warm(quiet=False, cache=self.cfg.PREWARM_CACHE)
 
         threading.Thread(target=_run, name="api-warmup", daemon=True).start()
+
+    def keep_warm(self) -> bool:
+        """Call when the user starts talking or typing: if Skyfall has been idle long enough for the
+        connection or the cached system prompt to have gone cold, refresh them in the background while
+        the user is still speaking, so the first request of the command doesn't pay for it.
+
+        Cost: re-opening the connection is a free model-info request. Re-warming the prompt cache is one
+        request with max_tokens 0 that writes the static prefix (system prompt and tools, a few thousand
+        tokens) to the cache, and only happens when that cache has (nearly) expired: at most once per
+        cache lifetime (1 h by default) of idleness. Never runs during a task, never more than once a minute,
+        never blocks. Returns True if a refresh was started.
+        """
+        now = time.monotonic()
+        conv = self._conversation
+        if conv is not None and not conv.ended_status:
+            return False                                   # a task is running: its requests keep it warm
+        if now - self._last_api_at < KEEP_WARM_IDLE_S or now - self._last_warm_at < KEEP_WARM_MIN_GAP_S:
+            return False
+        self._last_warm_at = now
+        ttl_s = 3600.0 if self._ttl == "1h" else 300.0
+        cache = self.cfg.PREWARM_CACHE and now - self._last_cache_at > ttl_s - CACHE_REWARM_MARGIN_S
+        threading.Thread(target=self._warm, kwargs={"quiet": True, "cache": cache},
+                         name="api-keepwarm", daemon=True).start()
+        return True
+
+    def _warm(self, quiet: bool, cache: bool) -> None:
+        sw = Stopwatch()
+        try:
+            self.client.models.retrieve(self.cfg.FAST_MODEL)
+            self._last_api_at = time.monotonic()
+            if quiet:
+                log.debug("API connection refreshed in %.0f ms", sw.ms)
+            else:
+                print_event(f"API connection warm in {sw.ms:.0f} ms")
+        except anthropic.AuthenticationError:
+            if not quiet:
+                print_event("Not connected to Claude - close Skyfall and run install.bat -SignIn "
+                            "(or `ant auth login`).", style="bold red")
+            return
+        except Exception as exc:  # noqa: BLE001 - a warm-up must never surface as an error
+            if quiet:
+                log.debug("keep-warm failed: %s", exc)
+            else:
+                print_event(f"API warm-up failed: {exc}", style="yellow")
+            return
+        if cache:
+            self._prewarm_cache(quiet)
+
+    def _prewarm_cache(self, quiet: bool) -> None:
+        for model in dict.fromkeys((self.cfg.FAST_MODEL, self.cfg.REASONING_MODEL)):
+            try:
+                params = self._request_params(model, [{"role": "user", "content": "warm-up"}])
+                params["max_tokens"] = 0
+                params.pop("fallbacks", None)
+                if FALLBACK_BETA in params.get("betas", []):
+                    params["betas"] = [b for b in params["betas"] if b != FALLBACK_BETA]
+                resp = self.client.beta.messages.create(**params)
+                self._last_cache_at = time.monotonic()
+                u = resp.usage
+                if not quiet:
+                    print_event(f"cache pre-warmed for {model}: "
+                                f"{(u.cache_creation_input_tokens or 0) + (u.cache_read_input_tokens or 0)}"
+                                " static tokens")
+            except anthropic.BadRequestError as exc:
+                if self._tools() is not TOOLS and _is_web_tool_error(exc):
+                    log.warning("web search rejected at warm-up, turning it off: %s", exc)
+                    self._web_disabled = True
+                else:
+                    log.info("cache pre-warm skipped for %s: %s", model, exc)
+            except Exception as exc:  # noqa: BLE001
+                log.info("cache pre-warm skipped for %s: %s", model, exc)
 
     def abort(self) -> None:
         osc.ABORT_EVENT.set()
@@ -1085,6 +1222,7 @@ class SkyfallAgent:
                         container_id: str | None = None) -> dict[str, Any]:
         is_reasoning = model == self.cfg.REASONING_MODEL
         effort = self.cfg.REASONING_EFFORT if is_reasoning else self.cfg.FAST_EFFORT
+        self._last_api_at = self._last_cache_at = time.monotonic()   # every request refreshes both
         betas = [THINKING_BINDING_BETA]
         params: dict[str, Any] = {
             "model": model,
@@ -1208,7 +1346,7 @@ class SkyfallAgent:
             turn = prev.turn_counter
             prev.messages.append({"role": "user", "content": [
                 {"type": "text", "text": f"{label.replace('User command', 'User follow-up')}: {command}"},
-                *observation_blocks(obs, turn),
+                *observation_blocks(obs, turn, memo=prev.memo),
             ]})
             prev.command = f"{prev.command} → {command}"
             prev.ended_status = ""
@@ -1220,10 +1358,11 @@ class SkyfallAgent:
         if self._recent:
             recent = self._recent[-self.cfg.RECENT_COMMAND_MEMORY:]
             intro += "\nRecent commands (already finished): " + " | ".join(recent)
-        image_block, context_block = observation_blocks(obs, 0)
+        memo = ObsMemo()
+        image_block, context_block = observation_blocks(obs, 0, memo=memo)
         conv = _Conversation(messages=[{"role": "user", "content": [
             image_block, {"type": "text", "text": intro}, context_block,
-        ]}], command=command)
+        ]}], command=command, memo=memo)
         self._conversation = conv
         return conv
 
@@ -1395,8 +1534,10 @@ class SkyfallAgent:
                                   escalate_flag=batch_for_routing.escalate_to_sonnet)
                 m.screen_changed = new_obs.changed
                 obs_extra = {"screen_changed": new_obs.changed, "settled": new_obs.settled}
+                fresh = needs_fresh_image(batch_for_routing, tool_results, new_obs.changed)
                 messages.append({"role": "user", "content": attach_observation(
-                    tool_results, observation_blocks(new_obs, conv.turn_counter, obs_extra))})
+                    tool_results, observation_blocks(new_obs, conv.turn_counter, obs_extra,
+                                                     memo=conv.memo, send_image=fresh))})
                 prune_history(messages, self.cfg.MAX_HISTORY_IMAGES)
                 obs = new_obs
                 self._finish_row(m, rows)

@@ -171,7 +171,8 @@ def test_run_task_end_to_end(monkeypatch: Any) -> None:
     assert tr["type"] == "tool_result" and tr["tool_use_id"] == "toolu_1"
     kinds = [b["type"] for b in tr["content"]]
     assert kinds == ["text", "image", "text"]
-    assert tr["content"][2]["text"].startswith("<screen_context")
+    # The fake UI table is identical to turn 0's, so it is referenced instead of sent again.
+    assert tr["content"][2]["text"].startswith(("<screen_context", "[UI context unchanged since turn 0"))
 
     turns = [r for r in session.records if r["event"] == "turn"]
     assert len(turns) == 2 and turns[0]["cache_hit_pct"] > 90
