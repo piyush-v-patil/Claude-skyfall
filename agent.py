@@ -720,17 +720,14 @@ class ActionExecutor:
             return True
         where = anchor or Anchor(x=native[0], y=native[1])
         self._input_active(False)              # the card's own Stop must take the user's click
-        watch = self.cursor_watch
-        if watch is not None:
-            watch.pause()                      # moving the mouse cancels the review itself, not the task
+        # The mouse watch keeps running: moving the mouse sets the takeover event, which ends the
+        # countdown as a cancel, and the task pauses before anything is sent.
         try:
             hook = getattr(self.ui, "review", None)
             ok = True if hook is None else bool(hook(where, f"Sending in {secs:g} s", secs))
-            osc.InputController.check_abort()  # Esc Esc or new words during the countdown end the task
+            osc.InputController.check_abort()  # Esc Esc, new words or the mouse during the countdown
             return ok
         finally:
-            if watch is not None:
-                watch.resume()
             self._input_active(True)
 
     # ------------------------------------------------------------- guards

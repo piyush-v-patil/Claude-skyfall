@@ -260,7 +260,7 @@ def test_sending_waits_for_the_countdown_and_can_be_cancelled(monkeypatch: pytes
                                       "resume": lambda s: paused.append("r")})()
     res = ex2.run(_batch({"type": "click", "element_id": "e1"}, {"type": "hotkey", "keys": ["ctrl", "w"]}), _obs())
     assert len(res) == 1 and not res[0].ok and res[0].log_record["review_cancelled"]
-    assert ex2.input.log == [] and paused == ["p", "r"]               # nothing clicked, watch paused around it
+    assert ex2.input.log == [] and paused == []   # nothing clicked; the mouse watch keeps running (a move cancels)
 
 
 def test_no_review_for_other_buttons_or_when_turned_off(monkeypatch: pytest.MonkeyPatch) -> None:
