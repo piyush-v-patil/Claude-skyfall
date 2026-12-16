@@ -72,6 +72,7 @@ class TurnMetrics:
     turn: int
     model: str = ""
     route_reason: str = ""
+    streamed: bool = False            # actions ran while Claude was still writing them
     settle_ms: float = 0.0
     settled: bool = True
     encode_ms: float = 0.0

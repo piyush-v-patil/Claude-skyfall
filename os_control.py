@@ -36,6 +36,8 @@ IS_WINDOWS = sys.platform == "win32"
 #: Set by the Esc-Esc kill switch (or the overlay's stop button). Every input
 #: primitive checks it, and the agent loop polls it between stages.
 ABORT_EVENT = threading.Event()
+#: Set when the user moves the mouse during a task: the user's hand always wins over Skyfall's.
+TAKEOVER_EVENT = threading.Event()
 
 #: Magic value stamped into dwExtraInfo of every event we inject ("SKYF").
 SKYFALL_EXTRA_INFO = 0x534B5946
@@ -43,6 +45,10 @@ SKYFALL_EXTRA_INFO = 0x534B5946
 
 class AbortedError(RuntimeError):
     """Raised inside an action batch when the kill switch fires."""
+
+
+class TookOverError(AbortedError):
+    """The user moved the mouse during a task: Skyfall pauses and leaves the PC to them."""
 
 
 class InputBlockedError(OSError):
@@ -542,6 +548,75 @@ def set_exclude_from_capture(hwnd: int, exclude: bool = True) -> bool:
     return bool(user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE if exclude else WDA_NONE))
 
 
+class CursorWatch:
+    """While a task runs, notices the user moving the mouse and hands the PC back to them.
+
+    Polls the pointer (cheap) instead of hooking every mouse event, which can make the cursor
+    stutter whenever Python is busy. Skyfall's own moves are known (``InputController.expected_pos``),
+    so only a move away from where Skyfall last put the pointer counts.
+    """
+
+    POLL_S = 0.04
+    THRESHOLD_PX = 48
+    GRACE_S = 0.2                       # right after Skyfall moves, the pointer is still settling
+
+    def __init__(self, inp: InputController, on_takeover: Callable[[], None] | None = None,
+                 pos: Callable[[], tuple[int, int]] | None = None) -> None:
+        self.inp = inp
+        self.on_takeover = on_takeover
+        self._pos = pos or cursor_pos
+        self._stop = threading.Event()
+        self._paused = 0
+        self._baseline: tuple[int, int] | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        TAKEOVER_EVENT.clear()
+        self._stop.clear()
+        self._baseline = self._pos()
+        self.inp.expected_pos = None
+        self._thread = threading.Thread(target=self._loop, name="cursor-watch", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1)
+            self._thread = None
+
+    def pause(self) -> None:
+        """While the user is meant to use the mouse (an Allow / Deny prompt)."""
+        self._paused += 1
+
+    def resume(self) -> None:
+        self._paused = max(0, self._paused - 1)
+        if not self._paused:
+            self._baseline = self._pos()
+            self.inp.expected_pos = None
+
+    def check(self) -> bool:
+        """One poll. True if the user has taken over."""
+        if self._paused or time.monotonic() - self.inp.moved_at < self.GRACE_S:
+            return False
+        ref = self.inp.expected_pos or self._baseline
+        if ref is None:
+            return False
+        x, y = self._pos()
+        return abs(x - ref[0]) + abs(y - ref[1]) > self.THRESHOLD_PX
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.POLL_S):
+            try:
+                if self.check():
+                    TAKEOVER_EVENT.set()
+                    if self.on_takeover is not None:
+                        self.on_takeover()
+                    return
+            except Exception:  # noqa: BLE001 - never break a task over this
+                log.debug("cursor watch failed", exc_info=True)
+                return
+
+
 def set_click_through(hwnd: int, enable: bool) -> None:
     """Toggle WS_EX_TRANSPARENT: clicks pass straight through to whatever is underneath."""
     if not IS_WINDOWS or not hwnd:
@@ -730,18 +805,24 @@ class InputController:
         self._held_buttons: set[str] = set()
         self.type_chunk_chars = type_chunk_chars
         self.drag_steps = drag_steps
+        self.expected_pos: tuple[int, int] | None = None
+        self.moved_at = 0.0
 
     # ---------------------------------------------------------------- utils
     @staticmethod
     def check_abort() -> None:
         if ABORT_EVENT.is_set():
             raise AbortedError("Stopped by kill switch")
+        if TAKEOVER_EVENT.is_set():
+            raise TookOverError("You moved the mouse")
 
     @staticmethod
     def _sleep(ms: float) -> None:
         """Abort-aware sleep."""
         if ms > 0 and ABORT_EVENT.wait(ms / 1000.0):
             raise AbortedError("Stopped by kill switch")
+        if TAKEOVER_EVENT.is_set():
+            raise TookOverError("You moved the mouse")
 
     @staticmethod
     def wait_for_physical_modifiers_released(timeout_s: float = 1.5) -> bool:
@@ -768,12 +849,15 @@ class InputController:
         px, py = clamp_to_screen(x, y, vs)
         ax, ay = to_absolute(px, py, vs)
         with self._lock:
+            self.expected_pos = (px, py)         # where Skyfall put the pointer (CursorWatch compares)
+            self.moved_at = time.monotonic()
             _send([_mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
                                 | MOUSEEVENTF_MOVE_NOCOALESCE, ax, ay)])
             # Normalised coordinates can round by a pixel on very wide desktops; snap exactly.
             cx, cy = cursor_pos()
             if abs(cx - px) > 0 or abs(cy - py) > 0:
                 user32.SetCursorPos(px, py)
+            self.moved_at = time.monotonic()
         return px, py
 
     def button(self, button: str, down: bool) -> None:

@@ -132,7 +132,7 @@ def test_batch_stops_if_the_start_menu_never_opens(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(agent_mod, "START_MENU_WAIT_S", 0.05)
     ex, inp = _executor(HitInfo("Edit", "Search"))
     results = ex.run(_batch({"type": "hotkey", "keys": ["win"]}, {"type": "type", "text": "notepad\n"}), _obs())
-    assert not results[0].ok and "Start menu did not open" in results[0].detail
+    assert results[0].ok and not results[1].ok and "Start menu did not open" in results[1].detail
     assert ("type", "notepad\n") not in inp.log
     monkeypatch.setattr(osc, "foreground_process", lambda: "searchhost")
     results = ex.run(_batch({"type": "hotkey", "keys": ["win"]}, {"type": "type", "text": "notepad\n"}), _obs())

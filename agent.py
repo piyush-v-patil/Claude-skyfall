@@ -285,6 +285,83 @@ Never mix the two coordinate spaces.
 
 
 # =============================================================================
+# Acting while Claude is still writing
+# =============================================================================
+class ActionStream:
+    """Pulls each finished action out of execute_actions' input while it is still streaming.
+
+    Feed it the input_json_delta fragments; ``feed`` returns the action objects that have just been
+    completed, in order. It only tracks JSON structure, so it never needs the whole document.
+    """
+
+    def __init__(self) -> None:
+        self.buf = ""
+        self._pos = 0
+        self._stack: list[str] = []       # open { and [
+        self._in_str = False
+        self._esc = False
+        self._str_start = -1
+        self._last_str = ""                # the last string closed directly inside the top object
+        self._key = ""                     # the current key of the top object
+        self._actions_depth = -1           # stack depth of the "actions" array, once open
+        self._obj_start = -1               # where the action object being read started
+
+    def feed(self, fragment: str) -> list[dict[str, Any]]:
+        self.buf += fragment
+        done: list[dict[str, Any]] = []
+        buf = self.buf
+        while self._pos < len(buf):
+            ch = buf[self._pos]
+            if self._in_str:
+                if self._esc:
+                    self._esc = False
+                elif ch == "\\":
+                    self._esc = True
+                elif ch == '"':
+                    self._in_str = False
+                    if len(self._stack) == 1:
+                        try:
+                            self._last_str = json.loads(buf[self._str_start:self._pos + 1])
+                        except ValueError:
+                            self._last_str = ""
+            elif ch == '"':
+                self._in_str = True
+                self._str_start = self._pos
+            elif ch == ":" and len(self._stack) == 1:
+                self._key = self._last_str
+            elif ch in "{[":
+                self._stack.append(ch)
+                if ch == "[" and len(self._stack) == 2 and self._key == "actions":
+                    self._actions_depth = 2
+                elif ch == "{" and self._actions_depth == 2 and len(self._stack) == 3:
+                    self._obj_start = self._pos
+            elif ch in "}]":
+                if ch == "}" and self._actions_depth == 2 and len(self._stack) == 3 and self._obj_start >= 0:
+                    try:
+                        item = json.loads(buf[self._obj_start:self._pos + 1])
+                        if isinstance(item, dict):
+                            done.append(item)
+                    except ValueError:
+                        pass
+                    self._obj_start = -1
+                if self._stack:
+                    self._stack.pop()
+                if ch == "]" and len(self._stack) == 1 and self._actions_depth == 2:
+                    self._actions_depth = -1
+            self._pos += 1
+        return done
+
+
+@dataclass
+class LiveBatch:
+    """An execute_actions call being carried out while Claude is still writing it."""
+    run: BatchRun
+    steps: list[ActionStep] = field(default_factory=list)
+    parser: ActionStream = field(default_factory=ActionStream)
+    error: str = ""                       # a step that failed validation: nothing after it ran
+
+
+# =============================================================================
 # UI bridge contract (implemented by overlay.OverlayController)
 # =============================================================================
 class AgentUI(Protocol):
@@ -294,6 +371,7 @@ class AgentUI(Protocol):
     def step(self, index: int, status: str) -> None: ...
     def confirm(self, title: str, detail: str, timeout_s: float) -> bool: ...
     def input_active(self, on: bool) -> None: ...
+    def plan_add(self, label: str) -> None: ...
 
 
 class NullUI:
@@ -313,6 +391,9 @@ class NullUI:
         return False
 
     def input_active(self, on: bool) -> None:
+        return None
+
+    def plan_add(self, label: str) -> None:
         return None
 
 
@@ -575,133 +656,184 @@ class ActionExecutor:
                 log.debug("overlay input_active failed", exc_info=True)
 
     def run(self, batch: ActionBatch, obs: Observation) -> list[StepResult]:
-        self._input_active(True)
+        """Run a whole batch (the UI already has its step list)."""
+        run = self.start_batch(obs)
         try:
-            return self._run_batch(batch, obs)
+            for step in batch.actions:
+                if not run.step(step):
+                    break
+            return run.results
         finally:
-            # Never leave keys held while waiting for another model response.
-            self.input.release_all()
-            self._input_active(False)
+            run.close()
 
-    def _run_batch(self, batch: ActionBatch, obs: Observation) -> list[StepResult]:
-        results: list[StepResult] = []
-        inp = self.input
-        if not inp.wait_for_physical_modifiers_released():
-            return [StepResult(0, batch.actions[0].type, False,
-                               "user is still holding Ctrl/Shift/Alt/Win - batch not started")]
-        for i, step in enumerate(batch.actions):
-            self.ui.step(i, "running")
-            rec: dict[str, Any] = {"i": i, "type": step.type}
-            native: tuple[int, int] | None = None
+    def start_batch(self, obs: Observation) -> BatchRun:
+        """Steps can then be run one at a time, e.g. while Claude is still writing the rest."""
+        return BatchRun(self, obs)
+
+    def _run_step(self, i: int, step: ActionStep, run: BatchRun) -> tuple[StepResult, bool]:
+        """-> (result, stop the batch)."""
+        obs, inp, results = run.obs, self.input, run.results
+        self.ui.step(i, "running")
+        if i and run.prev is not None and run.prev.type != "wait":
+            inp._sleep(self.cfg.ACTION_STEP_DELAY_MS)  # noqa: SLF001
+        if run.start_menu_from is not None:
+            before, run.start_menu_from = run.start_menu_from, None
             try:
-                inp.check_abort()
-                if step.type in POINTER_ACTIONS or step.type == "drag" or (
-                        step.type == "scroll" and (step.element_id or step.x is not None)):
-                    nx, ny, how, tname, ttype = self._resolve(obs, step.element_id, step.x, step.y, step.source)
-                    native = (nx, ny)
-                    rec.update(target=how, native=[nx, ny], name=tname[:40])
-                    if how.startswith("uia") and step.type != "move":
-                        self._check_not_covered(obs, nx, ny, step.element_id)
-                    if not self._confirm_if_risky(step, obs, tname, ttype):
-                        rec["denied"] = True
-                        results.append(StepResult(i, step.type, False, "DENIED by user - do not retry",
-                                                  native, obs.native_to_image(nx, ny), rec))
-                        self.ui.step(i, "denied")
-                        break
-                elif step.type in ("hotkey", "key_down") and not self._confirm_if_risky(step, obs, "", ""):
+                self._wait_for_start_menu(before)
+            except ValueError as exc:
+                results.append(StepResult(i, step.type, False, str(exc), None, None,
+                                          {"i": i, "type": step.type, "error": str(exc)}))
+                self.ui.step(i, "error")
+                return results[-1], True
+        rec: dict[str, Any] = {"i": i, "type": step.type}
+        native: tuple[int, int] | None = None
+        try:
+            inp.check_abort()
+            if step.type in POINTER_ACTIONS or step.type == "drag" or (
+                    step.type == "scroll" and (step.element_id or step.x is not None)):
+                nx, ny, how, tname, ttype = self._resolve(obs, step.element_id, step.x, step.y, step.source)
+                native = (nx, ny)
+                rec.update(target=how, native=[nx, ny], name=tname[:40])
+                if how.startswith("uia") and step.type != "move":
+                    self._check_not_covered(obs, nx, ny, step.element_id)
+                if not self._confirm_if_risky(step, obs, tname, ttype):
                     rec["denied"] = True
                     results.append(StepResult(i, step.type, False, "DENIED by user - do not retry",
-                                              None, None, rec))
+                                              native, obs.native_to_image(nx, ny), rec))
                     self.ui.step(i, "denied")
-                    break
+                    return results[-1], True
+            elif step.type in ("hotkey", "key_down") and not self._confirm_if_risky(step, obs, "", ""):
+                rec["denied"] = True
+                results.append(StepResult(i, step.type, False, "DENIED by user - do not retry",
+                                          None, None, rec))
+                self.ui.step(i, "denied")
+                return results[-1], True
 
-                inp.check_abort()  # A confirmation may have blocked for several seconds.
-                detail = "ok"
-                if step.type == "click":
-                    inp.click(*native)
-                elif step.type == "double_click":
-                    inp.click(*native, count=2)
-                elif step.type == "right_click":
-                    inp.click(*native, button="right")
-                elif step.type == "middle_click":
-                    inp.click(*native, button="middle")
-                elif step.type == "move":
-                    inp.move(*native)
-                elif step.type == "drag":
-                    ex, ey, how2, _, _ = self._resolve(obs, step.to_element_id, step.to_x, step.to_y, step.source)
-                    rec.update(to=how2, to_native=[ex, ey])
-                    inp.drag(native[0], native[1], ex, ey)
-                elif step.type == "scroll":
-                    sx, sy = native if native else (None, None)
-                    inp.scroll(sx, sy, step.direction or "down", step.amount or 3)
-                elif step.type == "type":
-                    text = step.text or ""
-                    prev = batch.actions[i - 1] if i else None
-                    settle = prev is not None and (prev.type in POINTER_ACTIONS or prev.type in (
-                        "hotkey", "open_app", "open_url", "focus_window"))
-                    focus, skip = self._focus_for_typing(text, settle)
-                    secret = bool(focus and focus.is_password)
-                    rec["text"] = f"[REDACTED {len(text)} chars]" if secret else text[:200]
-                    if skip:
-                        rec["skipped"] = skip
-                        tail = text[len(text.rstrip("\n\t")):]
-                        if tail:
-                            inp.type_text(tail)           # still submit what is already there
-                        detail = f"not typed again: {skip}" + (" (pressed Enter)" if "\n" in tail else "")
-                    else:
-                        inp.type_text(text)
-                elif step.type == "hotkey":
-                    rec["keys"] = step.keys
-                    keys = [osc.normalize_key_name(k) for k in step.keys or []]
-                    prev = batch.actions[i - 1] if i else None
-                    if keys == ["enter"] and prev is not None and prev.type == "type" and \
-                            (prev.text or "").endswith("\n") and results and results[-1].ok:
-                        rec["skipped"] = "double enter"
-                        detail = "skipped: the text before already ended with Enter"
-                    else:
-                        before = osc.foreground_window()
-                        inp.hotkey(step.keys or [])
-                        if keys in (["win"], ["lwin"], ["win", "s"]) and i + 1 < len(batch.actions):
-                            self._wait_for_start_menu(before)
-                elif step.type in ("open_app", "open_url"):
-                    rec["text"] = (step.text or "")[:200]
-                    detail = self._open(step)
-                elif step.type == "key_down":
-                    rec["keys"] = step.keys
-                    inp.key_down((step.keys or [""])[0])
-                elif step.type == "key_up":
-                    rec["keys"] = step.keys
-                    inp.key_up((step.keys or [""])[0])
-                elif step.type == "wait":
-                    inp._sleep(step.ms or 0)  # noqa: SLF001 - abort-aware sleep
-                    detail = f"waited {step.ms} ms"
-                elif step.type == "focus_window":
-                    hwnd = obs.window_hwnd(step.window_id or "")
-                    if hwnd is None:
-                        raise ValueError(f"unknown window_id {step.window_id!r}: use an id from open_windows")
-                    if not osc.focus_window(hwnd):
-                        raise ValueError("Windows refused to switch to that window")
-                    rec["window"] = step.window_id
-                    detail = "switched"
-                results.append(StepResult(i, step.type, True, detail, native,
-                                          obs.native_to_image(*native) if native else None, rec))
-                self.ui.step(i, "done")
-                if i + 1 < len(batch.actions) and step.type != "wait":
-                    inp._sleep(self.cfg.ACTION_STEP_DELAY_MS)  # noqa: SLF001
-            except osc.AbortedError:
-                raise
-            except (ValueError, osc.InputBlockedError) as exc:
-                rec["error"] = str(exc)
-                results.append(StepResult(i, step.type, False, str(exc), native, None, rec))
-                self.ui.step(i, "error")
-                break
-            except Exception as exc:
-                log.exception("action %d failed", i)
-                rec["error"] = f"{type(exc).__name__}: {exc}"
-                results.append(StepResult(i, step.type, False, rec["error"], native, None, rec))
-                self.ui.step(i, "error")
-                break
-        return results
+            inp.check_abort()  # A confirmation may have blocked for several seconds.
+            detail = "ok"
+            if step.type == "click":
+                inp.click(*native)
+            elif step.type == "double_click":
+                inp.click(*native, count=2)
+            elif step.type == "right_click":
+                inp.click(*native, button="right")
+            elif step.type == "middle_click":
+                inp.click(*native, button="middle")
+            elif step.type == "move":
+                inp.move(*native)
+            elif step.type == "drag":
+                ex, ey, how2, _, _ = self._resolve(obs, step.to_element_id, step.to_x, step.to_y, step.source)
+                rec.update(to=how2, to_native=[ex, ey])
+                inp.drag(native[0], native[1], ex, ey)
+            elif step.type == "scroll":
+                sx, sy = native if native else (None, None)
+                inp.scroll(sx, sy, step.direction or "down", step.amount or 3)
+            elif step.type == "type":
+                text = step.text or ""
+                prev = run.prev
+                settle = prev is not None and (prev.type in POINTER_ACTIONS or prev.type in (
+                    "hotkey", "open_app", "open_url", "focus_window"))
+                focus, skip = self._focus_for_typing(text, settle)
+                secret = bool(focus and focus.is_password)
+                rec["text"] = f"[REDACTED {len(text)} chars]" if secret else text[:200]
+                if skip:
+                    rec["skipped"] = skip
+                    tail = text[len(text.rstrip("\n\t")):]
+                    if tail:
+                        inp.type_text(tail)           # still submit what is already there
+                    detail = f"not typed again: {skip}" + (" (pressed Enter)" if "\n" in tail else "")
+                else:
+                    inp.type_text(text)
+            elif step.type == "hotkey":
+                rec["keys"] = step.keys
+                keys = [osc.normalize_key_name(k) for k in step.keys or []]
+                prev = run.prev
+                if keys == ["enter"] and prev is not None and prev.type == "type" and \
+                        (prev.text or "").endswith("\n") and run.results and run.results[-1].ok:
+                    rec["skipped"] = "double enter"
+                    detail = "skipped: the text before already ended with Enter"
+                else:
+                    opens_start = keys in (["win"], ["lwin"], ["win", "s"])
+                    before = osc.foreground_window() if opens_start else 0
+                    inp.hotkey(step.keys or [])
+                    if opens_start:
+                        run.start_menu_from = before      # the next step waits for the Start menu
+            elif step.type in ("open_app", "open_url"):
+                rec["text"] = (step.text or "")[:200]
+                detail = self._open(step)
+            elif step.type == "key_down":
+                rec["keys"] = step.keys
+                inp.key_down((step.keys or [""])[0])
+            elif step.type == "key_up":
+                rec["keys"] = step.keys
+                inp.key_up((step.keys or [""])[0])
+            elif step.type == "wait":
+                inp._sleep(step.ms or 0)  # noqa: SLF001 - abort-aware sleep
+                detail = f"waited {step.ms} ms"
+            elif step.type == "focus_window":
+                hwnd = obs.window_hwnd(step.window_id or "")
+                if hwnd is None:
+                    raise ValueError(f"unknown window_id {step.window_id!r}: use an id from open_windows")
+                if not osc.focus_window(hwnd):
+                    raise ValueError("Windows refused to switch to that window")
+                rec["window"] = step.window_id
+                detail = "switched"
+            results.append(StepResult(i, step.type, True, detail, native,
+                                      obs.native_to_image(*native) if native else None, rec))
+            self.ui.step(i, "done")
+            return results[-1], False
+        except osc.AbortedError:
+            raise
+        except (ValueError, osc.InputBlockedError) as exc:
+            rec["error"] = str(exc)
+            results.append(StepResult(i, step.type, False, str(exc), native, None, rec))
+            self.ui.step(i, "error")
+            return results[-1], True
+        except Exception as exc:
+            log.exception("action %d failed", i)
+            rec["error"] = f"{type(exc).__name__}: {exc}"
+            results.append(StepResult(i, step.type, False, rec["error"], native, None, rec))
+            self.ui.step(i, "error")
+            return results[-1], True
+        return results[-1], True
+
+
+class BatchRun:
+    """One batch being carried out, step by step: all at once, or each step as soon as Claude has
+    written it (so acting overlaps with Claude still writing the rest)."""
+
+    def __init__(self, executor: ActionExecutor, obs: Observation) -> None:
+        self.executor = executor
+        self.obs = obs
+        self.results: list[StepResult] = []
+        self.prev: ActionStep | None = None
+        self.start_menu_from: int | None = None     # Win was pressed: the next step waits for Start
+        self.stopped = False
+        self._started = False
+
+    def step(self, step: ActionStep) -> bool:
+        """Run the next step. False once the batch has stopped (a step failed or was denied)."""
+        if self.stopped:
+            return False
+        ex = self.executor
+        if not self._started:
+            self._started = True
+            ex._input_active(True)  # noqa: SLF001
+            if not ex.input.wait_for_physical_modifiers_released():
+                self.results.append(StepResult(0, step.type, False,
+                                               "user is still holding Ctrl/Shift/Alt/Win - batch not started"))
+                self.stopped = True
+                return False
+        _result, stop = ex._run_step(len(self.results), step, self)  # noqa: SLF001
+        self.prev = step
+        self.stopped = stop
+        return not stop
+
+    def close(self) -> None:
+        # Never leave keys held while waiting for another model response.
+        self.executor.input.release_all()
+        if self._started:
+            self.executor._input_active(False)  # noqa: SLF001
 
 
 # =============================================================================
@@ -878,6 +1010,9 @@ class SkyfallAgent:
         self.client = anthropic.Anthropic(http_client=_build_http_client(), max_retries=2)
         self.executor = ActionExecutor(cfg, perception, ui)
         self._stream_lock = threading.Lock()
+        self._live: dict[str, LiveBatch] = {}          # execute_actions calls running while they stream
+        self._live_obs: Observation | None = None
+        self._live_halted = False
         self._current_stream: Any = None
         self._conversation: _Conversation | None = None
         self._recent: list[str] = []
@@ -973,6 +1108,30 @@ class SkyfallAgent:
             params["container"] = container_id
         return params
 
+    def _act_live(self, live: LiveBatch, fragment: str) -> None:
+        """Run each action the moment Claude has finished writing it."""
+        for raw in live.parser.feed(fragment):
+            if live.error or live.run.stopped:
+                return
+            try:
+                step = ActionStep.model_validate(raw)
+            except ValidationError as exc:
+                live.error = "; ".join(e["msg"] for e in exc.errors()[:3])
+                return
+            if not live.steps:
+                self.ui.plan([])
+                self.ui.state("acting", {"stop_condition": ""})
+            live.steps.append(step)
+            self.ui.plan_add(step_label(step, live.run.obs))
+            live.run.step(step)
+            if any(r.log_record.get("denied") for r in live.run.results):
+                self._live_halted = True          # denied: nothing else in this reply may run
+
+    def _close_live(self) -> None:
+        for live in self._live.values():
+            live.run.close()
+        self._live.clear()
+
     def _call(self, model: str, messages: list[dict[str, Any]], metrics: TurnMetrics,
               container_id: str | None = None) -> Any:
         try:
@@ -994,18 +1153,29 @@ class SkyfallAgent:
             with self._stream_lock:
                 self._current_stream = stream
             try:
+                live_by_index: dict[int, LiveBatch] = {}
+                self._live_halted = False
                 for event in stream:
                     if osc.ABORT_EVENT.is_set():
                         raise osc.AbortedError("Stopped by kill switch")
                     etype = getattr(event, "type", "")
-                    if etype == "content_block_start" and first_visible is None:
-                        btype = getattr(event.content_block, "type", "")
-                        if btype in ("text", "tool_use"):
+                    if etype == "content_block_start":
+                        block = event.content_block
+                        btype = getattr(block, "type", "")
+                        if first_visible is None and btype in ("text", "tool_use"):
                             first_visible = sw.ms
+                        if (btype == "tool_use" and getattr(block, "name", "") == "execute_actions"
+                                and self._live_obs is not None and self.cfg.STREAM_ACTIONS
+                                and hasattr(self.executor, "start_batch") and not self._live_halted):
+                            live = LiveBatch(self.executor.start_batch(self._live_obs))
+                            live_by_index[event.index] = self._live[block.id] = live
                     elif etype == "content_block_delta":
                         delta = event.delta
-                        if getattr(delta, "type", "") == "text_delta" and delta.text:
+                        dtype = getattr(delta, "type", "")
+                        if dtype == "text_delta" and delta.text:
                             self.ui.stream_text(delta.text)
+                        elif dtype == "input_json_delta" and event.index in live_by_index:
+                            self._act_live(live_by_index[event.index], getattr(delta, "partial_json", "") or "")
                 final = stream.get_final_message()
             finally:
                 with self._stream_lock:
@@ -1101,7 +1271,11 @@ class SkyfallAgent:
                 m.model, m.route_reason = model, reason
                 self.ui.state("thinking", {"model": model, "reason": reason, "turn": m.turn,
                                            "command": command if turn == 0 else ""})
-                final = self._call(model, messages, m, conv.container_id)
+                self._live_obs = obs
+                try:
+                    final = self._call(model, messages, m, conv.container_id)
+                finally:
+                    self._live_obs = None
                 osc.InputController.check_abort()
                 messages.append({"role": "assistant", "content": final.content})
                 conv.turn_counter += 1
@@ -1150,18 +1324,40 @@ class SkyfallAgent:
                         tool_results.append(tool_result(
                             block.id, "Output was cut off (max_tokens). Send a shorter batch.", is_error=True))
                         continue
+                    live = self._live.pop(block.id, None)
                     try:
                         batch = ActionBatch.model_validate(block.input)
                     except ValidationError as exc:
                         errs = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()[:5])
+                        done_live = live.run.results if live is not None else []
+                        if live is not None:
+                            live.run.close()
+                        note = (f"{len(done_live)} action(s) already ran: " + json.dumps(
+                            [{"i": r.index, "type": r.type, "ok": r.ok, "detail": r.detail} for r in done_live])
+                            if done_live else "nothing executed")
                         tool_results.append(tool_result(
-                            block.id, f"Invalid action batch, nothing executed. {errs}", is_error=True))
+                            block.id, f"Invalid action batch, {note}. {errs}", is_error=True))
                         m.action_ok = False
                         continue
                     batch_for_routing = batch
-                    self.ui.plan([step_label(s, obs) for s in batch.actions])
-                    self.ui.state("acting", {"stop_condition": batch.stop_condition})
-                    results = self.executor.run(batch, obs)
+                    if live is None:
+                        self.ui.plan([step_label(s, obs) for s in batch.actions])
+                        self.ui.state("acting", {"stop_condition": batch.stop_condition})
+                        results = self.executor.run(batch, obs)
+                    else:
+                        # Most steps already ran while Claude was writing; finish any the stream left.
+                        run = live.run
+                        try:
+                            if not live.error:
+                                for step in batch.actions[len(live.steps):]:
+                                    self.ui.plan_add(step_label(step, obs))
+                                    live.steps.append(step)
+                                    if not run.step(step):
+                                        break
+                        finally:
+                            run.close()
+                        results = run.results
+                        m.streamed = True
                     t_exec_end = now_ms()
                     m.actions.extend(r.log_record for r in results)
                     m.action_ok = m.action_ok and all(r.ok for r in results)
@@ -1238,6 +1434,7 @@ class SkyfallAgent:
             log.exception("task %s crashed", task_id)
             status, message = "error", f"{type(exc).__name__}: {exc}"
         finally:
+            self._close_live()
             self.perception.grabber.release_active()
 
         wall = now_ms() - t_start

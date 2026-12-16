@@ -83,6 +83,8 @@ class SkyfallConfig:
     # Questions are answered directly (Claude's knowledge, or a web search for current things like the
     # weather) instead of driving the browser. A search costs about 1 cent; at most two per question.
     WEB_ANSWERS: bool = True
+    # Run each action the moment Claude has written it, instead of waiting for the whole batch.
+    STREAM_ACTIONS: bool = True
     # Optional, for weather and "near me": "City, Region, CC" (CC = two-letter country code).
     USER_LOCATION: str = ""
     # Everyday commands (open/switch apps, close windows, media, volume, web search) done on the PC

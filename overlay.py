@@ -751,6 +751,14 @@ class OverlayWindow(QWidget):
         self._relayout()
         self.update()
 
+    def add_step(self, label: str) -> None:
+        """One more step, written by Claude while earlier ones are already running."""
+        self.steps.append(StepView(label))
+        if self.state not in ("acting", "observing"):
+            self.state = "acting"
+        self._relayout()
+        self.update()
+
     def set_step(self, index: int, status: str) -> None:
         if 0 <= index < len(self.steps):
             self.steps[index].status = status
@@ -1488,6 +1496,7 @@ class OverlayController(QObject):
     _sig_state = Signal(str, dict)
     _sig_text = Signal(str)
     _sig_plan = Signal(list)
+    _sig_plan_add = Signal(str)
     _sig_step = Signal(int, str)
     _sig_level = Signal(float)
     _sig_caption = Signal(str)
@@ -1516,6 +1525,7 @@ class OverlayController(QObject):
         self._sig_state.connect(self.window.set_state)
         self._sig_text.connect(self.window.append_text)
         self._sig_plan.connect(self.window.set_plan)
+        self._sig_plan_add.connect(self.window.add_step)
         self._sig_step.connect(self.window.set_step)
         self._sig_level.connect(self.window.push_level)
         self._sig_caption.connect(self.window.set_caption)
@@ -1603,6 +1613,9 @@ class OverlayController(QObject):
 
     def plan(self, labels: list[str]) -> None:
         self._sig_plan.emit(list(labels))
+
+    def plan_add(self, label: str) -> None:
+        self._sig_plan_add.emit(label)
 
     def step(self, index: int, status: str) -> None:
         self._sig_step.emit(index, status)
