@@ -175,9 +175,20 @@ class SkyfallConfig:
     OVERLAY_AUTOHIDE_SEC: float = 4.0
     # The capsule's look: refined | glow (rainbow ring) | edge (screen-edge glow) | island (top) | swarm
     OVERLAY_STYLE: str = "refined"
-    # "split": your words and Skyfall's replies as subtitles at the top of the screen, the current step
-    # in a label at the mouse pointer (the capsule keeps a short status). "capsule": all in the capsule.
+    # "split": your words and Skyfall's replies in a bar at the top of the screen, and marks pinned to the
+    # things Skyfall acts on or points at (the capsule keeps a short status). "capsule": all in the capsule.
     TEXT_SURFACES: str = "split"
+    # On-screen marks: "smart" (highlights where Skyfall acts, notes only when they add something, and
+    # pointing when you ask "show me / where is"), "asked" (only when you ask), "off".
+    MARKS_MODE: str = "smart"
+    # Before clicking Send / Post / Reply / Submit: a countdown card by the button; Esc or the mouse cancels.
+    REVIEW_SENDS_S: float = 3.0           # 0 = off
+    # How Skyfall paces its actions: "fast", "balanced" (default) or "deliberate" (slower, easy to follow).
+    ACTION_SPEED: str = "balanced"
+    TEXT_SCALE: float = 1.0               # size of the top bar and mark text ("make the text bigger")
+    # Start acting at a pause while you're still talking (needs live captions). Costs extra requests when you
+    # change your mind mid-sentence, and can start the wrong thing, so it is off unless you turn it on.
+    EARLY_START: bool = False
     OVERLAY_IDLE_HANDLE: bool = True      # slim resting handle at the screen edge while idle
 
     # -------------------------------------------------------------- logging
@@ -234,6 +245,11 @@ class SkyfallConfig:
         need(self.OVERLAY_STYLE in ("refined", "glow", "edge", "island", "swarm", "orb"),
              "OVERLAY_STYLE must be refined, glow, edge, island, swarm or orb")
         need(self.TEXT_SURFACES in ("split", "capsule"), "TEXT_SURFACES must be split or capsule")
+        need(self.MARKS_MODE in ("smart", "asked", "off"), "MARKS_MODE must be smart, asked or off")
+        need(0 <= self.REVIEW_SENDS_S <= 10, "REVIEW_SENDS_S must be 0..10")
+        need(self.ACTION_SPEED in ("fast", "balanced", "deliberate"),
+             "ACTION_SPEED must be fast, balanced or deliberate")
+        need(0.75 <= self.TEXT_SCALE <= 2.0, "TEXT_SCALE must be 0.75..2.0")
         need(self.OVERLAY_POSITION in ("top_center", "bottom_center", "bottom_right"),
              "OVERLAY_POSITION must be top_center, bottom_center or bottom_right")
         need(self.HOTKEY_KILL.lower() in ("esc+esc", "escape+escape"), "HOTKEY_KILL only supports 'esc+esc'")

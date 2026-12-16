@@ -38,6 +38,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 import os_control as osc
 from config import SkyfallConfig
+from marks_api import Anchor, MarkInfo
 from perception import Observation, Perception
 from telemetry import SessionLogger, Stopwatch, TurnMetrics, now_ms, print_event, print_task_summary, print_turn
 
@@ -378,6 +379,13 @@ class AgentUI(Protocol):
     def input_active(self, on: bool) -> None: ...
     def plan_add(self, label: str) -> None: ...
     def clicked(self, x: int, y: int) -> None: ...
+    # ---- on-screen marks (marks.py draws them; marks_api.Anchor says where)
+    def highlight(self, anchor: Anchor) -> None: ...              # Skyfall is acting here (brief)
+    def note(self, anchor: Anchor, text: str, ttl_s: float) -> None: ...   # a few words at the element
+    def point(self, anchor: Anchor, text: str, number: int | None) -> str: ...   # persistent; returns id
+    def clear_marks(self) -> None: ...
+    def review(self, anchor: Anchor, title: str, seconds: float) -> bool: ...   # countdown; False = cancelled
+    def marks_shown(self) -> list[MarkInfo]: ...
 
 
 class NullUI:
@@ -404,6 +412,24 @@ class NullUI:
 
     def clicked(self, x: int, y: int) -> None:
         return None
+
+    def highlight(self, anchor: Anchor) -> None:
+        return None
+
+    def note(self, anchor: Anchor, text: str, ttl_s: float) -> None:
+        return None
+
+    def point(self, anchor: Anchor, text: str, number: int | None) -> str:
+        return ""
+
+    def clear_marks(self) -> None:
+        return None
+
+    def review(self, anchor: Anchor, title: str, seconds: float) -> bool:
+        return True                     # no overlay: nothing to wait on
+
+    def marks_shown(self) -> list[MarkInfo]:
+        return []
 
 
 # =============================================================================
