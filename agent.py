@@ -116,10 +116,13 @@ class ActionStep(BaseModel):
         return self
 
 
+MAX_BATCH_ACTIONS = 16
+
+
 class ActionBatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    actions: list[ActionStep] = Field(min_length=1, max_length=16)
+    actions: list[ActionStep] = Field(min_length=1, max_length=MAX_BATCH_ACTIONS)
     stop_condition: str = Field(max_length=300)
     expect_change: bool = True
     escalate_to_sonnet: bool = False
@@ -850,6 +853,48 @@ PAUSED_TOOL_RESULT = ("Not finished: the user moved the mouse, so Skyfall paused
 RESUMABLE = ("needs_user", "limit", "paused")   # a follow-up within 5 minutes continues these
 
 
+def ran_summary(results: list[StepResult]) -> str:
+    """What a batch already did, for the model: "2 action(s) already ran: [...]"."""
+    return f"{len(results)} action(s) already ran: " + json.dumps(
+        [{"i": r.index, "type": r.type, "ok": r.ok, "detail": r.detail} for r in results], ensure_ascii=False)
+
+
+def _btype(block: Any) -> str:
+    return str(block.get("type", "") if isinstance(block, dict) else getattr(block, "type", ""))
+
+
+def _battr(block: Any, name: str) -> Any:
+    return block.get(name) if isinstance(block, dict) else getattr(block, name, None)
+
+
+def split_at_fallback(content: list[Any]) -> tuple[list[Any], int]:
+    """A reply where a server-side fallback took over mid-output: -> (what to echo back, boundary index).
+
+    Before the last ``fallback`` block, the declined model's thinking, redacted thinking, tool_use,
+    unpaired server_tool_use and any other model-internal block are left out; its text blocks, paired
+    server-tool blocks, the fallback block itself (kept exactly where it was) and everything after it
+    are echoed. Boundary -1 means there was no fallback block: the content is echoed unchanged.
+    """
+    boundary = -1
+    for i, block in enumerate(content):
+        if _btype(block) == "fallback":
+            boundary = i
+    if boundary < 0:
+        return list(content), -1
+    before = content[:boundary]
+    server_uses = {_battr(b, "id") for b in before if _btype(b) == "server_tool_use"}
+    answered = {_battr(b, "tool_use_id") for b in before
+                if _btype(b).endswith("_tool_result") and _battr(b, "tool_use_id") in server_uses}
+    kept = []
+    for block in before:
+        kind = _btype(block)
+        paired = ((kind == "server_tool_use" and _battr(block, "id") in answered)
+                  or (kind.endswith("_tool_result") and _battr(block, "tool_use_id") in answered))
+        if kind in ("text", "fallback") or paired:
+            kept.append(block)
+    return kept + list(content[boundary:]), boundary
+
+
 def close_open_tool_calls(messages: list[dict[str, Any]], note: str) -> None:
     """A task that stopped mid-batch leaves tool calls without results, which the API rejects on the next
     request: answer each one, so the conversation can be continued."""
@@ -1132,6 +1177,7 @@ class SkyfallAgent:
         self._live: dict[str, LiveBatch] = {}          # execute_actions calls running while they stream
         self._live_obs: Observation | None = None
         self._live_halted = False
+        self._declined: list[LiveBatch] = []           # streamed batches of a reply a fallback model replaced
         self._current_stream: Any = None
         self._conversation: _Conversation | None = None
         self._recent: list[str] = []
@@ -1285,6 +1331,9 @@ class SkyfallAgent:
             except ValidationError as exc:
                 live.error = "; ".join(e["msg"] for e in exc.errors()[:3])
                 return
+            if len(live.steps) >= MAX_BATCH_ACTIONS:
+                live.error = f"more than {MAX_BATCH_ACTIONS} actions in one batch"
+                return
             if not live.steps:
                 self.ui.plan([])
                 self.ui.state("acting", {"stop_condition": ""})
@@ -1298,6 +1347,49 @@ class SkyfallAgent:
         for live in self._live.values():
             live.run.close()
         self._live.clear()
+        for live in self._declined:
+            live.run.close()
+        self._declined.clear()
+
+    def _batch_not_run(self, block: Any, stop_reason: str | None, declined_ran: list[StepResult],
+                       m: TurnMetrics) -> dict[str, Any] | None:
+        """The error result for an execute_actions call that must not run (or finish), else None."""
+        if stop_reason == "max_tokens":
+            ran = self._retire_live(block.id)
+            m.actions.extend(r.log_record for r in ran)
+            m.action_ok = False
+            note = f" {ran_summary(ran)}. Don't repeat them." if ran else " Nothing was executed."
+            return tool_result(block.id, f"Output was cut off (max_tokens).{note} Send a shorter batch.",
+                               is_error=True)
+        if declined_ran:
+            # A declined attempt already acted, and this plan was made without knowing that.
+            self._retire_live(block.id)
+            m.action_ok = False
+            return tool_result(block.id, "Not run: before you took over, a declined reply already acted. "
+                               f"{ran_summary(declined_ran)}. Look at the new screenshot and plan from there.",
+                               is_error=True)
+        return None
+
+    def _retire_live(self, block_id: str) -> list[StepResult]:
+        """A streamed batch the loop won't finish: close it, and return what it already did."""
+        live = self._live.pop(block_id, None)
+        if live is None:
+            return []
+        live.run.close()
+        return list(live.run.results)
+
+    def _decline_live(self, live_by_index: dict[int, LiveBatch]) -> None:
+        """A server-side fallback took over: nothing more from the declined reply may run."""
+        for live in live_by_index.values():
+            live.run.stopped = True
+            for key, value in list(self._live.items()):
+                if value is live:
+                    del self._live[key]
+            self._declined.append(live)
+        live_by_index.clear()
+        if any(live.run.results for live in self._declined):
+            # The fallback model planned without knowing these ran: don't act on that plan blindly.
+            self._live_halted = True
 
     def _call(self, model: str, messages: list[dict[str, Any]], metrics: TurnMetrics,
               container_id: str | None = None) -> Any:
@@ -1322,6 +1414,7 @@ class SkyfallAgent:
             try:
                 live_by_index: dict[int, LiveBatch] = {}
                 self._live_halted = False
+                self._close_live()                     # nothing from an earlier reply carries over
                 for event in stream:
                     osc.InputController.check_abort()      # kill switch, or the user moved the mouse
                     etype = getattr(event, "type", "")
@@ -1330,6 +1423,8 @@ class SkyfallAgent:
                         btype = getattr(block, "type", "")
                         if first_visible is None and btype in ("text", "tool_use"):
                             first_visible = sw.ms
+                        if btype == "fallback":
+                            self._decline_live(live_by_index)
                         if (btype == "tool_use" and getattr(block, "name", "") == "execute_actions"
                                 and self._live_obs is not None and self.cfg.STREAM_ACTIONS
                                 and hasattr(self.executor, "start_batch") and not self._live_halted):
@@ -1415,7 +1510,7 @@ class SkyfallAgent:
 
     def _note_live_progress(self, conv: _Conversation | None) -> None:
         """Paused while Claude was still writing: its reply is lost, so tell it what already ran."""
-        done = [step_label(step, live.run.obs) for live in self._live.values()
+        done = [step_label(step, live.run.obs) for live in [*self._declined, *self._live.values()]
                 for step, r in zip(live.steps, live.run.results, strict=False) if r.ok]
         if conv is None or not done or not conv.messages or conv.messages[-1]["role"] != "user":
             return
@@ -1489,7 +1584,9 @@ class SkyfallAgent:
                 finally:
                     self._live_obs = None
                 osc.InputController.check_abort()
-                messages.append({"role": "assistant", "content": final.content})
+                echo, boundary = split_at_fallback(list(final.content))
+                messages.append({"role": "assistant", "content": echo})
+                declined_ran = [r for live in self._declined for r in live.run.results]
                 conv.turn_counter += 1
                 turn += 1
                 container = getattr(final, "container", None)
@@ -1497,6 +1594,7 @@ class SkyfallAgent:
                     conv.container_id = container.id
                 if final.stop_reason == "pause_turn":
                     # A web search still running server-side: send the paused turn back as-is to resume it.
+                    self._close_live()
                     self._finish_row(m, rows)
                     continue
 
@@ -1504,7 +1602,9 @@ class SkyfallAgent:
                     status, message = "refusal", "Claude declined this request."
                     self._finish_row(m, rows)
                     break
-                tool_uses = [b for b in final.content if getattr(b, "type", "") == "tool_use"]
+                # Only the reply that was actually served counts: tool calls of a declined attempt
+                # (before a fallback block) are not echoed and get no result.
+                tool_uses = [b for b in final.content[boundary + 1:] if getattr(b, "type", "") == "tool_use"]
                 if not tool_uses:
                     text = " ".join(getattr(b, "text", "") for b in final.content
                                     if getattr(b, "type", "") == "text").strip()
@@ -1532,9 +1632,9 @@ class SkyfallAgent:
                     if block.name != "execute_actions":
                         tool_results.append(tool_result(block.id, f"Unknown tool {block.name}", is_error=True))
                         continue
-                    if final.stop_reason == "max_tokens":
-                        tool_results.append(tool_result(
-                            block.id, "Output was cut off (max_tokens). Send a shorter batch.", is_error=True))
+                    not_run = self._batch_not_run(block, final.stop_reason, declined_ran, m)
+                    if not_run is not None:
+                        tool_results.append(not_run)
                         continue
                     live = self._live.pop(block.id, None)
                     try:
@@ -1544,9 +1644,7 @@ class SkyfallAgent:
                         done_live = live.run.results if live is not None else []
                         if live is not None:
                             live.run.close()
-                        note = (f"{len(done_live)} action(s) already ran: " + json.dumps(
-                            [{"i": r.index, "type": r.type, "ok": r.ok, "detail": r.detail} for r in done_live])
-                            if done_live else "nothing executed")
+                        note = ran_summary(done_live) if done_live else "nothing executed"
                         tool_results.append(tool_result(
                             block.id, f"Invalid action batch, {note}. {errs}", is_error=True))
                         m.action_ok = False
@@ -1584,6 +1682,8 @@ class SkyfallAgent:
                         block.id, json.dumps({"results": summary, "not_run": skipped}, ensure_ascii=False),
                         is_error=not all(r.ok for r in results)))
                 m.exec_ms = exec_sw.ms
+                m.actions.extend(r.log_record for r in declined_ran)    # a declined attempt's actions, if any
+                self._close_live()           # anything streamed that the loop did not finish or report
 
                 if self.cfg.DEBUG_SAVE_FRAMES and markers:
                     self.session.save_annotated_frame(task_id, m.turn, obs.image, markers)
