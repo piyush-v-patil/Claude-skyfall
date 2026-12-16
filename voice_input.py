@@ -23,6 +23,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any
 
 import numpy as np
 
@@ -317,6 +318,8 @@ HF_CONFIRM_S = 0.6           # how much just-heard audio the voice detector chec
 BARGE_PREROLL_S = 1.0        # pre-roll for a turn that talked over Skyfall (echo cancellation on)
 SHORT_PREROLL_S = 0.3        # the pre-roll right after Skyfall has spoken (what it always was before)
 SPEAKER_TAIL_S = 0.15        # sound still leaving the speakers after the last write
+EARLY_PAUSE_MS = 350         # early start: a pause this long, with the words so far reading as complete
+EARLY_MIN_WORDS = 2
 PARAKEET_MAX_S = 20.0                          # the ONNX export handles ~20-30 s per call
 
 
@@ -583,6 +586,10 @@ class VoiceCommandListener:
         self._quiet = False
         self._reject_pending = False
         self._hf_events: queue.SimpleQueue[tuple[str, bool]] = queue.SimpleQueue()
+        # Early start (off by default): send the command at a pause while you're still talking. It reads
+        # the live captions, so it needs them. _early_text: what was sent this turn (normalised).
+        self.early_start = bool(cfg.EARLY_START) and self._on_caption is not None
+        self._early_text = ""
         self._hf_thread: threading.Thread | None = None
         self.recorder.on_block = self._on_block
 
@@ -801,6 +808,7 @@ class VoiceCommandListener:
                 return
             self._pressed_at = time.perf_counter()
             self._auto, self._quiet = auto, quiet
+            self._early_text = ""
             if self.transcriber.offloaded:
                 self._pool.submit(self.transcriber.restore_gpu)
             if not auto and self._should_duck():
@@ -919,6 +927,7 @@ class VoiceCommandListener:
             # Keep the CPU free most of the time: wait at least as long as the pass took.
             pause = max(CAPTION_EVERY_S, CAPTION_DUTY * (time.perf_counter() - t0))
             text = f"{committed} {live}".strip()
+            woke = False
             if self._auto:
                 # Hands-free: wait longer before ending the turn if the words so far stop mid-phrase.
                 self.detector.mid_phrase = ends_mid_phrase(text)
@@ -938,6 +947,46 @@ class VoiceCommandListener:
             if text and text != shown and self._phase == "recording" and gen == self._caption_gen:
                 shown = text
                 self._on_caption(text)
+            if self.early_start and not self._early_text and not self._quiet and text:
+                self._maybe_start_early(text, audio, woke, gen)
+
+    def _maybe_start_early(self, text: str, audio: np.ndarray, woke: bool, gen: int) -> None:
+        """Early start: you paused, and what you've said so far reads like a whole command ("open
+        Spotify", not "open Spotify and"): send it now instead of waiting for the end of your turn.
+        Anything you add after this goes in as a follow-up that adjusts it (see _finish)."""
+        words = text.split()
+        if (len(words) < EARLY_MIN_WORDS or ends_mid_phrase(text) or is_hallucination(text)
+                or still_speaking(audio, self.cfg.AUDIO_SAMPLE_RATE, tail_ms=EARLY_PAUSE_MS)):
+            return
+        reason = ""
+        if self._auto:
+            # Only for a turn that is plainly for Skyfall, never Skyfall hearing itself.
+            if self.addressee.is_echo(text):
+                return
+            if woke:
+                reason = "wake"
+            elif self.addressee.session_open:
+                reason = "session"
+            elif self.echo_ready() and self.addressee.window_open:
+                reason = "window"
+            else:
+                return
+        with self._state_lock:
+            if self._phase != "recording" or gen != self._caption_gen or self._early_text or self._quiet:
+                return
+            self._early_text = _normalise(text)
+            spec = self._spec_future
+            if spec is None:
+                spec = Future()
+                spec.set_result(None)
+            auto = self._auto
+        meta: dict[str, Any] = {"early": True, "hands_free": auto, "stt_device": self.transcriber.device,
+                                "speech_ms": (time.perf_counter() - self._pressed_at) * 1000}
+        if auto:
+            meta["addressed"] = reason
+            self.addressee.heard()
+        log.info("early start at a pause (%d words)", len(words))
+        self._on_command(text, spec, meta)
 
     def on_release(self, postroll: bool = True) -> None:
         with self._state_lock:
@@ -955,7 +1004,7 @@ class VoiceCommandListener:
                 return
             self._phase = "postroll"
             self._pending = threading.Event()
-            if not self._quiet:
+            if not self._quiet and not self._early_text:      # an early-started task owns the overlay now
                 self._on_state("transcribing", {})
             self._pool.submit(self._finish, spec, held_ms, self._pending, postroll)
 
@@ -972,6 +1021,7 @@ class VoiceCommandListener:
             if dropped:
                 log.warning("microphone: Windows dropped %d audio block(s) during this command", dropped)
             auto, quiet = self._auto, self._quiet
+            early, self._early_text = self._early_text, ""
             self._auto = self._quiet = False
             if self.recorder.truncated or held_ms > self.cfg.AUDIO_MAX_SECONDS * 1000:
                 self._phase = "idle"
@@ -997,6 +1047,8 @@ class VoiceCommandListener:
                 return
             self._phase = "idle"
             self._pending = None
+            if early and (not text or _normalise(text) == early):
+                return                          # nothing more than what already went at the pause
             if not text or not any(ch.isalnum() for ch in text):
                 if not auto:
                     self._on_state("idle", {"message": "Didn't catch that"})
@@ -1018,4 +1070,8 @@ class VoiceCommandListener:
                     "hands_free": auto}
             if auto:
                 meta["addressed"] = self.addressee.reason       # wake | session | window
+            if early:
+                if _normalise(text) == early:
+                    return                      # the wake word stripped, it's what was already sent
+                meta["early_followup"] = True   # you kept talking: the whole sentence adjusts the task
             self._on_command(text, spec, meta)

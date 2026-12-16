@@ -119,6 +119,56 @@ _rule(r"^(?:open|launch|start|run|fire up) (?:up )?(?:the |my |a )?(.+?)(?: app|
     lambda m: Plan("open", target=m.group(1)))
 
 
+# ---------------------------------------------------- the overlay's own controls
+# Spoken or typed controls for Skyfall's on-screen text: always handled here, never sent to Claude.
+# Only "clear / hide / erase / get rid of": "close notes" or "delete the notes" may mean an app or files.
+_MARK_WORDS = r"(?:marks?|notes?|annotations?|drawings?|circles?|highlights?|arrows?|pointers?)"
+_CLEAR_MARKS = re.compile(
+    rf"^(?:clear|hide|erase|get rid of)(?: all)?(?: of)? (?:the |your |those |these |my )?"
+    rf"(?:{_MARK_WORDS}|screen)(?: (?:on|off|from) (?:the )?screen)?$")
+_TEXT = r"(?:text|writing|words|font|letters|subtitles|captions)"
+_BIGGER = re.compile(
+    rf"^(?:make (?:the |your |all the )?{_TEXT} (?:a bit |a little |much )?(?:bigger|larger)|"
+    rf"(?:bigger|larger) {_TEXT}|increase (?:the )?{_TEXT}(?: size)?|zoom in (?:the )?{_TEXT})$")
+_SMALLER = re.compile(
+    rf"^(?:make (?:the |your |all the )?{_TEXT} (?:a bit |a little |much )?smaller|"
+    rf"smaller {_TEXT}|decrease (?:the )?{_TEXT}(?: size)?|zoom out (?:the )?{_TEXT})$")
+_RESET_TEXT = re.compile(rf"^(?:reset|restore) (?:the |your )?{_TEXT}(?: size)?(?: to normal)?$|"
+                         rf"^(?:normal|default) {_TEXT}(?: size)?$")
+TEXT_SCALES = (0.75, 0.9, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0)
+# "next" while Skyfall is guiding you: keep the marks it drew until it has looked again.
+_GUIDE_NEXT = re.compile(r"^(?:ok(?:ay)? |done |alright )?(?:next(?: step| one)?|what'?s next|what now|"
+                         r"and then|then what|what do i do(?: next| now)?|now what|go on|keep going|continue)$")
+
+
+def ui_command(text: str) -> tuple[str, int] | None:
+    """("clear_marks", 0) or ("text_size", +1 / -1 / 0), for the overlay's own controls; else None."""
+    t = normalise(text)
+    if _CLEAR_MARKS.match(t):
+        return "clear_marks", 0
+    if _BIGGER.match(t):
+        return "text_size", 1
+    if _SMALLER.match(t):
+        return "text_size", -1
+    if _RESET_TEXT.match(t):
+        return "text_size", 0
+    return None
+
+
+def next_text_scale(current: float, step: int) -> float:
+    """The next text size up (+1), down (-1), or back to normal (0), within 0.75..2.0."""
+    if step == 0:
+        return 1.0
+    if step > 0:
+        return next((s for s in TEXT_SCALES if s > current + 1e-6), TEXT_SCALES[-1])
+    return next((s for s in reversed(TEXT_SCALES) if s < current - 1e-6), TEXT_SCALES[0])
+
+
+def is_guide_followup(text: str) -> bool:
+    """"next", "what's next": you're following Skyfall's marks, so they stay until it looks again."""
+    return bool(_GUIDE_NEXT.match(normalise(text)))
+
+
 def parse(text: str) -> Plan | None:
     """The command, if it is one of the instant kinds; None means: ask Claude."""
     t = normalise(text)
