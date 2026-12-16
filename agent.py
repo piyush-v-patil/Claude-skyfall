@@ -865,7 +865,7 @@ class BatchRun:
 PAUSED_MESSAGE = "Paused because you moved the mouse. Say \u201ccontinue\u201d to pick up where I left off."
 PAUSED_TOOL_RESULT = ("Not finished: the user moved the mouse, so Skyfall paused here and the rest of this "
                       "batch did not run. Look at the screen again before acting.")
-RESUMABLE = ("needs_user", "limit", "paused")   # a follow-up within 5 minutes continues these
+RESUMABLE = ("needs_user", "limit", "paused", "interrupted")   # a follow-up within 5 minutes continues these
 
 
 def ran_summary(results: list[StepResult]) -> str:
@@ -910,7 +910,8 @@ def split_at_fallback(content: list[Any]) -> tuple[list[Any], int]:
     return kept + list(content[boundary:]), boundary
 
 
-def close_open_tool_calls(messages: list[dict[str, Any]], note: str) -> None:
+def close_open_tool_calls(messages: list[dict[str, Any]],
+                          note: str = "Not run: the task was stopped before this ran.") -> None:
     """A task that stopped mid-batch leaves tool calls without results, which the API rejects on the next
     request: answer each one, so the conversation can be continued."""
     if not messages or messages[-1].get("role") != "assistant":
@@ -1193,6 +1194,7 @@ class SkyfallAgent:
         self._live_obs: Observation | None = None
         self._live_halted = False
         self._declined: list[LiveBatch] = []           # streamed batches of a reply a fallback model replaced
+        self._abort_reason = "stop"
         self._current_stream: Any = None
         self._conversation: _Conversation | None = None
         self._recent: list[str] = []
@@ -1282,7 +1284,10 @@ class SkyfallAgent:
             except Exception as exc:  # noqa: BLE001
                 log.info("cache pre-warm skipped for %s: %s", model, exc)
 
-    def abort(self) -> None:
+    def abort(self, reason: str = "stop") -> None:
+        """Stop the running task. reason "interrupt": the user said something new (hands-free), so the
+        task ends as "interrupted" and the next command carries on in the same conversation."""
+        self._abort_reason = reason
         osc.ABORT_EVENT.set()
         self._close_stream()
 
@@ -1482,15 +1487,18 @@ class SkyfallAgent:
         if resume:
             assert prev is not None
             turn = prev.turn_counter
-            follow_up = [
-                {"type": "text", "text": f"{label.replace('User command', 'User follow-up')}: {command}"},
-                *observation_blocks(obs, turn, memo=prev.memo),
-            ]
+            follow = label.replace("User command", "User follow-up")
+            if prev.ended_status == "interrupted":
+                follow = follow.replace("User follow-up", "User follow-up (said while you were still working on "
+                                                          "the last command: it adjusts or replaces it)")
+            blocks: list[Any] = [{"type": "text", "text": f"{follow}: {command}"},
+                                 *observation_blocks(obs, turn, memo=prev.memo)]
+            close_open_tool_calls(prev.messages)
             last = prev.messages[-1] if prev.messages else None
             if last is not None and last["role"] == "user" and isinstance(last["content"], list):
-                last["content"].extend(follow_up)      # the turn closed on a user message: keep one
+                last["content"].extend(blocks)          # the turn closed on a user message: keep one
             else:
-                prev.messages.append({"role": "user", "content": follow_up})
+                prev.messages.append({"role": "user", "content": blocks})
             prev.command = f"{prev.command} → {command}"
             prev.ended_status = ""
             return prev
@@ -1523,16 +1531,16 @@ class SkyfallAgent:
         self.executor.cursor_watch = watch
         return watch
 
-    def _note_live_progress(self, conv: _Conversation | None) -> None:
-        """Paused while Claude was still writing: its reply is lost, so tell it what already ran."""
+    def _note_live_progress(self, conv: _Conversation | None, why: str = "the user moved the mouse") -> None:
+        """Stopped while Claude was still writing: its reply is lost, so tell it what already ran."""
         done = [step_label(step, live.run.obs) for live in [*self._declined, *self._live.values()]
                 for step, r in zip(live.steps, live.run.results, strict=False) if r.ok]
         if conv is None or not done or not conv.messages or conv.messages[-1]["role"] != "user":
             return
         content = conv.messages[-1]["content"]
         if isinstance(content, list):
-            content.append({"type": "text", "text": "Skyfall paused because the user moved the mouse. "
-                                                    "Already done before the pause: " + "; ".join(done) + "."})
+            content.append({"type": "text", "text": f"Skyfall stopped because {why}. "
+                                                    "Already done before that: " + "; ".join(done) + "."})
 
     @staticmethod
     def _end_conversation(conv: _Conversation, status: str) -> None:
@@ -1552,6 +1560,34 @@ class SkyfallAgent:
         """Remember a command finished elsewhere (an instant command), as context for the next ones."""
         self._recent.append(f"{command} ({status})")
         self._recent = self._recent[-10:]
+
+    def _ended_by(self, exc: BaseException, task_id: str, conv: _Conversation | None) -> tuple[str, str]:
+        """(status, message) for a task that ended with ``exc``."""
+        interrupted = osc.ABORT_EVENT.is_set() and self._abort_reason == "interrupt"
+        if isinstance(exc, osc.TookOverError) or (osc.TAKEOVER_EVENT.is_set() and not osc.ABORT_EVENT.is_set()):
+            # Also a stream closed because you moved the mouse, raising on its way out.
+            self._note_live_progress(conv)
+            return "paused", PAUSED_MESSAGE
+        if isinstance(exc, (osc.AbortedError, anthropic.APIConnectionError)) and interrupted:
+            self._note_live_progress(conv, "the user said something new")
+            return "interrupted", "Interrupted."
+        if isinstance(exc, osc.AbortedError) or (isinstance(exc, anthropic.APIConnectionError)
+                                                 and osc.ABORT_EVENT.is_set()):
+            return "stopped", "Stopped."
+        if isinstance(exc, anthropic.AuthenticationError):
+            return "error", "Not signed in: run install.bat -SignIn (or `ant auth login`)."
+        if isinstance(exc, anthropic.RateLimitError):
+            return "error", "Rate limited by the API - try again in a moment."
+        if isinstance(exc, anthropic.BadRequestError):
+            log.error("bad request: %s", exc)
+            self._conversation = None  # don't resume a conversation the API rejects
+            return "error", f"API rejected the request: {exc.message}"
+        if isinstance(exc, anthropic.APIStatusError):
+            return "error", f"API error {exc.status_code}: {exc.message}"
+        if isinstance(exc, anthropic.APIConnectionError):
+            return "error", "Network error talking to the Claude API."
+        log.error("task %s crashed", task_id, exc_info=exc)
+        return "error", f"{type(exc).__name__}: {exc}"
 
     def run_task(self, command: str, initial_obs: Observation | None = None,
                  meta: dict[str, Any] | None = None) -> TaskOutcome:
@@ -1742,34 +1778,8 @@ class SkyfallAgent:
                     break
             else:
                 status = "limit"
-        except osc.TookOverError:
-            status, message = "paused", PAUSED_MESSAGE
-            self._note_live_progress(conv)
-        except osc.AbortedError:
-            status, message = "stopped", "Stopped."
-        except anthropic.AuthenticationError:
-            status, message = "error", "Not signed in: run install.bat -SignIn (or `ant auth login`)."
-        except anthropic.RateLimitError:
-            status, message = "error", "Rate limited by the API - try again in a moment."
-        except anthropic.BadRequestError as exc:
-            status, message = "error", f"API rejected the request: {exc.message}"
-            log.error("bad request: %s", exc)
-            self._conversation = None  # don't resume a conversation the API rejects
-        except anthropic.APIStatusError as exc:
-            status, message = "error", f"API error {exc.status_code}: {exc.message}"
-        except anthropic.APIConnectionError:
-            if osc.ABORT_EVENT.is_set():
-                status, message = "stopped", "Stopped."
-            elif osc.TAKEOVER_EVENT.is_set():          # the stream was closed because you moved the mouse
-                status, message = "paused", PAUSED_MESSAGE
-            else:
-                status, message = "error", "Network error talking to the Claude API."
-        except Exception as exc:
-            if osc.TAKEOVER_EVENT.is_set():            # e.g. the closed stream raised on its way out
-                status, message = "paused", PAUSED_MESSAGE
-            else:
-                log.exception("task %s crashed", task_id)
-                status, message = "error", f"{type(exc).__name__}: {exc}"
+        except Exception as exc:  # noqa: BLE001 - every way a task can end maps to a status
+            status, message = self._ended_by(exc, task_id, conv)
         finally:
             self._stop_cursor_watch(watch)
             self._close_live()
@@ -1784,9 +1794,11 @@ class SkyfallAgent:
         self.session.event("task_end", task_id=task_id, status=status, message=message,
                            wall_ms=round(wall, 1), turns=len(rows))
         print_task_summary(task_id, command, rows, status, wall)
-        self.ui.state({"done": "done", "needs_user": "question", "limit": "question",
-                       "paused": "question"}.get(status, status),
-                      {"message": message, "command": command, "voice": (meta or {}).get("source") == "voice"})
+        self._abort_reason = "stop"
+        if status != "interrupted":                    # the next command takes over the overlay at once
+            self.ui.state({"done": "done", "needs_user": "question", "limit": "question",
+                           "paused": "question"}.get(status, status),
+                          {"message": message, "command": command, "voice": (meta or {}).get("source") == "voice"})
         return TaskOutcome(status, message, len(rows), wall)
 
     def _finish_row(self, m: TurnMetrics, rows: list[TurnMetrics]) -> None:

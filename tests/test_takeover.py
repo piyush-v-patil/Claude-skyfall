@@ -157,7 +157,7 @@ def test_moving_the_mouse_pauses_and_continue_resumes(monkeypatch: pytest.Monkey
     assert [m["role"] for m in msgs] == ["user"]
     texts = [b.get("text", "") for b in msgs[0]["content"] if b.get("type") == "text"]
     assert any("open a new tab" in t for t in texts)
-    assert any("Already done before the pause: Press Ctrl+L" in t for t in texts)
+    assert any("Already done before that: Press Ctrl+L" in t for t in texts)
     assert any("continue" in t for t in texts)
 
 

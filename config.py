@@ -98,6 +98,12 @@ class SkyfallConfig:
     SHARE_WINDOW_CONTEXT: bool = True
     # Show your words in the capsule while you talk (re-transcribes as you speak; costs some CPU).
     LIVE_CAPTIONS: bool = True
+    # Hands-free: no talk key. Skyfall notices when you speak; within HANDS_FREE_FOLLOWUP_S of your
+    # last command (or its last answer) everything you say is a command, otherwise only sentences
+    # that start with the wake word. Talking over Skyfall stops its voice; a new command stops a task.
+    HANDS_FREE: bool = False
+    HANDS_FREE_FOLLOWUP_S: float = 30.0
+    HANDS_FREE_WAKE_WORD: str = "Skyfall"
     # Echo cancellation: subtract what the PC is playing (speaker loopback) from the microphone.
     ECHO_CANCEL: bool = True
     # While the talk key is held: "auto" mutes the speakers only if echo cancellation isn't
@@ -220,6 +226,8 @@ class SkyfallConfig:
              "STT_ENGINE must be parakeet, parakeet-int8 or whisper")
         need(self.REPLY_STYLE in ("recap", "brief", "detailed"), "REPLY_STYLE must be recap or brief")
         need(0.5 <= self.TTS_SPEED <= 2.0, "TTS_SPEED must be between 0.5 and 2.0")
+        need(0 <= self.HANDS_FREE_FOLLOWUP_S <= 600, "HANDS_FREE_FOLLOWUP_S must be 0..600")
+        need(any(ch.isalpha() for ch in self.HANDS_FREE_WAKE_WORD), "HANDS_FREE_WAKE_WORD needs letters")
         need(self.AUDIO_DUCK_MODE in ("auto", "mute", "lower", "off"),
              "AUDIO_DUCK_MODE must be auto, mute, lower or off")
         need(self.OVERLAY_STYLE in ("refined", "glow", "edge", "island", "swarm", "orb"),
