@@ -173,7 +173,7 @@ Click **Refresh** to check again after a download. **Appearance** previews the o
 | Game mode | While a full-screen game or video is in front, the resting handle is hidden, and after 20 seconds Skyfall releases speech GPU memory. Hotkeys keep working; the model returns while you speak. |
 | Style | How the capsule looks: **Refined** (graphite pill, default), **Glow ring** (a rainbow ring that turns faster as you speak), **Screen-edge glow** (the edges of your screen glow while you talk and while it works; click-through and never in Claude's screenshots), **Top island** (a black pill at the top of the screen with a spinner while working) **Swarm** (coloured particles that swarm while you talk, gather while it works and settle round the answer) or **Orb** (a glass orb that breathes at rest, swells with your voice, swirls while it thinks and leans toward the pointer while it works). |
 | Where text appears | **Top bar and marks** (default): your words and Skyfall's replies in a bar at the top of the screen, and marks right where Skyfall acts or points (see [Marks where it matters](#marks-where-it-matters)). **Everything in the capsule**: the previous layout. Applies after a restart. |
-| On-screen marks | **Smart** (default): a soft highlight on the control Skyfall acts on, a few words next to it only when they say something the top bar doesn't, and pointing instead of clicking when you ask "show me where…". **Only when I ask**: no highlights while it works, only pointing when you ask. **Off**. Say "clear the marks" or press Esc to remove them. |
+| On-screen marks | **Smart** (default): a soft highlight on the control Skyfall acts on, a few words next to it only when they say something the top bar doesn't, and pointing instead of clicking when you ask "show me where…". **Only when I ask**: no highlights while it works, only pointing when you ask. **Off**. Say "clear the marks" or press Esc twice to remove them. |
 | Text size | Size of the top bar and the marks. You can also say "make the text bigger", "smaller" or "reset the text size". Applies at once. |
 | Position, Resting handle | Where the capsule appears, and the slim handle that waits at the screen edge (hover for the hotkeys, click to type). |
 | Act while Claude is still writing | Each step runs the moment Claude has written it, instead of after the whole plan (default on). |
@@ -403,13 +403,15 @@ Two places carry text, and they never repeat each other:
 
 **Show me instead of doing it.** Ask "show me where to change the chart type" or "how do I turn on night
 light?" and Skyfall points instead of clicking: numbered marks with a short note on each step, which stay until
-you say "clear the marks", press Esc, close one with its X, or give a new command. Say "next" (or "what's next")
+you say "clear the marks", press Esc twice, close one with its X, or give a new command (a single Esc goes to
+the app, so closing its menu doesn't wipe the guide). Unclosed marks go after 10 minutes. Say "next" (or "what's next")
 when you've done a step and it looks again and points at the next one. Ask "do it for me" and it acts.
 Questions about the screen get a pointed answer too ("where's the error?").
 
 **Review before sending.** Before Skyfall clicks Send, Post, Reply or Submit, a card next to the button counts
-down 3 seconds. Esc, Stop or moving the mouse stops the send. Deletes, payments and closing unsaved work still
-ask with Allow / Deny.
+down 3 seconds. Esc, Stop or moving the mouse stops the send; Enter sends at once. During those 3 seconds Enter
+and Esc go to Skyfall, not to the app in front. The card shows even in game mode. Deletes, payments and closing
+unsaved work still ask with Allow / Deny.
 
 **Steer it while it works.** Talk over it, or press the type hotkey and type: what you type stops the task and
 carries on as a follow-up ("actually, use Firefox"). Say "make the text bigger" or "clear the marks" at any
@@ -452,7 +454,7 @@ desktops. These numbers are not from a Windows PC:
 
 **Not yet verified on Windows:** real microphones and room acoustics, Windows echo-cancellation timing, the
 pointer watch's 48-pixel threshold against a real mouse, click-through and capture exclusion of the new
-windows, marks staying aligned while their window moves or scrolls, the single Esc that clears marks, placement on mixed-DPI multi-monitor setups, and how the resting orb and top bar repaint on a real
+windows, marks staying aligned while their window moves or scrolls, the double Esc that clears marks, placement on mixed-DPI multi-monitor setups, and how the resting orb and top bar repaint on a real
 compositor.
 
 ### Model routing

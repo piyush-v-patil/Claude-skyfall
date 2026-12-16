@@ -887,6 +887,9 @@ class SkyfallApp:
         self.agent.abort()
         if self._task_thread is not None:
             self._task_thread.join(timeout=3)
+        close_ui = getattr(self.ui, "close", None)
+        if close_ui is not None:
+            close_ui()                      # the marks' window hooks, timers and lookup thread
         self.perception.stop()
         self.agent.close()
         self.session.close()

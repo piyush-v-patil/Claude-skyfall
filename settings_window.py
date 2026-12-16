@@ -524,7 +524,7 @@ class SettingsWindow(QWidget):
             self._value_combo_row("MARKS_MODE", "On-screen marks",
                                   "Skyfall highlights the spot it acts on, and adds a few words only when they say "
                                   "something the top bar doesn't. Ask \u201cshow me where\u2026\u201d and it "
-                                  "points instead of clicking. Say \u201cclear the marks\u201d or press Esc to "
+                                  "points instead of clicking. Say \u201cclear the marks\u201d or press Esc twice to "
                                   "remove them.",
                                   [("smart", "Smart"), ("asked", "Only when I ask"), ("off", "Off")],
                                   getattr(self._talk, "set_marks_mode", None) is None,

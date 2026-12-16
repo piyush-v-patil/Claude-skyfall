@@ -619,6 +619,29 @@ def step_label(step: ActionStep, obs: Observation | None) -> str:
     return step.type
 
 
+NEARBY_MAX = 12
+
+
+def nearby_rects(obs: Observation, target: Any) -> tuple[tuple[int, int, int, int], ...]:
+    """Controls near ``target`` (within about two of its heights), so a note beside it can avoid covering
+    their text: the next list row's price, say. Containers around it and the target itself are left out."""
+    r = target.rect
+    reach = max(2 * (r.bottom - r.top), 48)
+    found: list[tuple[int, tuple[int, int, int, int]]] = []
+    for el in obs.elements:
+        if el.id == target.id:
+            continue
+        e = el.rect
+        if e.left <= r.left and e.top <= r.top and e.right >= r.right and e.bottom >= r.bottom:
+            continue                                   # a container around the target
+        dx = max(0, e.left - r.right, r.left - e.right)
+        dy = max(0, e.top - r.bottom, r.top - e.bottom)
+        if max(dx, dy) <= reach:
+            found.append((max(dx, dy), (e.left, e.top, e.right, e.bottom)))
+    found.sort(key=lambda t: t[0])
+    return tuple(rect for _d, rect in found[:NEARBY_MAX])
+
+
 class ActionExecutor:
     def __init__(self, cfg: SkyfallConfig, perception: Perception, ui: AgentUI) -> None:
         self.cfg = cfg
@@ -658,7 +681,8 @@ class ActionExecutor:
                 if pin and hasattr(self.perception, "pin_element"):
                     key = self.perception.pin_element(element_id) or element_id
                 r = el.rect
-                return Anchor(rect=(r.left, r.top, r.right, r.bottom), element_id=key, hwnd=hwnd, pid=pid)
+                return Anchor(rect=(r.left, r.top, r.right, r.bottom), element_id=key, hwnd=hwnd, pid=pid,
+                              nearby=nearby_rects(obs, el))
         if native is not None:
             return Anchor(x=int(native[0]), y=int(native[1]), hwnd=hwnd, pid=pid)
         return None

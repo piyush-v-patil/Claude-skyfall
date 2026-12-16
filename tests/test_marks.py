@@ -60,10 +60,10 @@ def _layer(**kw: object) -> mk.MarksLayer:
 
 # ------------------------------------------------------------------ placement
 def test_note_goes_beside_the_target_away_from_the_pointer() -> None:
-    target = QRectF(700, 400, 120, 30)
-    box, side = mk.place_box(target, QSizeF(160, 34), AREA, pointer=QPointF(760, 600))   # pointer below
+    target = QRectF(700, 400, 80, 40)                                  # a button, not a row
+    box, side = mk.place_box(target, QSizeF(160, 34), AREA, pointer=QPointF(740, 600))   # pointer below
     assert side == "top" and box.bottom() <= target.top() and AREA.contains(box)
-    box, side = mk.place_box(target, QSizeF(160, 34), AREA, pointer=QPointF(760, 200))   # pointer above
+    box, side = mk.place_box(target, QSizeF(160, 34), AREA, pointer=QPointF(740, 200))   # pointer above
     assert side == "bottom" and box.top() >= target.bottom()
 
 
@@ -182,12 +182,17 @@ def test_rect_source_moves_the_mark_and_hides_it_when_scrolled_away(qapp: QAppli
     layer.close()
 
 
-def test_win_events_start_the_fast_follow_until_things_settle(qapp: QApplication) -> None:
+def test_dragging_a_window_follows_only_between_move_start_and_end(qapp: QApplication) -> None:
     layer = _layer()
     layer.pin(Anchor(rect=(700, 400, 820, 430), hwnd=42, pid=7), "Here", None)
-    layer._on_win_event(osc.EVENT_OBJECT_LOCATIONCHANGE, 42)
+    layer._on_win_event(osc.EVENT_SYSTEM_FOREGROUND, 42)               # not a drag: one update, no follow
+    assert not layer._follow.isActive()
+    layer._on_win_event(osc.EVENT_SYSTEM_MOVESIZESTART, 42)
     assert layer._follow.isActive()
-    layer._last_event = time.monotonic() - 1
+    layer._on_win_event(osc.EVENT_SYSTEM_MOVESIZEEND, 42)
+    assert not layer._follow.isActive()
+    layer._on_win_event(osc.EVENT_SYSTEM_MOVESIZESTART, 42)            # a lost "move ended" can't run forever
+    layer._follow_since = time.monotonic() - mk.FOLLOW_MAX_S - 1
     layer._follow_tick()
     assert not layer._follow.isActive()
     layer.close()
@@ -249,12 +254,15 @@ def test_controller_point_and_clear_from_another_thread(qapp: QApplication) -> N
     assert ctl.marks_shown() == [] and not ctl.marks.pinned
 
 
-def test_escape_clears_marks_only_when_no_task_runs(qapp: QApplication) -> None:
+def test_escape_twice_clears_marks_only_when_no_task_runs(qapp: QApplication) -> None:
     ctl = _controller()
     ctl.point(Anchor(rect=(700, 400, 820, 430)), "Here", None)
     _pump(qapp)
     assert not ctl.escape_pressed(busy=True) and ctl.marks_shown()
-    assert ctl.escape_pressed(busy=False)
+    assert not ctl.escape_pressed(busy=False) and ctl.marks_shown()   # one Esc is for the app's menu
+    ctl._last_idle_esc = time.monotonic() - 2                         # too slow: still just one Esc
+    assert not ctl.escape_pressed(busy=False) and ctl.marks_shown()
+    assert ctl.escape_pressed(busy=False)                              # twice within a second: clear
     _pump(qapp)
     assert not ctl.marks_shown() and not ctl.marks.pinned
     assert not ctl.escape_pressed(busy=False)                 # nothing left: Esc is just Esc
