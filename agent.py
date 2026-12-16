@@ -52,9 +52,15 @@ FALLBACK_BETA = "server-side-fallback-2026-07-01"
 # means the API does not validate tool input for us)
 # =============================================================================
 ActionType = Literal["click", "double_click", "right_click", "middle_click", "move", "drag", "scroll",
-                     "type", "hotkey", "key_down", "key_up", "wait", "focus_window", "open_app", "open_url"]
+                     "type", "hotkey", "key_down", "key_up", "wait", "focus_window", "open_app", "open_url",
+                     "point", "clear_marks"]
 POINTER_ACTIONS = {"click", "double_click", "right_click", "middle_click", "move"}
 CLICK_ACTIONS = {"click", "double_click", "right_click", "middle_click"}
+# Steps that only show or clear on-screen marks: no input is sent, so nothing to make click-through.
+MARK_ONLY_ACTIONS = {"point", "clear_marks"}
+# A model note may ride on these (they have a clear target on screen).
+NOTE_ACTIONS = CLICK_ACTIONS | {"move", "drag"}
+POINT_TEXT_MAX = 60
 # Keyboard focus on one of these means typed letters would press buttons, follow links or fire menu
 # accelerators, never write text.
 NOT_TEXT_TYPES = {"Button", "SplitButton", "Hyperlink", "MenuItem", "MenuBar", "Menu", "TabItem", "Tab",
@@ -62,6 +68,14 @@ NOT_TEXT_TYPES = {"Button", "SplitButton", "Hyperlink", "MenuItem", "MenuBar", "
                   "StatusBar", "HeaderItem", "Header"}
 TEXT_TYPES = {"Edit", "Document", "ComboBox"}
 FOCUS_SETTLE_S = 0.4         # after a click or shortcut, how long the new field may take to get focus
+# Smart marks (see ActionExecutor._mark_target): rules that keep the screen calm.
+HIGHLIGHT_MAX_SHARE = 0.40   # an element this big is a page or pane, not a target worth outlining
+SAME_MARK_S = 1.5            # the same element again within this: no new highlight
+MARK_GAP_S = 0.3             # steps this close together: one highlight, not a flicker
+NOTE_MAX_WORDS = 6
+NOTE_TTL_S = 2.5
+DELIBERATE_EXTRA_MS = 250    # Action speed "deliberate": slower steps that are easy to follow
+DELIBERATE_LEAD_MS = 400     # ...and the highlight shows this long before the click
 START_MENU_WAIT_S = 1.5      # after Win: how long the Start menu may take to open
 
 
@@ -83,6 +97,8 @@ class ActionStep(BaseModel):
     ms: int | None = Field(default=None, ge=0, le=5000)
     label: str | None = Field(default=None, max_length=80)
     window_id: str | None = None
+    note: str | None = Field(default=None, max_length=80)
+    number: int | None = Field(default=None, ge=1, le=20)
 
     @model_validator(mode="after")
     def _check_fields(self) -> ActionStep:
@@ -108,6 +124,13 @@ class ActionStep(BaseModel):
             raise ValueError("wait needs ms")
         if self.type in ("open_app", "open_url") and not (self.text or "").strip():
             raise ValueError(f"{self.type} needs text: the app name or the web address")
+        if self.type == "point":
+            if not (self.element_id or has_point):
+                raise ValueError("point needs element_id or x+y")
+            if not (self.text or "").strip():
+                raise ValueError("point needs text: the short label shown next to it")
+            if len(self.text or "") > POINT_TEXT_MAX:
+                raise ValueError(f"point text must be at most {POINT_TEXT_MAX} characters")
         if self.type == "focus_window" and not self.window_id:
             raise ValueError("focus_window needs window_id from open_windows, e.g. \"w2\"")
         for k in self.keys or []:
@@ -153,7 +176,8 @@ _STEP_SCHEMA = {
         "to_x": {"type": "number", "description": "drag end x (same source as x)."},
         "to_y": {"type": "number", "description": "drag end y (same source as y)."},
         "text": {"type": "string", "description": "type: the text (\\n presses Enter, \\t presses Tab). "
-                                                  "open_app: the app name. open_url: the web address."},
+                                                  "open_app: the app name. open_url: the web address. "
+                                                  "point: the label shown next to it (at most 60 characters)."},
         "keys": {"type": "array", "items": {"type": "string"},
                  "description": "hotkey chord in press order, e.g. [\"ctrl\",\"shift\",\"t\"]; one key for "
                                 "key_down/key_up. Release held keys within the same batch."},
@@ -163,6 +187,11 @@ _STEP_SCHEMA = {
         "label": {"type": "string", "description": "3-6 word description shown to the user."},
         "window_id": {"type": "string",
                       "description": "focus_window: a window from open_windows (e.g. \"w2\")."},
+        "note": {"type": "string",
+                 "description": "click/hover/drag only, rarely: at most 6 words shown next to the target, only "
+                                "when they add which one or why (e.g. \"Cheapest: 4,210\")."},
+        "number": {"type": "integer", "minimum": 1, "maximum": 20,
+                   "description": "point: the step number when showing a sequence."},
     },
     "required": ["type"],
     "additionalProperties": False,
@@ -245,6 +274,7 @@ SYSTEM_PROMPT = """You are Claude-Skyfall, a fast desktop agent operating the us
    - screenshot.size: [width, height] of the image you see, in pixels.
    - uia_elements: interactive controls from Windows UI Automation. Each has id ("e12"), t (control type), n (accessible name) and c ([x, y] exact centre in NATIVE desktop pixels, which are NOT screenshot pixels). "pw": true marks password fields; "focus": true marks keyboard focus.
    - open_windows (if shared): the other open windows, front-most first, each with id ("w2"), title, app and "minimized": true when minimised. To switch to one, use a focus_window action with its window_id: faster and more reliable than alt+tab or the taskbar.
+   - marks_shown (if any): marks you placed with point that are still on screen: id, text, n (step number) and on (the element, as it was when you placed the mark). Marks sit on a transparent layer and never appear in your screenshots.
 3. After each batch: a result for every action, whether the screen changed, and whether it settled.
 4. When nothing on screen changed after a batch you said would not change it, the screenshot is not sent again: you get "[Screen unchanged since the turn-N screenshot ...]" and that earlier screenshot is still the current screen. Likewise "[UI context unchanged since turn N]" means the uia_elements and open_windows of turn N still apply, with the same ids. To look again anyway, send a batch with just a wait action: its result always carries a fresh screenshot.
 
@@ -265,6 +295,15 @@ Never mix the two coordinate spaces.
 - Do not add wait steps for loading; the harness already waits until the screen stops moving before showing you the next screenshot. Use wait only for things that change after the screen is still, such as a timed toast.
 - Set expect_change to false only when the batch should not visibly change anything.
 - Finishing in the same step: if this batch completes the whole task and you are confident of the outcome (launching or switching to an app, typing and sending what the user dictated, a shortcut whose effect is certain), set final: true and final_message (following the finish rule). Skyfall ends the task itself once every action succeeds and the screen changes as expected; otherwise you get the screenshot and carry on. Never set final when the command asks a question or for information you still have to read from the screen, or when a dialog or error might appear.
+
+## Showing instead of doing (on-screen marks)
+- point puts a ring and a short label (at most 60 characters) next to an element (element_id preferred) or an x/y spot. It stays until you clear it, the user dismisses it, or the user starts an unrelated command. clear_marks removes all of them. Neither touches the PC, so batch them freely (expect_change: false).
+- When the user asks to be shown ("show me", "where is", "how do I", "point to"), point at the control instead of clicking it, unless they ask you to do it. Point at the next step only (number several marks only if all of them are on this screen), then finish with one short sentence saying what to do. When they say "next" or "done", look again, clear the old marks and point at the next step.
+- For a question about something on screen ("which one is the newest?", "what does this error mean?"), point at it and give the answer in finish.
+- After a task, point at the result only when it would be hard to find (a file saved into a long list, a setting deep in a page).
+- note on a click, hover or drag step: at most 6 words shown next to the target, only when they add something the user can't tell from your one-line status: which one or why ("Cheapest: 4,210", "Your 3 pm meeting"). Most steps need no note.
+- Never put passwords, codes or other secrets in a label or note.
+- Clicking a Send, Post, Reply or Submit button first shows the user a short countdown next to it. If they cancel, the task stops: don't retry the send.
 
 ## Efficient Windows habits
 - Open an app with open_app (text = its name, e.g. "Spotify"): it switches to the app if it is already open, else starts it, and waits for it. Only if open_app fails, use hotkey ["win"], type the name, hotkey ["enter"].
@@ -482,6 +521,18 @@ _DESTRUCTIVE_NAME = re.compile(
     r"\b(delete|remove|uninstall|format|erase|wipe|empty recycle bin|empty bin|discard|"
     r"don'?t save|do not save|reset|permanently|factory|clear (?:all|history|data))\b", re.IGNORECASE)
 _UNSAVED_TITLE = re.compile(r"(^\*|\*\s*[-–—]|●|unsaved|not saved)", re.IGNORECASE)
+# Buttons that send something to other people: Skyfall shows a short, cancellable countdown first.
+_SEND_NAME = re.compile(r"^(send|send now|send message|send email|send reply|reply|reply all|post|post reply|"
+                        r"post comment|comment|submit|publish|tweet|share now)$", re.IGNORECASE)
+_SECRET_FIELD = re.compile(r"\b(password|passcode|pin|otp|one[- ]time|verification code|security code|"
+                           r"2fa|two[- ]factor|auth(?:entication)? code)\b", re.IGNORECASE)
+
+
+def is_send_control(name: str) -> bool:
+    """"Send", "Send (Ctrl+Enter)", "Reply all - Alt+R" -> True; "Send feedback", "Sender" -> False."""
+    core = re.sub(r"\(.*?\)", " ", name or "")
+    core = re.split(r"\s+[-–—|]\s+", core)[0]
+    return bool(_SEND_NAME.match(" ".join(core.split()).strip(" .:"))) if core.strip() else False
 _TEXT_TYPES = {"Edit", "Document", "ComboBox"}
 
 
@@ -558,6 +609,10 @@ def step_label(step: ActionStep, obs: Observation | None) -> str:
         return f"Open {(step.text or '').strip()[:30]}"
     if step.type == "open_url":
         return f"Open {(step.text or '').strip().removeprefix('https://').removeprefix('www.')[:32]}"
+    if step.type == "point":
+        return f"Point: {(step.text or '').strip()[:40]}"
+    if step.type == "clear_marks":
+        return "Clear the marks"
     if step.type == "focus_window":
         win = next((w for w in obs.windows if w["id"] == step.window_id), None) if obs is not None else None
         return f"Switch to “{win['title'][:30]}”" if win else "Switch window"
@@ -574,6 +629,109 @@ class ActionExecutor:
         self.opener: Any = None
         # Pauses the task when the user moves the mouse (set by the agent while a task runs).
         self.cursor_watch: osc.CursorWatch | None = None
+        # Smart marks: what was last highlighted, and which notes were already shown (never twice).
+        self._last_mark_key: Any = None
+        self._last_mark_at = -1e9
+        self._notes_seen: set[tuple[str, str]] = set()
+
+    # ------------------------------------------------------------- marks
+    def _ui_call(self, name: str, *args: Any) -> Any:
+        """An on-screen mark call: cosmetic, so a missing or failing overlay never fails a batch."""
+        hook = getattr(self.ui, name, None)
+        if hook is None:
+            return None
+        try:
+            return hook(*args)
+        except Exception:  # cosmetic: a mark never fails a batch
+            log.debug("overlay %s failed", name, exc_info=True)
+            return None
+
+    def _anchor(self, obs: Observation, element_id: str | None, native: tuple[int, int] | None,
+                pin: bool = False) -> Anchor | None:
+        """Where a mark for this step belongs: the element's rectangle, or the point."""
+        hwnd = osc.root_window(obs.fg_hwnd) if obs.fg_hwnd else 0
+        pid = osc.window_pid(hwnd) if hwnd else 0
+        if element_id:
+            el = obs.element(element_id)
+            if el is not None:
+                key = element_id
+                if pin and hasattr(self.perception, "pin_element"):
+                    key = self.perception.pin_element(element_id) or element_id
+                r = el.rect
+                return Anchor(rect=(r.left, r.top, r.right, r.bottom), element_id=key, hwnd=hwnd, pid=pid)
+        if native is not None:
+            return Anchor(x=int(native[0]), y=int(native[1]), hwnd=hwnd, pid=pid)
+        return None
+
+    def _step_delay_ms(self) -> float:
+        base = float(self.cfg.ACTION_STEP_DELAY_MS)
+        return {"fast": base * 0.5, "deliberate": base + DELIBERATE_EXTRA_MS}.get(self.cfg.ACTION_SPEED, base)
+
+    def _worth_highlighting(self, anchor: Anchor, obs: Observation) -> bool:
+        """Smart rule: highlight a clicked element, unless it is huge, or it would flicker (the same
+        element again within 1.5 s, or steps under 300 ms apart)."""
+        if anchor.rect is None:
+            return False
+        left, top, right, bottom = anchor.rect
+        mon = obs.monitor.rect
+        if (right - left) * (bottom - top) > HIGHLIGHT_MAX_SHARE * max(1, mon.width * mon.height):
+            return False
+        now = time.monotonic()
+        key = (anchor.element_id, anchor.rect)
+        if now - self._last_mark_at < MARK_GAP_S or (key == self._last_mark_key
+                                                    and now - self._last_mark_at < SAME_MARK_S):
+            return False
+        self._last_mark_key, self._last_mark_at = key, now
+        return True
+
+    def _show_note(self, anchor: Anchor | None, text: str, target: str = "") -> bool:
+        """A few words next to the target, never the same note on the same thing twice."""
+        words = " ".join((text or "").split()[:NOTE_MAX_WORDS])
+        if anchor is None or not words:
+            return False
+        key = (words.casefold(), target.casefold())
+        if key in self._notes_seen:
+            return False
+        self._notes_seen.add(key)
+        ttl = NOTE_TTL_S + (1.0 if self.cfg.ACTION_SPEED == "deliberate" else 0.0)
+        self._ui_call("note", anchor, words, ttl)
+        return True
+
+    def _mark_target(self, step: ActionStep, obs: Observation, anchor: Anchor | None, target: str) -> None:
+        """Before a click/hover/drag: smart highlight, the model's note, and the deliberate-speed lead."""
+        if self.cfg.MARKS_MODE != "smart" or anchor is None:
+            return
+        shown = False
+        if step.type in CLICK_ACTIONS and self._worth_highlighting(anchor, obs):
+            self._ui_call("highlight", anchor)
+            shown = True
+        if step.note and step.type in NOTE_ACTIONS:
+            self._show_note(anchor, step.note, target)
+        elif shown and self.cfg.ACTION_SPEED == "deliberate" and anchor.rect is not None:
+            self._show_note(anchor, step_label(step, obs), target)   # slower pace: say which one
+        if shown and self.cfg.ACTION_SPEED == "deliberate":
+            self.input._sleep(DELIBERATE_LEAD_MS)  # noqa: SLF001 - let the eye land before the click
+
+    def _review_send(self, step: ActionStep, anchor: Anchor | None, target: str,
+                     native: tuple[int, int]) -> bool:
+        """Before clicking Send / Post / Reply: a short countdown next to the button. False = cancelled."""
+        secs = float(self.cfg.REVIEW_SENDS_S)
+        if secs <= 0 or step.type != "click" or not is_send_control(target):
+            return True
+        where = anchor or Anchor(x=native[0], y=native[1])
+        self._input_active(False)              # the card's own Stop must take the user's click
+        watch = self.cursor_watch
+        if watch is not None:
+            watch.pause()                      # moving the mouse cancels the review itself, not the task
+        try:
+            hook = getattr(self.ui, "review", None)
+            ok = True if hook is None else bool(hook(where, f"Sending in {secs:g} s", secs))
+            osc.InputController.check_abort()  # Esc Esc or new words during the countdown end the task
+            return ok
+        finally:
+            if watch is not None:
+                watch.resume()
+            self._input_active(True)
 
     # ------------------------------------------------------------- guards
     def _check_not_covered(self, obs: Observation, nx: int, ny: int, element_id: str | None) -> None:
@@ -667,7 +825,7 @@ class ActionExecutor:
         return nx, ny, how, (hit.name if hit else ""), (hit.type if hit else "")
 
     def _confirm_if_risky(self, step: ActionStep, obs: Observation, target_name: str,
-                          target_type: str) -> bool:
+                          target_type: str, anchor: Anchor | None = None) -> bool:
         if not self.cfg.CONFIRM_DESTRUCTIVE:
             return True
         focused_type = None
@@ -682,12 +840,17 @@ class ActionExecutor:
         watch = self.cursor_watch
         if watch is not None:
             watch.pause()                      # moving the mouse to Allow / Deny is not a takeover
+        noted = anchor is not None and self.cfg.MARKS_MODE == "smart"
+        if noted:
+            self._ui_call("note", anchor, "Needs your OK · Enter / Esc", float(self.cfg.CONFIRM_TIMEOUT_SEC))
         try:
             allowed = self.ui.confirm(verdict.title, verdict.detail, self.cfg.CONFIRM_TIMEOUT_SEC)
             # Esc Esc, your new words or a takeover while the prompt was up end the task, not a denial.
             osc.InputController.check_abort()
             return allowed
         finally:
+            if noted:
+                self._ui_call("note", anchor, "", 0.0)     # empty text: take the note down
             if watch is not None:
                 watch.resume()
             self._input_active(True)
@@ -727,8 +890,8 @@ class ActionExecutor:
         """-> (result, stop the batch)."""
         obs, inp, results = run.obs, self.input, run.results
         self.ui.step(i, "running")
-        if i and run.prev is not None and run.prev.type != "wait":
-            inp._sleep(self.cfg.ACTION_STEP_DELAY_MS)  # noqa: SLF001
+        if i and run.prev is not None and run.prev.type not in ("wait", *MARK_ONLY_ACTIONS):
+            inp._sleep(self._step_delay_ms())  # noqa: SLF001
         if run.start_menu_from is not None:
             before, run.start_menu_from = run.start_menu_from, None
             try:
@@ -749,12 +912,22 @@ class ActionExecutor:
                 rec.update(target=how, native=[nx, ny], name=tname[:40])
                 if how.startswith("uia") and step.type != "move":
                     self._check_not_covered(obs, nx, ny, step.element_id)
-                if not self._confirm_if_risky(step, obs, tname, ttype):
+                anchor = self._anchor(obs, step.element_id, native)
+                if not self._confirm_if_risky(step, obs, tname, ttype, anchor):
                     rec["denied"] = True
                     results.append(StepResult(i, step.type, False, "DENIED by user - do not retry",
                                               native, obs.native_to_image(nx, ny), rec))
                     self.ui.step(i, "denied")
                     return results[-1], True
+                if not self._review_send(step, anchor, tname, native):
+                    rec["denied"] = rec["review_cancelled"] = True
+                    results.append(StepResult(i, step.type, False, "Stopped before sending: the user cancelled "
+                                              "the countdown - do not retry", native,
+                                              obs.native_to_image(nx, ny), rec))
+                    self.ui.step(i, "denied")
+                    return results[-1], True
+                if step.type in NOTE_ACTIONS:
+                    self._mark_target(step, obs, anchor, tname)
             elif step.type in ("hotkey", "key_down") and not self._confirm_if_risky(step, obs, "", ""):
                 rec["denied"] = True
                 results.append(StepResult(i, step.type, False, "DENIED by user - do not retry",
@@ -773,7 +946,8 @@ class ActionExecutor:
             elif step.type == "middle_click":
                 inp.click(*native, button="middle")
             if step.type in CLICK_ACTIONS and native is not None:
-                self._ui_clicked(*native)       # the exact spot, before the next step moves the pointer
+                if self.cfg.MARKS_MODE == "smart" and not step.element_id:
+                    self._ui_clicked(*native)   # no element to outline: a small ring at the exact spot
             elif step.type == "move":
                 inp.move(*native)
             elif step.type == "drag":
@@ -825,6 +999,18 @@ class ActionExecutor:
             elif step.type == "wait":
                 inp._sleep(step.ms or 0)  # noqa: SLF001 - abort-aware sleep
                 detail = f"waited {step.ms} ms"
+            elif step.type == "point":
+                if self.cfg.MARKS_MODE == "off":
+                    raise ValueError("on-screen marks are turned off in Settings: say where it is in words instead")
+                nx, ny, how, _tname, _ttype = self._resolve(obs, step.element_id, step.x, step.y, step.source)
+                native = (nx, ny)
+                rec.update(target=how, native=[nx, ny], text=(step.text or "")[:POINT_TEXT_MAX])
+                anchor = self._anchor(obs, step.element_id, native, pin=True)
+                mark_id = self._ui_call("point", anchor, (step.text or "").strip()[:POINT_TEXT_MAX], step.number)
+                detail = f"pointed ({mark_id})" if mark_id else "pointed"
+            elif step.type == "clear_marks":
+                self._ui_call("clear_marks")
+                detail = "marks cleared"
             elif step.type == "focus_window":
                 hwnd = obs.window_hwnd(step.window_id or "")
                 if hwnd is None:
@@ -871,7 +1057,7 @@ class BatchRun:
         if self.stopped:
             return False
         ex = self.executor
-        if not self._started:
+        if not self._started and step.type not in MARK_ONLY_ACTIONS:
             self._started = True
             ex._input_active(True)  # noqa: SLF001
             if not ex.input.wait_for_physical_modifiers_released():
@@ -1546,8 +1732,17 @@ class SkyfallAgent:
             "sound and by what is on screen, e.g. 'open crow' -> Chrome"
             + (f"; words this user often says: {self.cfg.SPEECH_VOCAB}" if self.cfg.SPEECH_VOCAB.strip() else "")
             + ")")
-        resume = (prev is not None and prev.ended_status in RESUMABLE
-                  and time.monotonic() - prev.ended_at < 300)
+        marks = self._marks_extra()
+        recent = prev is not None and time.monotonic() - prev.ended_at < 300
+        # Marks still on screen (guide mode, "show me…"): the next command ("next", "and then?")
+        # carries on in the same conversation, so Claude knows what it pointed at.
+        resume = recent and prev is not None and (
+            prev.ended_status in RESUMABLE or (bool(marks) and prev.ended_status in ("done", "stopped")))
+        if not resume and marks:
+            clear = getattr(getattr(self, "ui", None), "clear_marks", None)
+            if clear is not None:
+                clear()                              # a new command starts on a clean screen
+            marks = {}
         if resume:
             assert prev is not None
             turn = prev.turn_counter
@@ -1556,7 +1751,7 @@ class SkyfallAgent:
                 follow = follow.replace("User follow-up", "User follow-up (said while you were still working on "
                                                           "the last command: it adjusts or replaces it)")
             blocks: list[Any] = [{"type": "text", "text": f"{follow}: {command}"},
-                                 *observation_blocks(obs, turn, memo=prev.memo)]
+                                 *observation_blocks(obs, turn, marks or None, memo=prev.memo)]
             close_open_tool_calls(prev.messages)
             last = prev.messages[-1] if prev.messages else None
             if last is not None and last["role"] == "user" and isinstance(last["content"], list):
@@ -1574,12 +1769,38 @@ class SkyfallAgent:
             recent = self._recent[-self.cfg.RECENT_COMMAND_MEMORY:]
             intro += "\nRecent commands (already finished): " + " | ".join(recent)
         memo = ObsMemo()
-        image_block, context_block = observation_blocks(obs, 0, memo=memo)
+        image_block, context_block = observation_blocks(obs, 0, marks or None, memo=memo)
         conv = _Conversation(messages=[{"role": "user", "content": [
             image_block, {"type": "text", "text": intro}, context_block,
         ]}], command=command, memo=memo)
         self._conversation = conv
         return conv
+
+    def _marks_extra(self) -> dict[str, Any]:
+        """{"marks_shown": [...]} for the screen context while persistent marks are up (they are kept
+        out of screenshots, so Claude can't see them otherwise)."""
+        hook = getattr(getattr(self, "ui", None), "marks_shown", None)
+        try:
+            marks = list(hook() or []) if hook is not None else []
+        except Exception:  # noqa: BLE001
+            marks = []
+        return {"marks_shown": [m.compact() for m in marks]} if marks else {}
+
+    def _hand_over_secret_field(self) -> None:
+        """The task stopped to ask for a password or code: point at the field ("Your turn"), never its value."""
+        if self.cfg.MARKS_MODE != "smart":
+            return
+        uia = getattr(self.perception, "uia", None)
+        focus = uia.focused() if uia is not None else None
+        if focus is None or focus.rect is None or focus.type not in _TEXT_TYPES:
+            return
+        if focus.is_password:
+            text = "Your turn: password"
+        elif _SECRET_FIELD.search(focus.name or ""):
+            text = "Your turn: code"
+        else:
+            return
+        self.executor._ui_call("note", Anchor(rect=focus.rect), text, 12.0)  # noqa: SLF001
 
     def _start_cursor_watch(self) -> osc.CursorWatch | None:
         """Watch for the user moving the mouse while this task runs (Windows only)."""
@@ -1750,7 +1971,7 @@ class SkyfallAgent:
                 markers: list[tuple[float, float, str]] = []
                 t_exec_end = now_ms()
                 exec_sw = Stopwatch()
-                denied = False
+                denied = send_cancelled = False
                 for block in tool_uses:
                     if block.name == "finish":
                         try:
@@ -1818,6 +2039,7 @@ class SkyfallAgent:
                                    for r in results if r.image_xy)
                     if any(r.log_record.get("denied") for r in results):
                         denied = True
+                        send_cancelled = any(r.log_record.get("review_cancelled") for r in results)
                         break
                     summary = [{"i": r.index, "type": r.type, "ok": r.ok, "detail": r.detail} for r in results]
                     skipped = len(batch.actions) - len(results)
@@ -1832,7 +2054,8 @@ class SkyfallAgent:
                     self.session.save_annotated_frame(task_id, m.turn, obs.image, markers)
 
                 if denied:
-                    status, message = "stopped", "Action denied. Task stopped."
+                    status, message = "stopped", ("Stopped before sending." if send_cancelled
+                                                  else "Action denied. Task stopped.")
                     self._finish_row(m, rows)
                     break
 
@@ -1849,7 +2072,8 @@ class SkyfallAgent:
                     router.record(changed=new_obs.changed, expect_change=batch_for_routing.expect_change,
                                   escalate_flag=batch_for_routing.escalate_to_sonnet)
                 m.screen_changed = new_obs.changed
-                obs_extra = {"screen_changed": new_obs.changed, "settled": new_obs.settled}
+                obs_extra = {"screen_changed": new_obs.changed, "settled": new_obs.settled,
+                             **self._marks_extra()}
                 fresh = needs_fresh_image(batch_for_routing, tool_results, new_obs.changed)
                 conv.answered.clear()                    # sent now, with the observation
                 conv.running.clear()
@@ -1888,6 +2112,8 @@ class SkyfallAgent:
         self.session.event("task_end", task_id=task_id, status=status, message=message,
                            wall_ms=round(wall, 1), turns=len(rows))
         print_task_summary(task_id, command, rows, status, wall)
+        if status == "needs_user":
+            self._hand_over_secret_field()
         self._abort_reason = "stop"
         if status != "interrupted":                    # the next command takes over the overlay at once
             self.ui.state({"done": "done", "needs_user": "question", "limit": "question",
