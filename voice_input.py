@@ -162,11 +162,15 @@ class AudioRecorder:
         self.sr = cfg.AUDIO_SAMPLE_RATE
         self.echo = echo
         self._max = cfg.AUDIO_MAX_SECONDS * self.sr + int(
-            (cfg.AUDIO_PREROLL_MS + cfg.AUDIO_POSTROLL_MS) * self.sr / 1000)
+            (max(cfg.AUDIO_PREROLL_MS / 1000, BARGE_PREROLL_S) + cfg.AUDIO_POSTROLL_MS / 1000) * self.sr)
+        self._after_preroll = cfg.AUDIO_MAX_SECONDS * self.sr + int(cfg.AUDIO_POSTROLL_MS * self.sr / 1000)
+        self._limit = self._max     # this recording: its pre-roll plus the longest command allowed
         self.truncated = False
         self._buf = np.zeros(self._max, dtype=np.float32)
         self._n = 0
-        self._preroll_len = int(cfg.AUDIO_PREROLL_MS * self.sr / 1000)
+        # The ring keeps at least BARGE_PREROLL_S: a talk-over turn is only confirmed ~0.6 s in.
+        self._preroll_len = int(max(cfg.AUDIO_PREROLL_MS / 1000, BARGE_PREROLL_S) * self.sr)
+        self._default_preroll_s = cfg.AUDIO_PREROLL_MS / 1000
         self._preroll = np.zeros(self._preroll_len, dtype=np.float32)
         self._preroll_pos = 0
         self._recording = False
@@ -197,7 +201,7 @@ class AudioRecorder:
             if self._recording:
                 if status and status.input_overflow:
                     self.overflows += 1
-                take = min(frames, self._max - self._n)
+                take = min(frames, self._limit - self._n)
                 if take < frames:
                     self.truncated = True
                 if take > 0:
@@ -275,12 +279,15 @@ class AudioRecorder:
         with self._lock:
             # Seed the buffer with the pre-roll, oldest sample first.
             pre = np.concatenate((self._preroll[self._preroll_pos:], self._preroll[:self._preroll_pos]))
+            if max_preroll_s is None:
+                max_preroll_s = self._default_preroll_s
             if max_preroll_s is not None:
                 pre = pre[len(pre) - min(len(pre), int(max_preroll_s * self.sr)):]
             self._buf[:len(pre)] = pre
             self._preroll.fill(0)  # Never replay the previous command's lead-in.
             self.truncated = False
             self._n = len(pre)
+            self._limit = min(self._max, len(pre) + self._after_preroll)
             self.overflows = 0
             self._recording = True
 
@@ -305,6 +312,7 @@ class AudioRecorder:
 
 SELF_HEARING_TAIL_S = 0.4    # hands-free without echo cancellation: stay deaf this long after Skyfall spoke
 HF_CONFIRM_S = 0.6           # how much just-heard audio the voice detector checks before a hands-free turn
+BARGE_PREROLL_S = 1.0        # pre-roll for a turn that talked over Skyfall (echo cancellation on)
 SHORT_PREROLL_S = 0.3        # the pre-roll right after Skyfall has spoken (what it always was before)
 SPEAKER_TAIL_S = 0.15        # sound still leaving the speakers after the last write
 PARAKEET_MAX_S = 20.0                          # the ONNX export handles ~20-30 s per call
@@ -672,7 +680,10 @@ class VoiceCommandListener:
             return
         if speaking and self._on_barge_in is not None:
             self._on_barge_in()                 # you talked over Skyfall: it stops talking at once
-        self._begin(auto=True, quiet=not self.addressee.window_open)
+        # Talking over Skyfall: its voice is cancelled from the mic, and you started ~0.6 s ago,
+        # so keep a longer stretch from before (the usual short one would cut your first words).
+        self._begin(auto=True, quiet=not self.addressee.window_open,
+                    preroll_s=BARGE_PREROLL_S if speaking else None)
 
     def _auto_end(self) -> None:
         with self._state_lock:
@@ -762,7 +773,7 @@ class VoiceCommandListener:
                 return
         self._begin(auto=False, quiet=False)
 
-    def _begin(self, auto: bool, quiet: bool) -> None:
+    def _begin(self, auto: bool, quiet: bool, preroll_s: float | None = None) -> None:
         with self._state_lock:
             if not self.enabled or self._phase != "idle":
                 return
@@ -776,7 +787,7 @@ class VoiceCommandListener:
                 self._pool.submit(self.transcriber.restore_gpu)
             if not auto and self._should_duck():
                 self.ducker.duck()              # hands-free never turns your music down just because you spoke
-            self.recorder.start(self._preroll_limit())
+            self.recorder.start(preroll_s if preroll_s is not None else self._preroll_limit())
             self._phase = "recording"
             if quiet:
                 # Probably not for Skyfall: record silently. Nothing shows on screen (not even captions)

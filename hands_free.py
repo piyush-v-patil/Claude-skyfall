@@ -46,6 +46,8 @@ NOISE_UP = 0.01                # the floor climbs over a couple of seconds (a fa
 NOISE_DOWN = 0.12              # ...and drops quickly when the room gets quieter
 WARMUP_S = 0.4                 # at first, learn the room quickly before listening for speech
 MAX_TURN_S = 40.0              # a turn that never goes quiet (noise that crept in mid-turn) ends anyway
+QUIET_BELOW_TURN = 0.125       # in a turn, quieter than this share of its loudness (-18 dB) is a pause
+DIGITAL_SILENCE = 1e-5         # exact silence (a noise gate, a muted mic) says nothing about the room
 
 
 @dataclass
@@ -71,6 +73,7 @@ class SpeechDetector:
         self.mid_phrase = False               # the live caption so far ends like "... and" (set by the listener)
         self._recent: deque[tuple[bool, float]] = deque(maxlen=int(BARGE_IN_WINDOW_S / FRAME_S))
         self._start_frames: list[tuple[bool, float]] = []      # what started the current turn
+        self._turn_level = 0.0                # how loud this turn's speech is (slow peak follower)
         self._silence = 0.0                   # consecutive quiet seconds (in a turn)
         self._voiced = 0.0                    # voiced seconds in this turn
         self._length = 0.0                    # length of this turn so far
@@ -80,6 +83,7 @@ class SpeechDetector:
         self.in_turn = False
         self.mid_phrase = False
         self._silence = self._voiced = self._length = 0.0
+        self._turn_level = 0.0
         self._recent.clear()
 
     def reject(self) -> None:
@@ -99,11 +103,18 @@ class SpeechDetector:
         x = block.astype(np.float32, copy=False)
         rms = float(np.sqrt(np.mean(x * x)) + 1e-12)
         crest = float(np.max(np.abs(x))) / rms
-        ratio = CONTINUE_RATIO if self.in_turn else START_RATIO * (STRICT_FACTOR if self.strict else 1.0)
-        speech = rms > max(ABS_FLOOR, self.floor * ratio) and crest < CLICK_CREST
+        if self.in_turn:
+            # Relative to the room and to how loud this turn is: room noise after a loud sentence
+            # (or after a noise gate dropped the floor to nothing) is a pause, not more speech.
+            bar = max(ABS_FLOOR, self.floor * CONTINUE_RATIO, self._turn_level * QUIET_BELOW_TURN)
+        else:
+            bar = max(ABS_FLOOR, self.floor * START_RATIO * (STRICT_FACTOR if self.strict else 1.0))
+        speech = rms > bar and crest < CLICK_CREST
         return Frame(rms, speech)
 
     def _learn(self, rms: float, k_up: float = NOISE_UP) -> None:
+        if rms < DIGITAL_SILENCE:
+            return
         k = NOISE_DOWN if rms < self.floor else k_up
         self.floor = max(1e-6, self.floor + k * (rms - self.floor))
 
@@ -127,10 +138,14 @@ class SpeechDetector:
             self._length = self._voiced = heard
             self._silence = 0.0
             self._start_frames = list(self._recent)
+            self._turn_level = float(np.median([rms for sp, rms in self._recent if sp] or [f.rms]))
             self._recent.clear()
             return "start"
         self._length += dt
         if f.speech:
+            # Follow the turn's loudness: up quickly, down slowly (a softer second half still counts).
+            k = 0.3 if f.rms > self._turn_level else 0.01
+            self._turn_level += k * (f.rms - self._turn_level)
             self._voiced += dt
             self._silence = 0.0
             if self._length >= MAX_TURN_S:
