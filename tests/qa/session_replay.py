@@ -86,6 +86,9 @@ class FakeTimer(QObject):
     def setInterval(self, ms: int) -> None:  # noqa: N802
         self._ms = int(ms)
 
+    def setTimerType(self, _kind: object) -> None:  # noqa: N802 - the real timer's precision hint
+        return None
+
     def interval(self) -> int:
         return self._ms
 
