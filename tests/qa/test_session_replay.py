@@ -145,14 +145,11 @@ def _dup_rules(rig: sr.Rig) -> list[str]:
     return sorted({str(v) for v in rig.violations if v.rule == "DUPLICATE_TEXT"})
 
 
-@pytest.mark.xfail(strict=False, reason="BUG-1: in split mode the capsule repeats the top bar: the streamed intent "
-                   "(append_text), the quoted command while thinking, and the result toast (compact_line)")
 @pytest.mark.parametrize("name", ["push_to_talk", "hands_free", "instant", "web_answer", "error", "paused"])
 def test_bug1_text_is_on_one_surface_only(name: str) -> None:
     assert _dup_rules(sr.run_timeline(name, DEFAULT)) == []
 
 
-@pytest.mark.xfail(strict=False, reason="BUG-1: same duplicate with the real agent loop driving the UI")
 @pytest.mark.parametrize("name", ["agent_two_turns", "agent_needs_user"])
 def test_bug1_real_agent_text_is_on_one_surface_only(name: str) -> None:
     assert _dup_rules(af.run_agent_session(name, DEFAULT)) == []
@@ -162,15 +159,11 @@ def test_bug1b_guide_reply_does_not_repeat_the_pinned_note() -> None:
     assert _dup_rules(af.run_agent_session("agent_guide", DEFAULT)) == []
 
 
-@pytest.mark.xfail(strict=False, reason="BUG-2: with the capsule at the top, the bar sits at a fixed 78 px offset "
-                   "and the capsule's step list (up to ~130 px) grows over it")
 def test_bug2_top_center_bar_never_overlaps_the_capsule() -> None:
     rig = sr.run_timeline("push_to_talk", TOP)
     assert [str(v) for v in rig.violations if v.rule == "BAR_OVERLAPS_CAPSULE"] == []
 
 
-@pytest.mark.xfail(strict=False, reason="BUG-3: closing the typed-redirect bar (or any path that calls "
-                   "window.set_state directly) never reaches the top bar: 'Working: Opening YouTube' stays forever")
 def test_bug3_cancelling_the_typed_redirect_clears_the_top_bar() -> None:
     with sr.fake_time() as clock:
         r = sr.Rig(clock, **DEFAULT)
@@ -192,8 +185,6 @@ def test_bug3_cancelling_the_typed_redirect_clears_the_top_bar() -> None:
     assert not stale, "the top bar still says 'Working' 90 s after the task was stopped"
 
 
-@pytest.mark.xfail(strict=False, reason="BUG-3b: dismissing the capsule's result (Close / right-click / auto-hide) "
-                   "leaves the same result on the top bar")
 def test_bug3b_closing_the_capsule_result_dismisses_the_top_bar() -> None:
     with sr.fake_time() as clock:
         r = sr.Rig(clock, **DEFAULT)
@@ -206,9 +197,6 @@ def test_bug3b_closing_the_capsule_result_dismisses_the_top_bar() -> None:
     assert not left
 
 
-@pytest.mark.xfail(strict=False, reason="BUG-4: state('idle', {'message': ...}) is how voice and the app report "
-                   "'Didn't catch that', 'Hold the key while you speak', 'Listening - go ahead', 'Conversation on', "
-                   "'Text size 125%', 'Cleared': the overlay throws every one of them away")
 @pytest.mark.parametrize("msg", ["Didn't catch that", "Hold the key while you speak", "Listening - go ahead",
                                  "Conversation on - just talk", "Text size 125%"])
 def test_bug4_idle_messages_are_shown_somewhere(msg: str) -> None:
@@ -222,8 +210,6 @@ def test_bug4_idle_messages_are_shown_somewhere(msg: str) -> None:
     assert any(msg.lower().split()[0] in t.lower() for t in shown), f"nothing on screen says {msg!r}"
 
 
-@pytest.mark.xfail(strict=False, reason="BUG-5: the top bar's status word flips Thinking -> Working -> Working on "
-                   "every turn of a multi-turn task")
 def test_bug5_status_word_does_not_flicker_between_turns() -> None:
     with sr.fake_time() as clock:
         r = sr.Rig(clock, **DEFAULT)
@@ -242,8 +228,6 @@ def test_bug5_status_word_does_not_flicker_between_turns() -> None:
     assert changes <= 1, f"status word over a 3-turn task: {seen}"
 
 
-@pytest.mark.xfail(strict=False, reason="BUG-6: a state event arriving while a reply is being read (next command "
-                   "starting, a stray observing) swaps the status word under the old reply text ('WORKING' over 'Done' text)")
 def test_bug6_status_word_matches_the_text_under_it() -> None:
     with sr.fake_time() as clock:
         r = sr.Rig(clock, **DEFAULT)
@@ -258,10 +242,11 @@ def test_bug6_status_word_matches_the_text_under_it() -> None:
     assert not mismatch
 
 
-@pytest.mark.xfail(strict=False, reason="BUG-7: any state() mid-task (the 'Busy - press Esc twice' error from "
-                   "start_task, a stray done) replaces the progress card; its auto-hide then blanks the capsule while the "
-                   "task is still running, until the agent next calls state()")
 def test_bug7_a_stray_error_does_not_blank_the_progress_card() -> None:
+    import threading
+
+    import main
+
     with sr.fake_time() as clock:
         r = sr.Rig(clock, **DEFAULT)
         c = r.ctl
@@ -270,14 +255,25 @@ def test_bug7_a_stray_error_does_not_blank_the_progress_card() -> None:
         c.state("acting", {})
         c.step(0, "running")
         r.pump(0.5)
-        c.state("error", {"message": "Busy - press Esc twice to stop the current task"})
+        busy = threading.Lock()
+        busy.acquire()                                      # a task is running
+        app = types.SimpleNamespace(speaker=types.SimpleNamespace(stop=lambda: None), _lifecycle=threading.Lock(),
+                                    _busy=busy, ui=c)
+        assert main.SkyfallApp.start_task(app, "another", None, {}) is False      # "Busy - press Esc twice"
+        r.pump(0.5)
+        said = [s.text for s in sr.snapshot(r, "busy").surfaces.values() if s.shown and s.text]
         r.pump(8.0)
         c.step(0, "done")
         c.step(1, "running")
         r.pump(0.3)
         state = c.window.state
+        steps = [st.label for st in c.window.steps]
+        bar_kind = c.subtitles.kind
         r.close()
+    assert any("busy" in t.lower() for t in said), "the busy notice was not shown at all"
     assert state in ("acting", "observing"), f"the task is running but the capsule says {state!r}"
+    assert steps == ["Press Ctrl+T", "Type youtube.com", "Press Enter"], "the progress card was replaced"
+    assert bar_kind == "intent", "the task's own line did not come back after the notice"
 
 
 def test_bug8_markdown_is_not_shown_raw() -> None:
@@ -291,8 +287,6 @@ def test_bug8_markdown_is_not_shown_raw() -> None:
     assert not any(tok in shown for tok in ("**", "`", "](", "http"))
 
 
-@pytest.mark.xfail(strict=False, reason="BUG-9: a caption that arrives after the task has started (late caption "
-                   "thread) replaces the live intent with the user's old words, and nothing ever clears it")
 def test_bug9_late_caption_does_not_replace_the_working_intent() -> None:
     with sr.fake_time() as clock:
         r = sr.Rig(clock, **DEFAULT)
@@ -308,8 +302,6 @@ def test_bug9_late_caption_does_not_replace_the_working_intent() -> None:
     assert kind != "you"
 
 
-@pytest.mark.xfail(strict=False, reason="BUG-10: the Windows notification repeats the reply as a third copy "
-                   "(capsule + top bar + toast), on by default (NOTIFY_TOASTS)")
 def test_bug10_the_toast_is_not_a_third_copy_of_the_reply() -> None:
     import main
 
@@ -330,8 +322,6 @@ def test_bug10_the_toast_is_not_a_third_copy_of_the_reply() -> None:
     assert len(copies) <= 1, f"{len(copies)} copies of the reply on screen: {copies}"
 
 
-@pytest.mark.xfail(strict=False, reason="BUG-11: clear() (a new command starts while a reply shows) blanks the bar "
-                   "at once: the window stays visible with no text for the whole fade instead of fading the text")
 def test_bug11_clearing_the_bar_fades_the_text_out() -> None:
     with sr.fake_time() as clock:
         r = sr.Rig(clock, **DEFAULT)
@@ -355,8 +345,6 @@ def test_bug12_a_long_reply_does_not_sit_on_screen_for_minutes() -> None:
     assert not still, "the reply is still paging on screen a minute after it finished"
 
 
-@pytest.mark.xfail(strict=False, reason="BUG-13: the startup pill 'Skyfall ready \u00b7 push to talk' (state 'ready') has "
-                   "no hide timer: it stays on screen, in the middle of the bottom (or top) edge, until the first command")
 def test_bug13_the_startup_ready_pill_goes_away() -> None:
     with sr.fake_time() as clock:
         r = sr.Rig(clock, **DEFAULT)
