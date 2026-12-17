@@ -28,7 +28,7 @@ from typing import Any
 import numpy as np
 
 from audio_duck import AudioDucker
-from config import SkyfallConfig
+from config import SkyfallConfig, flag
 from echo_cancel import EchoCanceller
 from hands_free import Addressee, SpeechDetector, ends_mid_phrase
 from parakeet import Parakeet
@@ -559,6 +559,10 @@ class VoiceCommandListener:
         self._caption_cb = on_caption
         self.captions_enabled = bool(cfg.LIVE_CAPTIONS) and on_caption is not None   # Settings can flip it live
         self._caption_gen = 0
+        # Optional lighter live captions (CAPTION_ENGINE = "moonshine", see moonshine_stt.py): loaded in the
+        # background the first time they are wanted; until then, or if they can't load, Parakeet captions.
+        self._moon: Any = None
+        self._moon_state = ""            # "" | "loading" | "failed"
         self.echo: EchoCanceller | None = None
         if cfg.ECHO_CANCEL:
             echo = EchoCanceller(cfg.AUDIO_SAMPLE_RATE)
@@ -743,6 +747,8 @@ class VoiceCommandListener:
     def stop(self) -> None:
         self.enabled = False
         self.cancel()
+        if self._moon is not None:
+            self._moon.close()
         self.recorder.close()
         if self.echo is not None:
             self.echo.stop()
@@ -879,7 +885,7 @@ class VoiceCommandListener:
                 time.sleep(0.05)
             cut = quietest_point(audio, lo, need, sr)      # never in the middle of "Skyfall"
             try:
-                text = self.transcriber.transcribe(audio[:cut], partial=True)
+                text = self._caption_look(audio[:cut])
             except Exception as exc:  # noqa: BLE001 - never break listening over a look
                 log.debug("wake-word look failed: %s", exc)
                 return
@@ -912,12 +918,50 @@ class VoiceCommandListener:
         full = self.cfg.AUDIO_PREROLL_MS / 1000
         return None if quiet_for >= full else max(SHORT_PREROLL_S, quiet_for)
 
+    # ---- optional caption engine (Moonshine): everything about it is in these two helpers + three small
+    # hooks in _caption_loop / _wake_watch; with the default setting none of it runs.
+    def _caption_engine(self) -> Any:
+        """The Moonshine caption engine when CAPTION_ENGINE says so and it is loaded, else None (Parakeet)."""
+        if flag(self.cfg, "CAPTION_ENGINE") != "moonshine":
+            return None
+        if self._moon is None and not self._moon_state:
+            self._moon_state = "loading"
+            threading.Thread(target=self._load_moonshine, name="moonshine-load", daemon=True).start()
+        return self._moon
+
+    def _load_moonshine(self) -> None:
+        try:
+            import moonshine_stt  # noqa: PLC0415 - optional
+
+            self._moon = moonshine_stt.load_engine(progress=log.info)
+        except Exception as exc:  # noqa: BLE001 - never let a caption nicety break listening
+            log.warning("Moonshine captions unavailable: %s", exc)
+            self._moon = None
+        self._moon_state = "" if self._moon is not None else "failed"
+
+    def _caption_look(self, audio: np.ndarray) -> str:
+        """One short look at the start of a turn (the hands-free wake-word check)."""
+        engine = self._caption_engine()
+        if engine is not None:
+            try:
+                return engine.look(audio)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Moonshine look failed, using Parakeet: %s", exc)
+        return self.transcriber.transcribe(audio, partial=True)
+
     def _caption_loop(self, gen: int) -> None:
         """Live captions, like dictation in a chat app: what has settled is locked in, only the newest
         few seconds are re-read, and passes are spaced by how long the last one took."""
         sr = self.cfg.AUDIO_SAMPLE_RATE
         committed, chunk_start, shown = "", 0, ""
         pause = CAPTION_EVERY_S
+        engine = self._caption_engine()          # None: the Parakeet captions below
+        if engine is not None:
+            try:
+                engine.begin()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Moonshine captions failed to start, using Parakeet: %s", exc)
+                engine = None
         while self._phase == "recording" and gen == self._caption_gen:
             time.sleep(pause)
             audio = self.recorder.snapshot()
@@ -925,15 +969,20 @@ class VoiceCommandListener:
                 continue
             t0 = time.perf_counter()
             try:
-                if audio.size - chunk_start > CAPTION_COMMIT_S * sr:
-                    # Lock in the older part at its quietest moment (between words), once.
-                    cut = quietest_point(audio, chunk_start + int(CAPTION_CUT_MIN_S * sr), audio.size - sr, sr)
-                    piece = self.transcriber.transcribe(audio[chunk_start:cut], partial=True)
-                    committed = f"{committed} {piece}".strip()
-                    chunk_start = cut
-                live = self.transcriber.transcribe(audio[chunk_start:], partial=True)
+                if engine is not None:
+                    live = engine.update(audio)      # it keeps its own state: only the new audio is read
+                else:
+                    if audio.size - chunk_start > CAPTION_COMMIT_S * sr:
+                        # Lock in the older part at its quietest moment (between words), once.
+                        cut = quietest_point(audio, chunk_start + int(CAPTION_CUT_MIN_S * sr), audio.size - sr, sr)
+                        piece = self.transcriber.transcribe(audio[chunk_start:cut], partial=True)
+                        committed = f"{committed} {piece}".strip()
+                        chunk_start = cut
+                    live = self.transcriber.transcribe(audio[chunk_start:], partial=True)
             except Exception as exc:  # noqa: BLE001 - captions are a nicety: never break listening
                 log.debug("live caption failed: %s", exc)
+                if engine is not None:
+                    engine.end()
                 return
             # Keep the CPU free most of the time: wait at least as long as the pass took.
             pause = max(CAPTION_EVERY_S, CAPTION_DUTY * (time.perf_counter() - t0))
@@ -962,6 +1011,8 @@ class VoiceCommandListener:
                     show(text)
             if self.early_start and not self._early_text and not self._quiet and text:
                 self._maybe_start_early(text, audio, woke, gen)
+        if engine is not None:
+            engine.end()
 
     def key_turn_active(self) -> bool:
         """True while you're holding the talk key or button (not a hands-free turn)."""
