@@ -231,7 +231,7 @@ def _guide(rig: sr.Rig) -> Any:
     out = run_agent_task(rig, "show me where night light is", [
         [text("Pointing at Display."),
          batch({"type": "point", "element_id": "e1", "text": "Open Display", "number": 1}, expect_change=False)],
-        [finish("done", "Open Display first.")],
+        [finish("done", "Open Display first. Then switch Night light on.")],
     ])
     rig.say(out.message)
     rig.wait(6.0, "guide on screen")

@@ -335,7 +335,7 @@ def test_a_normal_reply_is_read_piece_by_piece_and_never_needs_the_fail_safe(
     clock = Clock()
     monkeypatch.setattr(sb, "_now", clock)
     rig = Rig(clock)
-    text = " ".join(f"Sentence number {i} says something worth reading out loud." for i in range(12))
+    text = " ".join(f"Sentence number {i} says something worth reading out loud." for i in range(6))
     rig.call("show_reply", text)
     seen = [rig.bar.text]
     for _ in range(4000):
@@ -346,7 +346,8 @@ def test_a_normal_reply_is_read_piece_by_piece_and_never_needs_the_fail_safe(
             break
     assert not rig.bar._live and rig.bar.expired == 0
     pieces = sb.reply_chunks(text, rig.bar._fits)
-    assert len(pieces) >= 3 and seen == pieces                         # every piece once, in order
+    assert len(pieces) >= 2 and seen == pieces                         # every piece once, in order
+    assert pieces[-1] != sb.TRUNCATED_NOTE                             # a normal reply is not cut
 
 
 # ---------------------------------------------------------------- the specific freezes found by probing
@@ -580,3 +581,31 @@ def test_a_service_tick_right_after_showing_never_hides_the_bar(
         assert rig.bar.isVisible() and rig.bar.text == "hello", f"hidden {dt * 1000:.0f} ms into its own fade-in"
     rig.bar._after_anim()                                # even a stray call for "faded out" must not hide a fade-in
     assert rig.bar.isVisible()
+
+
+def test_a_long_reply_is_cut_to_a_reading_budget_and_points_to_the_tray(
+        qapp: QApplication, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = Clock()
+    monkeypatch.setattr(sb, "_now", clock)
+    rig = Rig(clock)
+    text = " ".join(f"Sentence number {i} says something worth reading out loud." for i in range(80))
+    pieces = sb.reply_chunks(text, rig.bar._fits)
+    assert pieces[-1] == sb.TRUNCATED_NOTE and pieces[-2].endswith("\u2026")
+    assert sum(sb.piece_seconds(p) for p in pieces[:-1]) <= sb.MAX_READ_S + 1e-6
+    rig.call("show_reply", text)
+    rig.run(sb.MAX_READ_S + 12.0)
+    assert not rig.bar.isVisible()                        # gone well within a minute, with nothing to click
+    short = "Done. Opened Notepad."
+    assert sb.reply_chunks(short, rig.bar._fits) == [short]   # a short reply is untouched
+
+
+def test_the_bar_shows_the_same_cleaned_text_the_voice_reads(
+        qapp: QApplication, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = Clock()
+    monkeypatch.setattr(sb, "_now", clock)
+    rig = Rig(clock)
+    rig.call("show_reply", "**Bold** and `code`, see [docs](http://x.y/z) or https://a.b/c\n- one\n- two")
+    shown = rig.bar.text
+    assert not any(tok in shown for tok in ("**", "`", "](", "http", "- "))
+    assert "Bold and code" in shown and "docs" in shown
+    assert sb.display_text("## Title\nbody") == "Title. body."

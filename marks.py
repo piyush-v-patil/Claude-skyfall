@@ -23,6 +23,7 @@ from __future__ import annotations
 import itertools
 import math
 import os
+import re
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -550,7 +551,8 @@ class ReviewCard(_MarkWindow):
         return max(0.0, self.seconds - (time.monotonic() - self.started))
 
     def _headline(self) -> str:
-        return f"{self.title} in {math.ceil(self._left()) if self.started else int(self.seconds)} s"
+        title = re.sub(r"\s+in\s+\d+(?:\.\d+)?\s*s\b\.?$", "", self.title.strip()) or "Sending"
+        return f"{title} in {math.ceil(self._left()) if self.started else int(self.seconds)} s"
 
     @staticmethod
     def _hint() -> str:

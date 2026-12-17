@@ -45,6 +45,7 @@ from PySide6.QtWidgets import QWidget
 
 import fx
 import os_control as osc
+from speech_output import speakable
 
 MARGIN = 28                 # room for the soft shadow around the bar
 PAD_X, PAD_Y = 22.0, 12.0
@@ -67,7 +68,9 @@ LINGER_S = 1.4              # after the last chunk
 FADE_IN_MS = 220
 FADE_OUT_MS = 260
 FRAME_S = 0.016             # the animation's frame step while the bar fades in or out
-MAX_REPLY_PIECES = 8        # a very long reply: the first pieces are read, the full text stays in the capsule
+MAX_REPLY_PIECES = 8        # a very long reply: the first pieces are read, the full text stays in the tray
+MAX_READ_S = 28.0           # click-through bar: a reply pages at most about this long (the voice reads ~420 chars)
+TRUNCATED_NOTE = "The full reply is in the tray: Show last result."
 # The longest each kind of text may stay without being refreshed: nothing can ever be stuck on screen.
 LIFE_S = {"you": 30.0, "intent": 180.0, "reply": 120.0, "waiting": 125.0}
 _SENTENCE = re.compile(r"(?<=[.!?])\s+")
@@ -176,9 +179,37 @@ def protect(hwnd: int) -> None:
         osc.set_click_through(hwnd, True)
 
 
+def display_text(text: str) -> str:
+    """What the bar shows for a reply: the same cleaning the voice gets (no markdown marks, links turned into
+    "a link", lines made into sentences), but the whole text, never cut short."""
+    return speakable(text, limit=len(text) + 1)
+
+
+def piece_seconds(piece: str) -> float:
+    """How long the bar keeps a piece up (also what the pacing timer uses)."""
+    return max(MIN_CHUNK_S, len(piece) / READ_CPS)
+
+
+def within_reading_budget(pieces: list[str], fits: Any) -> list[str]:
+    """A long reply can't be dismissed (the bar ignores the mouse), so it never pages for minutes: keep the
+    first pieces that fit the budget, end the last with an ellipsis and say where the full text is."""
+    kept: list[str] = []
+    total = 0.0
+    for piece in pieces:
+        total += piece_seconds(piece)
+        if len(kept) >= MAX_REPLY_PIECES - 1 or (kept and total > MAX_READ_S):
+            break
+        kept.append(piece)
+    if len(kept) == len(pieces):
+        return pieces
+    kept[-1] = kept[-1].rstrip(" .,;:") + "\u2026"
+    note = TRUNCATED_NOTE if fits(TRUNCATED_NOTE) else "Full reply: tray, Show last result."
+    return [*kept, note]
+
+
 def reply_chunks(text: str, fits: Any) -> list[str]:
     """Split a reply into subtitle-sized pieces: whole sentences, merged while they fit two lines."""
-    text = " ".join(text.split())
+    text = " ".join(display_text(text).split())
     if not text:
         return []
     pieces: list[str] = []
@@ -202,9 +233,7 @@ def reply_chunks(text: str, fits: Any) -> list[str]:
             merged[-1] = f"{merged[-1]} {piece}"
         else:
             merged.append(piece)
-    if len(merged) > MAX_REPLY_PIECES:
-        merged = [*merged[:MAX_REPLY_PIECES - 1], merged[MAX_REPLY_PIECES - 1].rstrip(" .,;:") + "\u2026"]
-    return merged
+    return within_reading_budget(merged, fits)
 
 
 def one_line(text: str, f: QFont, width: float) -> bool:
@@ -448,7 +477,7 @@ class SubtitleBar(QWidget):
         self._set("reply", chunk, len(chunk))
         self._hold = hold
         if self.kind == "reply" and self._live:
-            self._chunk_at = _now() + max(MIN_CHUNK_S, len(chunk) / READ_CPS)
+            self._chunk_at = _now() + piece_seconds(chunk)
             self._arm()
 
     def _set(self, kind: str, text: str, stable: int) -> None:

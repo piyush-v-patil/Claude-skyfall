@@ -251,7 +251,7 @@ def test_sending_waits_for_the_countdown_and_can_be_cancelled(monkeypatch: pytes
     ui = MarksUI(review_answer=True)
     ex = _executor(monkeypatch, ui)
     res = ex.run(_batch({"type": "click", "element_id": "e1"}), _obs())
-    assert res[0].ok and ("review", ("Sending in 3 s", 3.0, (100, 100, 160, 130))) in ui.calls
+    assert res[0].ok and ("review", ("Sending", 3.0, (100, 100, 160, 130))) in ui.calls
     assert ex.input.log == [("click", (130, 115))]
     ui2 = MarksUI(review_answer=False)
     ex2 = _executor(monkeypatch, ui2)

@@ -158,8 +158,6 @@ def test_bug1_real_agent_text_is_on_one_surface_only(name: str) -> None:
     assert _dup_rules(af.run_agent_session(name, DEFAULT)) == []
 
 
-@pytest.mark.xfail(strict=False, reason="BUG-1b: a guide's reply repeats the mark it just pinned ('Open Display' / "
-                   "'Open Display first.')")
 def test_bug1b_guide_reply_does_not_repeat_the_pinned_note() -> None:
     assert _dup_rules(af.run_agent_session("agent_guide", DEFAULT)) == []
 
@@ -282,8 +280,6 @@ def test_bug7_a_stray_error_does_not_blank_the_progress_card() -> None:
     assert state in ("acting", "observing"), f"the task is running but the capsule says {state!r}"
 
 
-@pytest.mark.xfail(strict=False, reason="BUG-8: the bar shows the reply's raw markdown (**bold**, `code`, "
-                   "[text](url), bare URLs) while the voice reads speakable() of it")
 def test_bug8_markdown_is_not_shown_raw() -> None:
     with sr.fake_time() as clock:
         r = sr.Rig(clock, **DEFAULT)
@@ -349,9 +345,6 @@ def test_bug11_clearing_the_bar_fades_the_text_out() -> None:
     assert not blank
 
 
-@pytest.mark.xfail(strict=False, reason="BUG-12: a long reply is paged on the bar at reading speed for as long as "
-                   "it takes (3000 chars = minutes), long after the 420-char spoken version ends; it can't be dismissed "
-                   "(the bar is click-through) except by starting a new command")
 def test_bug12_a_long_reply_does_not_sit_on_screen_for_minutes() -> None:
     with sr.fake_time() as clock:
         r = sr.Rig(clock, **DEFAULT)
@@ -374,8 +367,6 @@ def test_bug13_the_startup_ready_pill_goes_away() -> None:
     assert state == "idle", f"60 s after startup the capsule still says {state!r}"
 
 
-@pytest.mark.xfail(strict=False, reason="BUG-14: the agent passes the title 'Sending in 3 s' to ui.review and the "
-                   "review card appends ' in N s' itself: the countdown card reads 'Sending in 3 s in 3 s'")
 def test_bug14_send_countdown_card_does_not_say_the_seconds_twice() -> None:
     import re
 

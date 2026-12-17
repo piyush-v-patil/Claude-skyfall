@@ -198,7 +198,7 @@ def test_the_agent_sends_nearby_controls_with_an_anchor() -> None:
 def test_the_send_review_shows_even_in_game_mode(qapp: QApplication) -> None:
     layer = _layer()
     layer.set_suppressed(True)
-    layer.show_review(Anchor(rect=(700, 400, 820, 430)), "Sending in 3 s", 3.0)
+    layer.show_review(Anchor(rect=(700, 400, 820, 430)), "Sending", 3.0)
     assert layer.review.isVisible() and layer.review_hl.isVisible()
     layer.set_suppressed(True)                                    # suppressing again keeps it up
     assert layer.review.isVisible()

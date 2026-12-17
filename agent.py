@@ -303,6 +303,7 @@ Never mix the two coordinate spaces.
 - After a task, point at the result only when it would be hard to find (a file saved into a long list, a setting deep in a page).
 - note on a click, hover or drag step: at most 6 words shown next to the target, only when they add something the user can't tell from your one-line status: which one or why ("Cheapest: 4,210", "Your 3 pm meeting"). Most steps need no note.
 - Never put passwords, codes or other secrets in a label or note.
+- The user sees your marks and your final sentence together: the sentence must add something the marks don't say (what to expect, the step after, a caveat) and never restate a mark's label ("Open Display" on the mark, then "Open Display first." in the sentence is a repeat).
 - Clicking a Send, Post, Reply or Submit button first shows the user a short countdown next to it. If they cancel, the task stops: don't retry the send.
 
 ## Efficient Windows habits
@@ -658,6 +659,7 @@ class ActionExecutor:
         self._last_mark_key: Any = None
         self._last_mark_at = -1e9
         self._notes_seen: set[tuple[str, str]] = set()
+        self._pin_texts: list[str] = []         # labels pinned during this task (see drop_pin_echo)
 
     # ------------------------------------------------------------- marks
     def new_task(self) -> None:
@@ -665,6 +667,13 @@ class ActionExecutor:
         "Wait for it to load" is worth saying again tomorrow), and the highlight rules start fresh."""
         self._notes_seen.clear()
         self._last_mark_key, self._last_mark_at = None, -1e9
+        self._pin_texts.clear()
+
+    def drop_pin_echo(self, message: str) -> str:
+        """The reply, minus a sentence that only repeats a mark (pinned this task or still on screen)."""
+        shown = self._ui_call("marks_shown") or []
+        pins = [*self._pin_texts, *(getattr(m, "text", "") for m in shown)]
+        return drop_pin_echo(message, pins)
 
     def _ui_call(self, name: str, *args: Any) -> Any:
         """An on-screen mark call: cosmetic, so a missing or failing overlay never fails a batch."""
@@ -756,7 +765,8 @@ class ActionExecutor:
         # countdown as a cancel, and the task pauses before anything is sent.
         try:
             hook = getattr(self.ui, "review", None)
-            ok = True if hook is None else bool(hook(where, f"Sending in {secs:g} s", secs))
+            # The card adds "in N s" itself (one source for the countdown): say only what is about to happen.
+            ok = True if hook is None else bool(hook(where, "Sending", secs))
             osc.InputController.check_abort()  # Esc Esc, new words or the mouse during the countdown
             return ok
         finally:
@@ -1052,6 +1062,7 @@ class ActionExecutor:
                 native = (nx, ny)
                 rec.update(target=how, native=[nx, ny], text=(step.text or "")[:POINT_TEXT_MAX])
                 anchor = self._anchor(obs, step.element_id, native, pin=True)
+                self._pin_texts.append((step.text or "").strip()[:POINT_TEXT_MAX])
                 mark_id = self._ui_call("point", anchor, (step.text or "").strip()[:POINT_TEXT_MAX], step.number)
                 detail = f"pointed ({mark_id})" if mark_id else "pointed"
             elif step.type == "clear_marks":
@@ -1128,6 +1139,27 @@ PAUSED_MESSAGE = "Paused because you moved the mouse. Say \u201ccontinue\u201d t
 PAUSED_TOOL_RESULT = ("Not finished: the user moved the mouse, so Skyfall paused here and the rest of this "
                       "batch did not run. Look at the screen again before acting.")
 RESUMABLE = ("needs_user", "limit", "paused", "interrupted")   # a follow-up within 5 minutes continues these
+
+
+_ECHO_FILLER = frozenset({"first", "now", "then", "next", "here", "there", "please", "just", "the", "a", "it",
+                          "this", "on", "at"})
+
+
+def drop_pin_echo(message: str, pins: list[str]) -> str:
+    """The user sees the marks and the reply together: a sentence that only repeats a mark's label ("Open
+    Display first.") adds nothing, so leave it out when the reply says more. A reply that is only the
+    echo stays (the user still needs an answer)."""
+    texts = [p for p in pins if p and p.strip()]
+    sentences = re.split(r"(?<=[.!?])\s+", message.strip())
+    if not texts or len(sentences) < 2:
+        return message
+    labels = [set(re.findall(r"\w+", t.lower())) for t in texts]
+    kept = []
+    for sentence in sentences:
+        words = {w for w in re.findall(r"\w+", sentence.lower()) if w not in _ECHO_FILLER}
+        if not (words and any(words <= label for label in labels)):
+            kept.append(sentence)
+    return " ".join(kept) if kept else message
 
 
 def ran_summary(results: list[StepResult]) -> str:
@@ -2170,6 +2202,8 @@ class SkyfallAgent:
             self._close_live()
             self.perception.grabber.release_active()
 
+        if status in ("done", "needs_user") and message and hasattr(self.executor, "drop_pin_echo"):
+            message = self.executor.drop_pin_echo(message)
         wall = now_ms() - t_start
         if conv is not None:
             self._end_conversation(conv, status)
