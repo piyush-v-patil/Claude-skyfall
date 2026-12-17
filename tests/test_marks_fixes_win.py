@@ -65,6 +65,8 @@ def test_unknown_keeps_a_pinned_mark_and_none_hides_it(qapp: QApplication) -> No
     assert pin.note.isVisible() and pin.rect == (700, 400, 820, 430)
     rect[0] = None
     layer._refresh_rects()
+    pin.extra["none_since"] -= mk.LOST_GRACE_S + 0.1              # gone for longer than a blip
+    layer._refresh_rects()
     assert not pin.note.isVisible()
     layer.close()
 

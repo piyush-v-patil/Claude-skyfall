@@ -660,6 +660,12 @@ class ActionExecutor:
         self._notes_seen: set[tuple[str, str]] = set()
 
     # ------------------------------------------------------------- marks
+    def new_task(self) -> None:
+        """A new command: notes may be shown again (a note is never repeated within one task, but
+        "Wait for it to load" is worth saying again tomorrow), and the highlight rules start fresh."""
+        self._notes_seen.clear()
+        self._last_mark_key, self._last_mark_at = None, -1e9
+
     def _ui_call(self, name: str, *args: Any) -> Any:
         """An on-screen mark call: cosmetic, so a missing or failing overlay never fails a batch."""
         hook = getattr(self.ui, name, None)
@@ -1942,6 +1948,8 @@ class SkyfallAgent:
         hold = meta.pop("hold_while", None)              # not logged: a function, not data
         if hasattr(self.executor, "hold_while"):
             self.executor.hold_while = hold if callable(hold) else None
+        if hasattr(self.executor, "new_task"):
+            self.executor.new_task()
         watch = self._start_cursor_watch()
         if watch is not None and callable(hold):
             watch.hold_while = hold                       # your hand on the talk button is not a takeover
