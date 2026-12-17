@@ -27,12 +27,14 @@ from typing import Any
 
 import numpy as np
 
+import smart_turn
 from audio_duck import AudioDucker
-from config import SkyfallConfig
+from config import SkyfallConfig, flag
 from echo_cancel import EchoCanceller
 from hands_free import Addressee, SpeechDetector, ends_mid_phrase
 from parakeet import Parakeet
 from telemetry import Stopwatch
+from turn_taking import Speculator, end_decision
 
 log = logging.getLogger("skyfall.voice")
 
@@ -568,6 +570,12 @@ class VoiceCommandListener:
         duck_mode = "mute" if cfg.AUDIO_DUCK_MODE == "auto" else cfg.AUDIO_DUCK_MODE
         self.ducker = AudioDucker(duck_mode, max_hold_s=cfg.AUDIO_MAX_SECONDS + 2)
         self.transcriber = Transcriber(cfg)
+        # Turn-taking (see turn_taking.py): speculative transcription at a pause, the optional
+        # "is the sentence finished?" model, and the last live caption (the words so far).
+        self._spec = Speculator(lambda audio: self.transcriber.transcribe(audio))  # noqa: PLW0108 - read at call time: the engine can be swapped
+        self._smart = smart_turn.Loader(threads=1)
+        self._pause_gen = 0               # bumped at every pause, resume and new turn: a stale decision is dropped
+        self._last_text = ""
         self._capture = speculative_capture
         self._on_command = on_command
         self._on_state = on_state
@@ -583,6 +591,7 @@ class VoiceCommandListener:
         self.hands_free = bool(cfg.HANDS_FREE)
         self.detector = SpeechDetector(cfg.AUDIO_SAMPLE_RATE)
         self.addressee = Addressee(cfg.HANDS_FREE_WAKE_WORD, cfg.HANDS_FREE_FOLLOWUP_S)
+        self.addressee.echo_check = lambda: bool(flag(cfg, "ECHO_TEXT_DROP"))
         self._auto = False
         self._quiet = False
         self._reject_pending = False
@@ -662,9 +671,28 @@ class VoiceCommandListener:
         except Exception:  # noqa: BLE001
             return False
 
+    def _wants_pauses(self) -> bool:
+        """Does any enabled option need to know about pauses inside a turn?"""
+        cfg = self.cfg
+        return bool(flag(cfg, "SPECULATIVE_DECODE") or flag(cfg, "QUICK_END") or flag(cfg, "END_OF_TURN") == "smart")
+
     def _on_block(self, mono: np.ndarray) -> None:
         """Audio thread: cheap arithmetic only; anything heavier happens on the hands-free thread."""
-        if not self.enabled or not self.listening_hands_free:
+        if not self.enabled:
+            return
+        hf = self.listening_hands_free
+        pauses = self._wants_pauses()
+        if not hf and not pauses:
+            return
+        self.detector.adaptive = bool(flag(self.cfg, "ADAPTIVE_NOISE_FLOOR"))
+        self.detector.pause_events = pauses
+        if not hf:
+            # Push-to-talk only: the detector just watches for pauses inside your turn (to start the
+            # transcription early). It never starts or ends a turn here: the key does that.
+            self.detector.strict = False
+            event = self.detector.feed(mono)
+            if event in ("pause", "resume"):
+                self._hf_events.put((event, False))
             return
         speaking = self._skyfall_speaking()
         echo_ok = self.echo is not None and self.echo.active
@@ -701,6 +729,10 @@ class VoiceCommandListener:
                     self._auto_start(speaking)
                 elif event == "end":
                     self._auto_end()
+                elif event == "pause":
+                    self._on_pause()
+                elif event == "resume":
+                    self._on_resume()
                 else:
                     self._auto_cancel()
             except Exception:
@@ -727,6 +759,63 @@ class VoiceCommandListener:
                 return
         self.on_release(postroll=False)
 
+    # ------------------------------------------------------------ pauses inside a turn
+    def _on_pause(self) -> None:
+        """You paused (a moment of quiet inside the turn): start on the text now, and see whether the
+        turn is already over. Never for a turn that isn't known to be for Skyfall."""
+        with self._state_lock:
+            if self._phase != "recording" or self._quiet:
+                return
+            auto = self._auto
+            self._pause_gen += 1
+            gen = self._pause_gen
+        audio = self.recorder.snapshot()
+        if flag(self.cfg, "SPECULATIVE_DECODE"):
+            self._spec.start(audio)
+        smart = flag(self.cfg, "END_OF_TURN") == "smart"
+        if auto and (smart or flag(self.cfg, "QUICK_END")):
+            threading.Thread(target=self._end_check, args=(gen, audio, smart), name="end-check",
+                             daemon=True).start()
+
+    def _on_resume(self) -> None:
+        """You carried on: anything started at the pause is stale."""
+        with self._state_lock:
+            self._pause_gen += 1
+        self._spec.cancel()
+        self.detector.hold = False
+
+    def _end_check(self, gen: int, audio: np.ndarray, smart: bool) -> None:
+        """At a pause in a hands-free turn: is it already over? (turn_taking.end_decision)"""
+        try:
+            text: str | None = None
+            if flag(self.cfg, "SPECULATIVE_DECODE"):
+                text = self._spec.peek(timeout_s=1.2)          # waits for the decode that just started
+            if text is None:
+                text = self._last_text
+            p = None
+            if smart:
+                model = self._smart.get()
+                if model is not None:
+                    p = model.probability(audio)
+            decision = end_decision(text, p, terminal_gate=bool(flag(self.cfg, "QUICK_END")), smart=smart)
+        except Exception:
+            log.debug("end check failed", exc_info=True)
+            return
+        if gen != self._pause_gen:
+            return                                              # you carried on meanwhile
+        if decision == "end":
+            self._commit_early(gen)
+        elif decision == "hold":
+            self.detector.hold = True                           # the sentence sounds unfinished: wait longer
+
+    def _commit_early(self, gen: int) -> None:
+        with self._state_lock:
+            if gen != self._pause_gen or self._phase != "recording" or not self._auto:
+                return
+        self.detector.reset()                   # the detector must start the next turn afresh
+        log.info("turn ended at a pause (complete command)")
+        self.on_release(postroll=False)
+
     def _auto_cancel(self) -> None:
         """A turn that turned out too short to be speech (a cough, a knock): forget it quietly."""
         with self._state_lock:
@@ -734,6 +823,7 @@ class VoiceCommandListener:
                 return
             self.recorder.stop()
             self._spec_future = None
+            self._spec.cancel()
             self._phase = "idle"
             self._auto = False
             quiet, self._quiet = self._quiet, False
@@ -820,6 +910,10 @@ class VoiceCommandListener:
             self._pressed_at = time.perf_counter()
             self._auto, self._quiet = auto, quiet
             self._early_text = ""
+            self._pause_gen += 1
+            self._last_text = ""
+            self._spec.new_turn()
+            self.detector.hold = False
             if self.transcriber.offloaded:
                 self._pool.submit(self.transcriber.restore_gpu)
             if not auto and self._should_duck():
@@ -938,6 +1032,7 @@ class VoiceCommandListener:
             # Keep the CPU free most of the time: wait at least as long as the pass took.
             pause = max(CAPTION_EVERY_S, CAPTION_DUTY * (time.perf_counter() - t0))
             text = f"{committed} {live}".strip()
+            self._last_text = text
             woke = False
             if self._auto:
                 # Hands-free: wait longer before ending the turn if the words so far stop mid-phrase.
@@ -978,7 +1073,7 @@ class VoiceCommandListener:
         reason = ""
         if self._auto:
             # Only for a turn that is plainly for Skyfall, never Skyfall hearing itself.
-            if self.addressee.is_echo(text):
+            if self.addressee.echo_check() and self.addressee.is_echo(text):     # type: ignore[operator]
                 return
             if woke:
                 reason = "wake"
@@ -1029,6 +1124,16 @@ class VoiceCommandListener:
                 self._on_state("transcribing", {})
             self._pool.submit(self._finish, spec, held_ms, self._pending, postroll)
 
+    def _final_text(self, audio: np.ndarray) -> tuple[str, bool]:
+        """The text of the whole turn: the speculative decode started at a pause if it still applies
+        (speech didn't resume), else a fresh one. -> (text, used the speculative one)."""
+        if not audio.size:
+            return "", False
+        text = self._spec.text_for(audio)
+        if text is not None:
+            return text, True
+        return self.transcriber.transcribe(audio), False
+
     def _finish(self, spec: Future, held_ms: float, cancelled: threading.Event, postroll: bool) -> None:
         if (postroll and still_speaking(self.recorder.snapshot(), self.cfg.AUDIO_SAMPLE_RATE)
                 and cancelled.wait(self.cfg.AUDIO_POSTROLL_MS / 1000)):
@@ -1054,7 +1159,7 @@ class VoiceCommandListener:
             self._phase = "transcribing"
         try:
             with Stopwatch() as sw:
-                text = self.transcriber.transcribe(audio) if audio.size else ""
+                text, speculated = self._final_text(audio)
         except Exception as exc:
             log.exception("transcription failed")
             with self._state_lock:
@@ -1089,6 +1194,8 @@ class VoiceCommandListener:
             meta = {"stt_ms": sw.ms, "speech_ms": held_ms, "stt_device": self.transcriber.device,
                     "mic_peak": round(float(np.max(np.abs(audio))), 3), "mic_dropped": dropped,
                     "hands_free": auto}
+            if speculated:
+                meta["speculative"] = True      # the text was ready before the turn ended
             if auto:
                 meta["addressed"] = self.addressee.reason       # wake | session | window
             if early:

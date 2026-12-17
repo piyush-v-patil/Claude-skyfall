@@ -203,7 +203,8 @@ class SkyfallConfig:
     SCREENSHOT_DETAIL: str = "standard"   # standard: today's size. efficient: smaller (fewer tokens)
     OCR_FALLBACK: str = "off"             # off | auto: read text on screen when Windows gives few controls
     END_OF_TURN: str = "classic"          # classic: fixed silence. smart: also asks a small model if you're done
-    SPECULATIVE_DECODE: bool = False      # start transcribing at a short pause; discard if you go on
+    SPECULATIVE_DECODE: bool = True       # start transcribing at a short pause; discard if you go on
+    QUICK_END: bool = True                # a complete "volume up" / "next" / "stop" ends the turn at once
     ADAPTIVE_NOISE_FLOOR: bool = True     # hands-free: the speech threshold follows the room's noise
     CAPTION_ENGINE: str = "parakeet"      # parakeet | moonshine (lighter live captions; needs a download)
     FUZZY_APP_NAMES: bool = True          # fix misheard app names against your Start-menu apps

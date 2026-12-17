@@ -150,7 +150,7 @@ def ensure_model(progress: Callable[[str], None] | None = None) -> Path:
         progress(f"downloading the end-of-turn model ({MODEL_SIZE / 1e6:.0f} MB)")
     part = dest.with_suffix(dest.suffix + ".part")
     digest = hashlib.sha256()
-    req = urllib.request.Request(MODEL_URL, headers={"User-Agent": "Claude-Skyfall"})  # noqa: S310
+    req = urllib.request.Request(MODEL_URL, headers={"User-Agent": "Claude-Skyfall"})
     with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as fh:  # noqa: S310
         while chunk := resp.read(1 << 20):
             digest.update(chunk)
