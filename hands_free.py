@@ -42,6 +42,7 @@ SILENCE_END_SHORT_S = 0.9      # ...but after only a word or two people often pa
 SILENCE_END_MID_PHRASE_S = 1.2  # ...and longer still when the words so far stop mid-phrase
 SHORT_UTTERANCE_S = 0.8
 MIN_SPEECH_S = 0.3             # less voiced sound than this in a whole turn: a cough, a click
+PAUSE_S = 0.20                 # quiet this long inside a turn is a "pause" (speculative transcription starts)
 START_RATIO = 3.2              # frame RMS over the noise floor to count as speech (about +10 dB)
 CONTINUE_RATIO = 2.0           # once talking, a lower bar (about +6 dB) keeps soft word endings
 ABS_FLOOR = 10 ** (-58 / 20)   # never treat anything quieter than -58 dBFS as speech
@@ -75,6 +76,10 @@ class SpeechDetector:
         self.in_turn = False
         self.strict = False                   # Skyfall is speaking: ask for more before calling it speech
         self.mid_phrase = False               # the live caption so far ends like "... and" (set by the listener)
+        self.hold = False                     # the end-of-turn model says the sentence isn't finished (listener)
+        self.adaptive = True                  # False: the room's noise level is learned once, at the start
+        self.pause_events = False             # True: also return "pause" / "resume" (see feed)
+        self._paused = False
         self._recent: deque[tuple[bool, float]] = deque(maxlen=int(BARGE_IN_WINDOW_S / FRAME_S))
         self._start_frames: list[tuple[bool, float]] = []      # what started the current turn
         self._turn_level = 0.0                # how loud this turn's speech is (slow peak follower)
@@ -86,6 +91,8 @@ class SpeechDetector:
     def reset(self) -> None:
         self.in_turn = False
         self.mid_phrase = False
+        self.hold = False
+        self._paused = False
         self._silence = self._voiced = self._length = 0.0
         self._turn_level = 0.0
         self._recent.clear()
@@ -119,6 +126,8 @@ class SpeechDetector:
     def _learn(self, rms: float, k_up: float = NOISE_UP) -> None:
         if rms < DIGITAL_SILENCE:
             return
+        if not self.adaptive and self._warm >= WARMUP_S:
+            return                            # fixed: what the room sounded like at the start is what counts
         k = NOISE_DOWN if rms < self.floor else k_up
         self.floor = max(1e-6, self.floor + k * (rms - self.floor))
 
@@ -155,9 +164,12 @@ class SpeechDetector:
             if self._length >= MAX_TURN_S:
                 self.reset()
                 return "end"
+            if self._paused:
+                self._paused = False
+                return "resume"               # you carried on after a pause: whatever it started is stale
             return None
         self._silence += dt
-        if self.mid_phrase:
+        if self.mid_phrase or self.hold:
             end_after = SILENCE_END_MID_PHRASE_S
         elif self._voiced < SHORT_UTTERANCE_S:
             end_after = SILENCE_END_SHORT_S
@@ -167,6 +179,10 @@ class SpeechDetector:
             voiced = self._voiced
             self.reset()
             return "end" if voiced >= MIN_SPEECH_S else "cancel"
+        if (self.pause_events and not self._paused and self._silence >= PAUSE_S
+                and self._voiced >= MIN_SPEECH_S):
+            self._paused = True
+            return "pause"                    # the first moment of quiet: time to start working on the text
         return None
 
 
@@ -217,6 +233,7 @@ class Addressee:
 
     def __init__(self, wake_word: str = "Skyfall", followup_s: float = 10.0,
                  clock: object = time.monotonic, session_idle_s: float = SESSION_IDLE_S) -> None:
+        self.echo_check: object = lambda: True    # the listener points this at the ECHO_TEXT_DROP setting
         self.wake = _squash(wake_word) or "skyfall"
         self.followup_s = followup_s
         self.session_idle_s = session_idle_s
@@ -333,7 +350,7 @@ class Addressee:
     def accept(self, text: str, window_ok: bool = True) -> str | None:
         """The command to run, "" for the wake word alone, or None: not for Skyfall (drop it).
         Sets ``reason``: "wake", "session" or "window"."""
-        if self.is_echo(text):
+        if self.echo_check() and self.is_echo(text):     # type: ignore[operator]
             return None                         # Skyfall hearing itself
         woke, rest = self.strip_wake(text)
         if woke:
