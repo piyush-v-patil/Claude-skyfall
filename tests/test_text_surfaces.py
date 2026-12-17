@@ -102,7 +102,7 @@ def test_live_words_settle_and_replies_are_paced(qapp: QApplication) -> None:
     pieces = [bar.text, *bar._chunks]
     assert len(pieces) > 1 and " ".join(pieces) == " ".join(reply.split())
     assert all(bar._fits(p) for p in pieces)                     # each fits three lines
-    assert bar._chunk_timer.interval() >= sb.MIN_CHUNK_S * 1000
+    assert bar._chunk_at is not None and bar._chunk_at - sb._now() >= sb.MIN_CHUNK_S - 0.1   # paced, not rushed
     w, _h = bar.content_size()
     assert w <= sb.MAX_W                                          # never a full-width banner
     short = sb.SubtitleBar()

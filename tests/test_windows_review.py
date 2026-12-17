@@ -65,7 +65,7 @@ def test_bar_resets_its_size_for_new_text_and_after_hiding(qapp: QApplication) -
     wide = bar.box_size()[0]
     bar.show_user("hi")                                          # a new kind of text: its own size
     assert bar.box_size()[0] < wide
-    bar._reveal = 0.0
+    bar._reveal = bar._target = 0.0                              # fully faded out
     bar._after_anim()                                            # hidden: starts fresh next time
     assert bar._box is None and bar._area is None
 
@@ -105,7 +105,7 @@ def test_bar_stays_on_the_screen_it_appeared_on(qapp: QApplication, monkeypatch:
     bar.show_intent("Opening Spotify and searching")
     bar.set_status("Working")
     assert bar.pos() == first and bar.x() < 1600
-    bar._reveal = 0.0
+    bar._reveal = bar._target = 0.0                              # fully faded out
     bar._after_anim()
     bar.show_intent("Next task")                                 # a fresh appearance follows the pointer
     assert bar.x() >= 1600
