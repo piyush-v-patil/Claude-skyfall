@@ -71,8 +71,9 @@ from PySide6.QtWidgets import QLineEdit, QMenu, QPushButton, QSystemTrayIcon, QW
 import fx
 import os_control as osc
 from cursor_label import ClickRing
-from marks import MarksLayer, ShownMarks, logical_rect
+from marks import MarksLayer, ShownMarks
 from marks_api import Anchor, MarkInfo
+from subtitles import MARGIN as BAR_MARGIN
 from subtitles import SubtitleBar
 
 CANVAS_W = 620
@@ -91,6 +92,7 @@ ORB_CORE = "#FFE0C2"
 N_BARS = 15
 TOAST_MAX_W = 520.0  # long results wrap onto more lines at this width
 TOOLS_H = 44
+COMPACT_W = 64.0          # split mode: a result is just a status icon; the words are in the top bar
 BREATH_INTERVAL_MS = 100     # the resting orb breathes at 10 fps: slow motion needs no more
 BREATH_S = 25.0              # then it holds still until something happens
 
@@ -176,6 +178,7 @@ class OverlayWindow(QWidget):
     stop_requested = Signal()
     confirm_resolved = Signal(bool)
     suppressed_changed = Signal(bool)          # game mode: on-screen marks hide too
+    layout_changed = Signal()                  # the capsule's size changed (the top bar makes room)
 
     def __init__(self, accent: str, position: str, autohide_s: float,
                  idle_handle: bool = True, hint: str = "", style: str = "refined") -> None:
@@ -224,7 +227,10 @@ class OverlayWindow(QWidget):
         self._voice_result = False
         self._editing_voice = ""
         self.last_result: tuple[str, str] | None = None
-        # "split" text surfaces: words go to the top subtitles, the capsule keeps a short status.
+        # "split" text surfaces. One rule, so nothing is ever said twice: the top bar owns all prose (your
+        # words, Claude's intent, the reply, a question, an error); the capsule owns status only: the
+        # orb/dot/waveform, the model chip, the step list with progress and Stop, Allow/Deny, the
+        # command bar, and for a finished task just its icon plus the Copy / Pin / Reply / Retry buttons.
         self.compact_text = False
         self.full_text = ""
 
@@ -324,8 +330,6 @@ class OverlayWindow(QWidget):
 
     def _expand(self) -> None:
         self.expanded = not self.expanded
-        if self.compact_text and self.full_text and self._is_toast():
-            self.headline = self.full_text if self.expanded else compact_line(self.full_text)
         self.expand_btn.setText("Compact" if self.expanded else "Expand")
         self._scroll = 0.0
         self._set_toast_hover(self.hover)
@@ -425,6 +429,8 @@ class OverlayWindow(QWidget):
         w, _text_w, text_h, line_h = self._text_box()
         pad = (PILL_H - line_h) / 2
         h = PILL_H if text_h <= line_h + 1 else min(text_h + 2 * pad, CANVAS_H - 2 * MARGIN - 12)
+        if self.compact_text and not (self.headline or self.subline):
+            w = COMPACT_W + self._chip_w()       # status only: an icon (and the model chip), no text
         if self._tools_visible():
             return max(456.0, w), min(h + TOOLS_H, CANVAS_H - 2 * MARGIN - 12)
         return w, float(h)
@@ -479,6 +485,7 @@ class OverlayWindow(QWidget):
         self._place_children()
         self._update_mask()
         self.update()
+        self.layout_changed.emit()        # the top bar glides with the capsule's height
 
     def _on_rise(self, v: Any) -> None:
         self._rise = 1.0 - float(v)
@@ -496,6 +503,8 @@ class OverlayWindow(QWidget):
         x = int(r.left() + 14)
         for button, width in zip(self.tools, (68, 60, 82, 103, 66, 64), strict=True):
             show = visible
+            if button is self.expand_btn and self.compact_text:
+                show = False               # the reply is whole in the top bar; Copy copies all of it
             if button is self.retry_btn:
                 show = show and bool(self._result_command) and self.state != "question"
             if button is self.reply_btn:
@@ -611,14 +620,14 @@ class OverlayWindow(QWidget):
         if state == "ready":
             self.headline, self.subline = msg or "Ready", ""
         elif state == "listening":
-            self.headline = "Listening"
+            self.headline = "" if self.compact_text else "Listening"     # the bar's status word says it
             self.levels = [0.0] * len(self.levels)
         elif state == "transcribing":
-            self.headline = "Transcribing"
+            self.headline = "" if self.compact_text else "Transcribing"
         elif state == "thinking":
             self.headline = ""
             cmd = str(info.get("command", "")).strip()
-            self.subline = f"“{cmd}”" if cmd else "Thinking…"
+            self.subline = "" if self.compact_text else (f"“{cmd}”" if cmd else "Thinking…")
             model = str(info.get("model", ""))
             chip = model.replace("claude-", "").replace("-", " ").upper()
             self.model_chip = chip.replace(" 5 5", " 5.5")
@@ -627,12 +636,12 @@ class OverlayWindow(QWidget):
             if prev == "confirm":
                 self.headline, self.subline = self._saved_text
         elif state == "observing":
-            self.headline, self.subline = "", "Checking the screen…"
+            self.headline, self.subline = "", ("" if self.compact_text else "Checking the screen…")
         elif state in TERMINAL_STATES:
             self.headline = msg or {"done": "Done", "stopped": "Stopped"}.get(state, state.capitalize())
             self.full_text = self.headline
-            if self.compact_text:
-                self.headline = compact_line(self.headline)     # the whole text is in the subtitles
+            if self.compact_text and state != "ready":
+                self.headline = ""             # the whole text is in the top bar; the capsule keeps the icon
             self.subline = ""
             self.steps = []
             self._hide_confirm()
@@ -653,7 +662,7 @@ class OverlayWindow(QWidget):
         """Long answers stay up long enough to read (about 4 words a second)."""
         if self.state == "ready":
             return 2600
-        words = len(self.headline.split())
+        words = len((self.headline or self.full_text).split())
         ms = max(float(self.autohide_ms), 1800.0 + 260.0 * words)
         if self.state == "question":
             ms *= 1.6
@@ -799,6 +808,8 @@ class OverlayWindow(QWidget):
         self.btn_deny.hide()
 
     def append_text(self, delta: str) -> None:
+        if self.compact_text:
+            return                       # Claude's words are the top bar's, not the capsule's
         line = (self.headline + delta).replace("\n", " ").strip()
         self.headline = line[-160:]
         if self.state == "thinking":
@@ -910,7 +921,8 @@ class OverlayWindow(QWidget):
         elif st in ("listening", "transcribing"):
             if self.style == "island":
                 self._paint_dot(p, QPointF(r.left() + 20, r.center().y()), self.accent, pulse=False)
-                label = self.caption or ("Listening" if st == "listening" else "Got it")
+                label = self.caption or ("" if self.compact_text else
+                                         ("Listening" if st == "listening" else "Got it"))
                 text_w = r.width() - 34 - 18 - BARS_COMPACT_W - 12
                 self._paint_caption(p, QRectF(r.left() + 34, r.top(), text_w, PILL_H), label, bold=not self.caption)
                 self._paint_bars(p, r, right=r.right() - 18, color=self.accent, max_h=16.0)
@@ -1458,6 +1470,16 @@ class OverlayWindow(QWidget):
         is_dim = not self.headline
         font = self._text_font()
         p.setFont(font)
+        if self.compact_text and self._is_toast() and not main:
+            # Split mode: the reply is in the top bar. While the buttons show, say which command this was
+            # (the bar doesn't) instead of leaving the row empty.
+            if self._tools_visible() and self._result_command:
+                avail = max(0.0, r.right() - 18 - text_left)
+                p.setPen(TEXT_DIM)
+                p.drawText(QRectF(text_left, r.top(), avail, PILL_H), Qt.AlignmentFlag.AlignVCenter,
+                           QFontMetricsF(font).elidedText(f"\u201c{self._result_command}\u201d",
+                                                          Qt.TextElideMode.ElideRight, avail))
+            return
         if is_dim:
             # Shimmer sweeping across "Thinking..." / "Looking...".
             avail = r.right() - 18 - text_left - chip_w
@@ -1781,6 +1803,7 @@ class OverlayController(QObject):
         self.on_confirm_needed: Callable[[str, str], None] | None = None
         self._sig_call.connect(lambda fn: fn())
         self.window = OverlayWindow(accent, position, autohide_s, idle_handle=idle_handle, hint=hint, style=style)
+        self._position = position
         self._on_command = on_command
         self._confirm_event: threading.Event | None = None
         self._confirm_result = False
@@ -1799,7 +1822,9 @@ class OverlayController(QObject):
             self.subtitles.scale = text_scale
             self.window.compact_text = True
             if position == "top_center":
-                self.subtitles.top_offset = 78      # below the capsule
+                # The bar sits below the capsule, wherever the capsule's height is now (and follows it).
+                self.window.layout_changed.connect(self._sync_bar_offset)
+                self._sync_bar_offset()
             self._sig_state.connect(self._route_state)
             self._sig_text.connect(self._route_text)
             self._sig_caption.connect(self._route_caption)
@@ -1819,7 +1844,8 @@ class OverlayController(QObject):
         self._review_lock = threading.Lock()
         self._review_event: threading.Event | None = None
         self._review_result = True
-        self._sig_text.connect(self.window.append_text)
+        if text_surfaces != "split":
+            self._sig_text.connect(self.window.append_text)     # split: Claude's words are the top bar's
         self._sig_plan.connect(self.window.set_plan)
         self._sig_plan_add.connect(self.window.add_step)
         self._sig_step.connect(self.window.set_step)
@@ -1839,7 +1865,7 @@ class OverlayController(QObject):
         act_stop = QAction("Stop current task   Esc Esc", menu)
         act_stop.triggered.connect(on_stop)
         act_last = QAction("Show last result", menu)
-        act_last.triggered.connect(self.window.show_last_result)
+        act_last.triggered.connect(self.show_last_result)
         act_logs = QAction("Open logs folder", menu)
         act_logs.triggered.connect(on_open_logs)
         act_quit = QAction("Quit Claude-Skyfall", menu)
@@ -1889,6 +1915,9 @@ class OverlayController(QObject):
                 sub.clear()                         # you started talking: the old answer goes
         elif name == "thinking":
             self._intent_fresh = True
+            cmd = str(info.get("command") or "").strip()
+            if cmd and sub.kind != "you":
+                sub.show_intent(cmd)               # typed or instant commands: the bar says what was asked
         elif name in TERMINAL_STATES and name != "ready":
             msg = str(info.get("message") or "")
             if msg:
@@ -1926,12 +1955,37 @@ class OverlayController(QObject):
             self.click_ring.flash_at_native(x, y)
 
     # ------------------------------------------------------- on-screen marks
+    def _sync_bar_offset(self) -> None:
+        """Top-of-screen capsule: keep the bar just under it, following the capsule's height as it animates."""
+        if self.subtitles is not None and self._position == "top_center":
+            self.subtitles.set_top_offset(int(round(self.window._pill_h)) + 14)   # noqa: SLF001
+
     def _mark_avoid(self) -> list[QRectF]:
-        """Marks never cover the capsule or the top bar."""
-        rects = [logical_rect(self.window)]
-        if self.subtitles is not None:
-            rects.append(logical_rect(self.subtitles))
+        """Marks never cover what is actually drawn: the capsule's pill and the top bar's box (their
+        windows are much bigger than that: a transparent canvas with room for shadows)."""
+        rects: list[QRectF] = []
+        w = self.window
+        if w.isVisible() and w.windowOpacity() > 0.05:
+            g, pr = w.geometry(), w._pill_rect()     # noqa: SLF001
+            rects.append(QRectF(g.x() + pr.x() - 12, g.y() + pr.y() - 12, pr.width() + 24, pr.height() + 24))
+        sub = self.subtitles
+        if sub is not None and sub.isVisible() and sub.text:
+            g = sub.geometry()
+            bw, bh = sub.box_size()
+            rects.append(QRectF(g.x() + (g.width() - bw) / 2 - 8, g.y() + BAR_MARGIN - 8, bw + 16, bh + 16))
         return [r for r in rects if not r.isEmpty()]
+
+    def show_last_result(self) -> None:
+        """Tray "Show last result" and clicking a notification: through the same routing as a live
+        result, so the top bar shows the words (the capsule alone shows only the status icon)."""
+        def show() -> None:
+            w = self.window
+            if w.last_result is None or not (w._is_toast() or w.state in ("idle", "ready")):   # noqa: SLF001
+                return
+            state, text = w.last_result
+            self._sig_state.emit(state, {"message": text, "command": w._result_command,   # noqa: SLF001
+                                         "voice": w._voice_result})                         # noqa: SLF001
+        self.call_soon(show)
 
     def set_marks_mode(self, mode: str) -> None:
         """Settings: "smart", "asked" or "off" (safe from any thread)."""
@@ -2099,7 +2153,7 @@ class OverlayController(QObject):
     def _notice_clicked(self) -> None:
         # Clicking a notification brings the answer back on screen (a pending Allow / Deny card already is).
         if getattr(self, "_last_notice", "") != "confirm":
-            self.window.show_last_result()
+            self.show_last_result()
 
     def mark_update_available(self, available: bool) -> None:
         if self.act_update is not None:

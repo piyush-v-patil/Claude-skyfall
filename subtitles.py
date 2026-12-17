@@ -214,6 +214,13 @@ class SubtitleBar(QWidget):
         self.paint_ms = 0.0
 
     # ------------------------------------------------------------------ API
+    def set_top_offset(self, px: int) -> None:
+        """Room above the bar when the capsule sits at the top of the screen (it changes height)."""
+        if px != self.top_offset:
+            self.top_offset = px
+            if self.isVisible():
+                self._place()
+
     def set_status(self, status: str) -> None:
         """The small word above the text."""
         if status != self.status:
