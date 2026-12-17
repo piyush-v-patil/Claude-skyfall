@@ -1,0 +1,6 @@
+# The QA harness is test tooling: imports are done where they are used (they need Qt up first), and the
+# command-line report writes under the scratchpad.
+extend = "../../ruff.toml"
+
+[lint]
+extend-ignore = ["PLC0415", "S108", "B007", "PLW0108", "SIM905", "E501"]
