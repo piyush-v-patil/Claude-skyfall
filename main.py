@@ -197,6 +197,11 @@ class SkyfallApp:
             self.quick.start()
             self.agent.executor.opener = self.quick
 
+        # ---- integr: the local-model tier (inert unless switched on) and the control server (off by default)
+        self.local_planner = None
+        self.control = None
+        self._start_integrations()
+
         self.ui.window.correction_submitted.connect(self._learn_correction)
         self.hotkeys.start()
 
@@ -642,7 +647,12 @@ class SkyfallApp:
                 return True
             return False                        # anything else: Claude handles it as usual
         if plan is None:
-            return self._try_open_then(text, source)
+            if self._try_open_then(text, source):
+                return True
+            planner = getattr(self, "local_planner", None)       # optional small local model (integr)
+            if planner is not None and planner.eligible(text):
+                return self._start_local_plan(text, source, planner)
+            return False
         target = self.perception.target_window()
         self.speaker.stop()
 
@@ -669,6 +679,82 @@ class SkyfallApp:
             self.speaker.say("", sound="done")
 
         threading.Thread(target=run, name="quick-command", daemon=True).start()
+        return True
+
+    # ---------------------------------------------- integr: local model tier and control server
+    def _start_integrations(self) -> None:
+        import config as config_mod  # noqa: PLC0415
+
+        cfg = self.cfg
+        if self.quick is not None:
+            from local_model import LocalPlanner  # noqa: PLC0415
+
+            self.local_planner = LocalPlanner(lambda name: config_mod.flag(cfg, name), self.quick.match)
+            self.local_planner.start()                # a background check, only if it is switched on
+        if config_mod.flag(cfg, "CONTROL_SERVER"):
+            self._start_control_server()
+
+    def _start_control_server(self) -> None:
+        import config as config_mod  # noqa: PLC0415
+        from control_server import TOKENS, AppBridge, ControlServer  # noqa: PLC0415
+
+        cfg = self.cfg
+
+        def dry_run() -> bool:
+            return bool(config_mod.flag(cfg, "CONTROL_SERVER_DRY_RUN"))
+
+        def on_event(kind: str, data: dict) -> None:           # tool names and outcomes only, never a body
+            self.session.event(kind, **data)
+
+        server_ref: list[ControlServer] = []
+        bridge = AppBridge(agent=self.agent, perception=self.perception, ui=self.ui, session=self.session,
+                           busy=self._busy, lifecycle=self._lifecycle, dry_run=dry_run,
+                           port=lambda: server_ref[0].port if server_ref else cfg.CONTROL_SERVER_PORT)
+        server = ControlServer(bridge, TOKENS, cfg.CONTROL_SERVER_PORT, dry_run, on_event)
+        server_ref.append(server)
+        try:
+            server.start()
+        except OSError as exc:
+            self.log.warning("control server could not start: %s", exc)
+            _show_notice(self.ui, f"Control server could not start (port {cfg.CONTROL_SERVER_PORT} in use?)",
+                         "error")
+            return
+        self.control = server
+        self.log.info("control server on (%s)", "dry run" if dry_run() else "can operate the PC")
+
+    def _start_local_plan(self, text: str, source: str, planner: Any) -> bool:
+        """Ask the small local model about a short command, off the UI thread (it can take up to 1.5 s). It acts
+        only when it is sure and the target exists; otherwise Claude gets the command as usual."""
+        target = self.perception.target_window()
+        self.speaker.stop()
+
+        def run() -> None:
+            t0 = time.perf_counter()
+            try:
+                plan = planner.plan(text)
+            except Exception:
+                self.log.exception("local model failed")
+                plan = None
+            ms = (time.perf_counter() - t0) * 1000
+            self.session.event("local_model", action=plan.kind if plan else "fallthrough", command=text,
+                               ok=plan is not None, ms=round(ms, 1))
+            if plan is None:
+                self.start_task(text, None, {"source": source, "local_model": "fallthrough"})
+                return
+            try:
+                label = self.quick.run(plan, target)
+            except Exception:
+                self.log.exception("local model action failed: %s", plan.kind)
+                label = None
+            if label is None:
+                self.start_task(text, None, {"source": source, "quick_fallback": plan.kind})
+                return
+            self.agent.note_finished(text, "done")
+            self._open_followup_after("done")
+            self.ui.state("done", {"message": label, "command": text, "voice": source == "voice"})
+            self.speaker.say("", sound="done")
+
+        threading.Thread(target=run, name="local-model-command", daemon=True).start()
         return True
 
     def _is_personal(self, text: str) -> bool:
@@ -936,6 +1022,9 @@ class SkyfallApp:
         self.hotkeys.stop()
         if self.voice is not None:
             self.voice.stop()
+        control = getattr(self, "control", None)
+        if control is not None:
+            control.stop()                  # no new requests while Skyfall quits
         self.agent.abort()
         if self._task_thread is not None:
             self._task_thread.join(timeout=3)

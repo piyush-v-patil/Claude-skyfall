@@ -842,6 +842,9 @@ class SettingsWindow(QWidget):
                     control = ToggleSwitch(bool(value))
                     control.toggled.connect(lambda on, o=opt: changed(o, bool(on)))
                 rows.append(self._row(opt.label, desc, control))
+                extra = adv.extra_row(opt, self)
+                if extra is not None:
+                    rows.append(extra)
             page.addWidget(self._section(title, rows))
         page.addStretch(1)
 

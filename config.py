@@ -215,6 +215,7 @@ class SkyfallConfig:
     TIMING_LOG: bool = True               # local log of how long each action takes
     CONTROL_SERVER: bool = False          # let other tools (Claude Code...) drive Skyfall, with confirmations
     CONTROL_SERVER_PORT: int = 8765
+    CONTROL_SERVER_DRY_RUN: bool = True   # connected tools only see what Skyfall would do, until this is off
     LOCAL_MODEL: str = "off"              # off | ollama: a small model on your PC for simple commands
     LOCAL_MODEL_NAME: str = "qwen3:4b"
     LOCAL_MODEL_URL: str = "http://127.0.0.1:11434"
