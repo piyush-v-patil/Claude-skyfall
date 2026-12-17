@@ -92,6 +92,7 @@ ORB_CORE = "#FFE0C2"
 N_BARS = 15
 TOAST_MAX_W = 520.0  # long results wrap onto more lines at this width
 TOOLS_H = 44
+READY_MS = 4000                # the "Skyfall ready" pill and short notices in the capsule
 COMPACT_W = 64.0          # split mode: a result is just a status icon; the words are in the top bar
 BREATH_INTERVAL_MS = 100     # the resting orb breathes at 10 fps: slow motion needs no more
 BREATH_S = 25.0              # then it holds still until something happens
@@ -179,6 +180,9 @@ class OverlayWindow(QWidget):
     confirm_resolved = Signal(bool)
     suppressed_changed = Signal(bool)          # game mode: on-screen marks hide too
     layout_changed = Signal()                  # the capsule's size changed (the top bar makes room)
+    # The capsule changed state by itself (Close, right-click, auto-hide, leaving the command bar):
+    # the controller tells the top bar, so the two never disagree.
+    state_changed = Signal(str, dict)
 
     def __init__(self, accent: str, position: str, autohide_s: float,
                  idle_handle: bool = True, hint: str = "", style: str = "refined") -> None:
@@ -269,9 +273,13 @@ class OverlayWindow(QWidget):
         self._breath.timeout.connect(self._breathe)
         self._breath_until = 0.0
         self._orb_layer: QImage | None = None
+        self._notice_saved: tuple[str, str] | None = None
+        self._notice_timer = QTimer(self)
+        self._notice_timer.setSingleShot(True)
+        self._notice_timer.timeout.connect(self._end_notice)
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
-        self._hide_timer.timeout.connect(lambda: self.set_state("idle", {}))
+        self._hide_timer.timeout.connect(lambda: self.set_state("idle", {"auto": True}))
 
         self.input = QLineEdit(self)
         self.input.setPlaceholderText("Ask Skyfall to do anything…")
@@ -556,8 +564,17 @@ class OverlayWindow(QWidget):
         A plain Win32 style change, safe to call from the agent thread."""
         self._set_click_through(on)
 
-    def set_state(self, state: str, info: dict[str, Any]) -> None:
+    def set_state(self, state: str, info: dict[str, Any], notify: bool = True) -> None:
+        """Change the capsule's state. ``notify``: tell the controller (so the top bar follows); the
+        controller passes False for the states it is routing itself."""
+        self._apply_state(state, info)
+        if notify:
+            self.state_changed.emit(state, dict(info))
+
+    def _apply_state(self, state: str, info: dict[str, Any]) -> None:
         self._hide_timer.stop()
+        self._notice_saved = None                  # a new state replaces any short notice
+        self._notice_timer.stop()
         prev = self.state
         if state not in ("listening", "transcribing") or (state == "listening" and prev != "listening"):
             self.caption = ""
@@ -619,6 +636,8 @@ class OverlayWindow(QWidget):
         self._scroll = 0.0
         if state == "ready":
             self.headline, self.subline = msg or "Ready", ""
+            self.full_text = self.headline
+            self._hide_timer.start(int(info.get("ms") or READY_MS))       # a pill, not a fixture
         elif state == "listening":
             self.headline = "" if self.compact_text else "Listening"     # the bar's status word says it
             self.levels = [0.0] * len(self.levels)
@@ -661,7 +680,7 @@ class OverlayWindow(QWidget):
     def _reading_ms(self) -> int:
         """Long answers stay up long enough to read (about 4 words a second)."""
         if self.state == "ready":
-            return 2600
+            return READY_MS
         words = len((self.headline or self.full_text).split())
         ms = max(float(self.autohide_ms), 1800.0 + 260.0 * words)
         if self.state == "question":
@@ -683,7 +702,7 @@ class OverlayWindow(QWidget):
         if on:
             self._breath.stop()
         if self.state == "idle":
-            self.set_state("idle", {})
+            self.set_state("idle", {"auto": True})
 
     def _after_fade(self) -> None:
         if self.state == "idle" and not self.idle_handle and self.windowOpacity() <= 0.02:
@@ -807,9 +826,29 @@ class OverlayWindow(QWidget):
         self.btn_allow.hide()
         self.btn_deny.hide()
 
+    def flash_notice(self, text: str, ms: int = 3000) -> None:
+        """Capsule mode, a task running: a short message in the card's title line for a moment, then the
+        task's own line comes back (the progress card itself is never replaced)."""
+        if self._notice_saved is None:
+            self._notice_saved = (self.headline, self.subline)
+        self.headline, self.subline = text, ""
+        self._notice_timer.start(ms)
+        self._relayout()
+        self.update()
+
+    def _end_notice(self) -> None:
+        saved, self._notice_saved = self._notice_saved, None
+        self._notice_timer.stop()
+        if saved is not None and self.state in BUSY_STATES | {"confirm"}:
+            self.headline, self.subline = saved
+            self._relayout()
+            self.update()
+
     def append_text(self, delta: str) -> None:
         if self.compact_text:
             return                       # Claude's words are the top bar's, not the capsule's
+        if self._notice_saved is not None:
+            self._end_notice()           # the task's words are back: they win over a notice
         line = (self.headline + delta).replace("\n", " ").strip()
         self.headline = line[-160:]
         if self.state == "thinking":
@@ -1512,7 +1551,10 @@ class OverlayWindow(QWidget):
 
         _w, text_w, _text_h, line_h = self._text_box()
         pad = (PILL_H - line_h) / 2
-        visible = QRectF(text_left, r.top() + pad, text_w + 2, max(line_h, r.height() - 2 * pad))
+        # While the pill is still growing or shrinking its text box is the final size: never let the text
+        # run under the model chip or past the pill's edge in the meantime.
+        room = max(0.0, r.right() - 18 - text_left - chip_w)
+        visible = QRectF(text_left, r.top() + pad, min(text_w + 2, room), max(line_h, r.height() - 2 * pad))
         layout, full_h, _ = _text_layout(main, font, text_w)
         scroll = self._scroll
         if self.state in BUSY_STATES:
@@ -1778,6 +1820,7 @@ class OverlayController(QObject):
 
     _sig_state = Signal(str, dict)
     _sig_text = Signal(str)
+    _sig_notice = Signal(str, str)
     _sig_plan = Signal(list)
     _sig_plan_add = Signal(str)
     _sig_click = Signal(int, int)
@@ -1810,7 +1853,15 @@ class OverlayController(QObject):
         self._confirm_lock = threading.Lock()
         self.confirm_flag = confirm_flag  # GlobalHotkeys.confirm_pending
 
-        self._sig_state.connect(self.window.set_state)
+        # One slot applies a state to the capsule and tells the top bar and the marks; states the capsule
+        # changes by itself (Close, right-click, auto-hide) reach the same routing through state_changed.
+        self._sig_state.connect(self._on_state)
+        self.window.state_changed.connect(self._after_state)
+        self._sig_notice.connect(self._show_notice)
+        self._notice_gen = 0
+        self._status_word = ""
+        self._working = False             # a task is past its first action: one status word for all its turns
+        self._intent_text = ""
         # Like Skydive: the top bar says what Skyfall is doing and why (your words, its intent, its
         # reply); marks pinned to the controls it acts on or points at say where. No pointer label.
         self.text_surfaces = text_surfaces
@@ -1825,7 +1876,6 @@ class OverlayController(QObject):
                 # The bar sits below the capsule, wherever the capsule's height is now (and follows it).
                 self.window.layout_changed.connect(self._sync_bar_offset)
                 self._sync_bar_offset()
-            self._sig_state.connect(self._route_state)
             self._sig_text.connect(self._route_text)
             self._sig_caption.connect(self._route_caption)
             self._sig_followup.connect(self.subtitles.show_waiting)
@@ -1838,9 +1888,6 @@ class OverlayController(QObject):
         self.window.suppressed_changed.connect(self.marks.set_suppressed)
         if self.subtitles is not None:
             self.window.suppressed_changed.connect(self.subtitles.set_suppressed)    # game mode: no top bar
-        # While a task runs, pinned marks don't query other apps' controls (Skyfall's own screen reads
-        # share that thread).
-        self._sig_state.connect(lambda name, _info: self.marks.set_busy(name in BUSY_STATES or name == "confirm"))
         self._last_idle_esc = 0.0
         self._last_ring = -1e9
         self._sig_click.connect(self._on_clicked)
@@ -1899,7 +1946,7 @@ class OverlayController(QObject):
         self.tray.messageClicked.connect(self._notice_clicked)
         self.tray.show()
         if idle_handle:
-            self.window.set_state("idle", {})
+            self.window.set_state("idle", {}, notify=False)
 
     # ------------------------------------------------- split text surfaces (UI thread)
     STATUS_WORDS: ClassVar[dict[str, str]] = {"listening": "Listening",
@@ -1907,43 +1954,138 @@ class OverlayController(QObject):
         "done": "Done", "question": "Question", "error": "Problem", "impossible": "Can't do that",
         "refusal": "Declined", "stopped": "Stopped", "confirm": "Needs you"}
 
+    @Slot(str, dict)
+    def _on_state(self, name: str, info: dict) -> None:
+        """A state from the agent or the app (any thread, queued here): the capsule, then everything else."""
+        self.window.set_state(name, info, notify=False)
+        self._after_state(name, info)
+
+    def _after_state(self, name: str, info: dict) -> None:
+        """Whoever changed the capsule's state: the marks and the top bar follow."""
+        self.marks.set_busy(name in BUSY_STATES or name == "confirm")
+        self._route_state(name, info)
+
+    def _busy_now(self) -> bool:
+        return self.window.state in BUSY_STATES or self.window.state == "confirm"
+
+    def _set_word(self, word: str) -> None:
+        """The task's one status word. It is only put on the bar when the bar isn't reading a reply
+        (a late state event must not change the word under text that is still being read)."""
+        self._status_word = word
+        self._sync_status()
+
+    def _sync_status(self) -> None:
+        sub = self.subtitles
+        if sub is not None and sub.kind != "reply" and self._status_word:
+            sub.set_status(self._status_word)
+
     def _route_state(self, name: str, info: dict) -> None:
         sub = self.subtitles
         if sub is None:
             return
-        if name in self.STATUS_WORDS:
-            sub.set_status(self.STATUS_WORDS[name])
-        if name == "listening":
+        if name in ("listening", "transcribing"):
+            self._working = False
             if sub.kind == "reply":
                 sub.clear()                         # you started talking: the old answer goes
+            self._set_word("Listening")
         elif name == "thinking":
             self._intent_fresh = True
             if sub.kind == "waiting":
                 sub.clear()                        # the "listening for a reply" cue no longer applies
             cmd = str(info.get("command") or "").strip()
             if cmd and sub.kind != "you":
+                self._intent_text = cmd
                 sub.show_intent(cmd)               # typed or instant commands: the bar says what was asked
+            self._set_word("Working" if self._working else "Thinking")
+        elif name in ("acting", "observing"):
+            self._working = True
+            self._set_word("Working")
+        elif name == "confirm":
+            self._set_word("Needs you")
         elif name in TERMINAL_STATES and name != "ready":
+            self._working = False
+            word = self.STATUS_WORDS.get(name, "")
             msg = str(info.get("message") or "")
+            self._status_word = word
             if msg:
                 sub.show_reply(msg)
+                if word:
+                    sub.set_status(word)
+            else:
+                if word:
+                    sub.set_status(word)
+                if sub.kind in ("intent", "you"):
+                    sub.fade_out(400)
+        elif name == "idle":
+            self._working = False
+            if not info.get("auto"):
+                sub.clear()                        # Close / right-click / a turn that ended: take it all down
             elif sub.kind in ("intent", "you"):
-                sub.fade_out(400)
-        elif name == "idle" and sub.kind in ("intent", "you"):
-            sub.fade_out(300)
+                sub.fade_out(300)
 
     def _route_text(self, delta: str) -> None:
         if self.subtitles is None:
             return
         if self._intent_fresh:
             self._intent_fresh = False
-            self.subtitles.show_intent(delta)
+            self._intent_text = delta
         else:
-            self.subtitles.append_intent(delta)
+            self._intent_text += delta
+        self._intent_text = self._intent_text[-240:]
+        self.subtitles.show_intent(self._intent_text)
+        self._sync_status()
 
     def _route_caption(self, text: str) -> None:
-        if self.subtitles is not None:
-            self.subtitles.show_user(text)
+        if self.subtitles is None or self._busy_now():
+            return                                  # a late caption: the task has started, its words win
+        self.subtitles.show_user(text)
+        self._sync_status()
+
+    # ----------------------------------------------------------- short notices
+    def notice(self, text: str, kind: str = "info", speak: bool = False) -> None:
+        """A brief message ("Didn't catch that", "Busy - press Esc twice", "Text size 125%") that never
+        replaces a running task's card or its words (safe from any thread). ``kind``: info or error."""
+        self._sig_notice.emit(str(text), kind)
+        if speak and kind == "error" and self.on_result is not None and text:
+            self.on_result("error", str(text))
+
+    NOTICE_S = 3.2
+
+    @Slot(str, str)
+    def _show_notice(self, text: str, kind: str) -> None:
+        text = " ".join(text.split())
+        if not text:
+            return
+        w, sub = self.window, self.subtitles
+        busy = self._busy_now()
+        self._notice_gen += 1
+        gen = self._notice_gen
+        if sub is None:
+            if busy:
+                w.flash_notice(text, int(self.NOTICE_S * 1000))
+            elif w.state in ("idle", "ready", "done", "question", "error", "stopped", "refusal", "impossible"):
+                w.set_state("ready", {"message": text, "ms": int(self.NOTICE_S * 1000)}, notify=False)
+            return
+        sub.show_reply(text)
+        sub.set_status("Problem" if kind == "error" else "Note")
+        if busy:
+            QTimer.singleShot(int((self.NOTICE_S + 0.2) * 1000), lambda: self._end_notice(gen))
+
+    def _end_notice(self, gen: int) -> None:
+        """The task is still running: put its own line back where the notice was."""
+        sub = self.subtitles
+        if sub is None or gen != self._notice_gen or not self._busy_now() or sub.kind != "reply":
+            return
+        if self._intent_text:
+            sub.show_intent(self._intent_text)
+        else:
+            sub.fade_out()
+        self._sync_status()
+
+    def shows_text(self) -> bool:
+        """Will the overlay show a result's words on screen? (False in game mode.) A Windows notification
+        is only worth adding when it won't."""
+        return not self.window.suppressed
 
     def followup_open(self, seconds: float) -> None:
         """Hands-free: Skyfall is listening for your reply for ``seconds`` (safe from any thread)."""
@@ -2176,7 +2318,16 @@ class OverlayController(QObject):
     SPOKEN_STATES = ("done", "question", "impossible", "refusal", "error")
 
     def state(self, name: str, info: dict[str, Any]) -> None:
-        self._sig_state.emit(name, dict(info))
+        info = dict(info)
+        msg = str(info.get("message") or "")
+        busy = self._busy_now()
+        if name == "idle" and msg:
+            # "Didn't catch that", "Text size 125%": a notice, never a state change of a running task.
+            if not busy:
+                self._sig_state.emit("idle", {})
+            self.notice(msg)
+            return
+        self._sig_state.emit(name, info)
         if self.on_result is not None and name in self.SPOKEN_STATES and info.get("message"):
             self.on_result(name, str(info["message"]))
 

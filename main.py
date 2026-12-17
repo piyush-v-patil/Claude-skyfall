@@ -84,6 +84,24 @@ def _setup_logging(level: str) -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
+def _show_notice(ui: Any, text: str, kind: str = "info", speak: bool = False) -> None:
+    """A brief message that never replaces a running task's card (the overlay's notice())."""
+    notice = getattr(ui, "notice", None)
+    if notice is not None:
+        notice(text, kind, speak)
+    else:                                           # no overlay to show it (tests, headless)
+        ui.state("error" if kind == "error" else "idle", {"message": text})
+
+
+def _toast_worth_it(ui: Any, elapsed_s: float) -> bool:
+    """The reply is already on screen (and spoken): a Windows notification would be a third copy.
+    It is for when the overlay can't show it (game mode) or you have probably looked away."""
+    shows = getattr(ui, "shows_text", None)
+    if shows is None or not shows():
+        return True
+    return elapsed_s >= LONG_TASK_TOAST_S
+
+
 class SkyfallApp:
     def __init__(self, cfg, app, args: argparse.Namespace) -> None:  # noqa: ANN001
         from agent import SkyfallAgent  # noqa: PLC0415
@@ -153,7 +171,7 @@ class SkyfallApp:
         if cfg.ENABLE_VOICE:
             self.voice = VoiceCommandListener(
                 cfg, speculative_capture=self._speculative_capture, on_command=self._on_voice_command,
-                on_state=self.ui.state, on_level=self.ui.level, on_caption=self.ui.caption,
+                on_state=self._voice_state, on_level=self.ui.level, on_caption=self.ui.caption,
                 sound_at=lambda: self.speaker.sound_at, is_speaking=lambda: self.speaker.speaking,
                 on_barge_in=self.speaker.stop, on_speech_start=self._warm_up_for_command,
                 speaking_since=lambda: self.speaker.started_at)
@@ -310,7 +328,7 @@ class SkyfallApp:
         kind, step = found
         if kind == "clear_marks":
             self._clear_marks()
-            self.ui.state("idle", {} if self._busy.locked() else {"message": "Cleared"})
+            _show_notice(self.ui, "Cleared")
             return True
         self.set_text_scale(next_text_scale(self._text_scale, step))
         return True
@@ -327,9 +345,8 @@ class SkyfallApp:
                 apply(self._text_scale)
             except Exception:
                 self.log.debug("set_text_scale failed", exc_info=True)
-        if not self._busy.locked():
-            self.ui.state("idle", {"message": f"Text size {round(self._text_scale * 100)}%"
-                                   + ("" if apply is not None else " (after a restart)")})
+        _show_notice(self.ui, f"Text size {round(self._text_scale * 100)}%"
+                     + ("" if apply is not None else " (after a restart)"))
 
     def _clear_marks(self) -> None:
         clear = getattr(self.ui, "clear_marks", None)
@@ -447,8 +464,7 @@ class SkyfallApp:
         muted, or idle (like Skydive's session). Not saved: each session is opened on purpose."""
         if self.voice is not None:
             self.voice.set_conversation(on)
-            if not self._busy.locked():         # never cover a task's progress card
-                self.ui.state("idle", {"message": "Conversation on - just talk" if on else "Conversation ended"})
+            _show_notice(self.ui, "Conversation on - just talk" if on else "Conversation ended")   # never covers a task
 
     def toggle_conversation(self) -> bool:
         """For a hotkey or tray item. Returns whether a session is now open."""
@@ -532,7 +548,7 @@ class SkyfallApp:
         with self._lifecycle:
             accepted = self._busy.acquire(blocking=False)
         if not accepted:
-            self.ui.state("error", {"message": "Busy - press Esc twice to stop the current task"})
+            _show_notice(self.ui, "Busy - press Esc twice to stop the current task", "error")
             return False
         token = object()
         self._task_token = token
@@ -552,7 +568,7 @@ class SkyfallApp:
                 status = outcome.status
                 if outcome.status == "done" and self.quick is not None and self.cfg.QUICK_COMMANDS:
                     self.quick.remember(command)
-                self._announce_outcome(outcome.status, outcome.message, command)
+                self._announce_outcome(outcome.status, outcome.message, command, outcome.wall_ms / 1000.0)
             except Exception:
                 self.log.exception("task failed")
             finally:
@@ -582,7 +598,7 @@ class SkyfallApp:
             if repeat:
                 recent = self.quick.recent
                 if not recent:
-                    self.ui.state("error", {"message": "No recent command to repeat."})
+                    _show_notice(self.ui, "No recent command to repeat.", "error", speak=True)
                     return True
                 text, previous = recent[0]
                 if previous is None:
@@ -598,13 +614,13 @@ class SkyfallApp:
                     self.ui.call_soon(lambda: self.ui.window.review_command(suggested, text))
                     return True
             if plan and plan.kind == "missing":
-                self.ui.state("error", {"message": f"Check these names in Local commands: {plan.target}"})
+                _show_notice(self.ui, f"Check these names in Local commands: {plan.target}", "error", speak=True)
                 return True
         except Exception:
             self.log.exception("instant command check failed")
             if self._is_personal(text):
                 # Your own shortcuts and corrections stay on this PC: never hand them to Claude.
-                self.ui.state("error", {"message": "Could not check the local command. Please try again."})
+                _show_notice(self.ui, "Could not check the local command. Please try again.", "error", speak=True)
                 return True
             return False                        # anything else: Claude handles it as usual
         if plan is None:
@@ -623,7 +639,8 @@ class SkyfallApp:
             self.session.event("quick_command", action=plan.kind, command=text, ok=label is not None, ms=round(ms, 1))
             if label is None:
                 if plan.personal or repeat:
-                    self.ui.state("error", {"message": "Could not finish the local command. Check the open apps."})
+                    _show_notice(self.ui, "Could not finish the local command. Check the open apps.", "error",
+                                 speak=True)
                     return
                 self.start_task(text, None, {"source": source, "quick_fallback": plan.kind})
                 return
@@ -682,8 +699,16 @@ class SkyfallApp:
         return True
 
     # ------------------------------------------------------ notifications
-    def _announce_outcome(self, status: str, message: str, command: str = "") -> None:
-        """When a task ends: say it and show a Windows notification (not for tasks you stopped)."""
+    def _voice_state(self, name: str, info: dict) -> None:
+        """What the voice listener reports. While a task runs, its errors ("Command too long") are notices:
+        they must not replace the task's card."""
+        if name == "error" and self._busy.locked() and info.get("message"):
+            _show_notice(self.ui, str(info["message"]), "error")
+            return
+        self.ui.state(name, info)
+
+    def _announce_outcome(self, status: str, message: str, command: str = "", elapsed_s: float = 0.0) -> None:
+        """When a task ends: say it and, when the overlay can't show it, a Windows notification."""
         if status == "paused":
             # You moved the mouse: you know why it stopped, so just a soft chime (no voice, no toast).
             self.speaker.say("", sound="attention")
@@ -692,7 +717,7 @@ class SkyfallApp:
         if kind is None or not message:
             return
         self.speaker.say(message, sound={"done": "done", "question": "attention"}.get(kind, "error"))
-        if self.cfg.NOTIFY_TOASTS:
+        if self.cfg.NOTIFY_TOASTS and _toast_worth_it(self.ui, elapsed_s):
             # A bare "Done." says nothing in a notification: show which command finished instead.
             bare = message.strip().rstrip(".!").lower() in ("done", "ok", "all done")
             body = f"\u201c{command.strip()}\u201d" if bare and command.strip() else message
@@ -906,6 +931,7 @@ class SkyfallApp:
 
 ON_IT_AFTER_S = 1.2          # hands-free: say "On it." if a task is still going this long after it started
 
+LONG_TASK_TOAST_S = 45.0          # after this long you have probably looked away: notify even if the overlay shows it
 OUTCOME_KIND = {"done": "done", "needs_user": "question", "limit": "question", "impossible": "failed",
                 "refusal": "failed", "error": "error"}             # "stopped": you did that, so no notice
 TOAST_TITLES = {"done": "Done", "question": "Skyfall needs your answer", "failed": "Skyfall couldn't do that",

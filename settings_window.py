@@ -989,7 +989,9 @@ class SettingsWindow(QWidget):
                             "Questions are always answered.",
                             [("recap", "Short recap"), ("brief", "Just \u201cDone\u201d")]),
             self._toggle_row("NOTIFY_TOASTS", "Notifications",
-                             "A Windows notification when a task finishes or Skyfall needs your answer or OK.",
+                             "A Windows notification when Skyfall needs your OK, and when a result can't show on "
+                             "screen (game mode) or a long task ends while you're away. Other results appear on "
+                             "screen and aren't repeated.",
                              True),
             self._row("Read results aloud", "Skyfall says what it did, or asks its question, in a natural voice. "
                       "Pressing the talk key stops it.", switch),
