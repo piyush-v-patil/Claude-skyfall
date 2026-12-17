@@ -38,8 +38,11 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+import ocr_layer
 import os_control as osc
-from config import SkyfallConfig
+import redact
+import zoom as zoom_mod
+from config import SkyfallConfig, flag
 from marks_api import RECT_UNKNOWN
 from telemetry import Stopwatch, now_ms
 
@@ -50,6 +53,7 @@ log = logging.getLogger("skyfall.perception")
 VISION_MAX_EDGE = 2576
 VISION_MAX_TOKENS = 4784
 VISION_PATCH = 28
+EFFICIENT_LONG_EDGE = 1280      # "Efficient" screenshot detail: fewer image tokens; zoom shows small things
 
 
 # =============================================================================
@@ -481,6 +485,7 @@ class UIElement:
     is_password: bool = False
     focused: bool = False
     automation_id: str = ""
+    conf: float | None = None       # OCR rows only: how sure the reader is (0..1)
 
     @property
     def center(self) -> tuple[int, int]:
@@ -488,6 +493,8 @@ class UIElement:
 
     def compact(self) -> dict[str, Any]:
         d: dict[str, Any] = {"id": self.id, "t": self.type, "n": self.name, "c": list(self.center)}
+        if self.conf is not None:
+            d["q"] = round(self.conf, 2)
         if self.is_password:
             d["pw"] = True
         if self.focused:
@@ -819,6 +826,9 @@ class Observation:
     capture_backend: str = ""
     browser_url: str | None = None
     windows: list[dict[str, Any]] = field(default_factory=list)   # other open windows: id, hwnd, title, app
+    redact_rects: list[tuple[int, int, int, int]] = field(default_factory=list)   # secret areas, native px
+    withheld: str = ""              # non-empty: the screenshot was not sent (why)
+    ocr_note: str = ""              # which OCR engine added "t#" rows, and how long it took
 
     def window_hwnd(self, window_id: str) -> int | None:
         return next((w["hwnd"] for w in self.windows if w["id"] == window_id), None)
@@ -853,7 +863,9 @@ class Observation:
 
     def context(self) -> dict[str, Any]:
         r = self.monitor.rect
-        window: dict[str, Any] = {"title": self.window_title[:120], "process": self.process}
+        # Window titles come from other programs and web pages: untrusted text, cleaned like control names.
+        window: dict[str, Any] = {"title": redact.clean_control_name(self.window_title, 120),
+                                  "process": self.process}
         if self.browser_url:
             window["url"] = self.browser_url
         ctx: dict[str, Any] = {
@@ -867,8 +879,17 @@ class Observation:
             "uia_elements": [el.compact() for el in self.elements],
         }
         if self.windows:
-            ctx["open_windows"] = [{k: v for k, v in w.items() if k != "hwnd" and v is not False}
-                                   for w in self.windows]
+            ctx["open_windows"] = [
+                {k: (redact.clean_control_name(v, 80) if k == "title" and isinstance(v, str) else v)
+                 for k, v in w.items() if k != "hwnd" and v is not False}
+                for w in self.windows]
+        if self.withheld:
+            ctx["screenshot"]["withheld"] = (f"The screenshot was not sent: {self.withheld}. Work from the "
+                                             "element list, or ask the user to move away from the field.")
+        elif self.redact_rects:
+            ctx["screenshot"]["redacted"] = len(self.redact_rects)      # areas blacked out: they hold secrets
+        if self.ocr_note:
+            ctx["screenshot"]["ocr"] = self.ocr_note
         return ctx
 
 
@@ -884,6 +905,35 @@ class Perception:
     def start(self) -> None:
         self.grabber.start()
         log.info("perception online: ops=%s", self.ops.name)
+
+    # ----------------------------------------------------------------- what Claude is shown
+    def screenshot_edge(self) -> int:
+        """Long edge of the screenshot sent to Claude (Settings: Standard or Efficient, applied live)."""
+        edge = self.cfg.TARGET_LONG_EDGE
+        if flag(self.cfg, "SCREENSHOT_DETAIL") == "efficient":
+            edge = min(edge, EFFICIENT_LONG_EDGE)
+        return edge
+
+    def _protect(self, elements: list[UIElement], frame_rgb: np.ndarray, monitor: osc.Monitor,
+                 size: tuple[int, int], image: bytes) -> tuple[bytes, list[tuple[int, int, int, int]], str]:
+        """Keep secrets off the screenshot: -> (the image to send, secret areas in native px, why withheld).
+
+        Password fields (and fields named like one) are blacked out of the full-resolution frame before it
+        is scaled and encoded again. If a password field has keyboard focus and Windows cannot say where it
+        is, no screenshot goes out at all. Normally nothing is secret and the image is left untouched.
+        """
+        focused = None
+        if not any(el.focused for el in elements):
+            focused = self.uia.focused(0.15)             # a focused field the walk did not list
+        red = redact.secret_regions(elements, focused)
+        if red.withhold:
+            blank = np.zeros((size[1], size[0], 3), dtype=np.uint8)
+            return encode_webp(blank, self.cfg.WEBP_QUALITY, self.cfg.WEBP_METHOD), red.rects, red.withhold
+        if not red.rects:
+            return image, [], ""
+        hidden = redact.apply_redaction(frame_rgb, (monitor.rect.left, monitor.rect.top), red.rects)
+        small = self.ops.downscale(hidden, size)
+        return encode_webp(small, self.cfg.WEBP_QUALITY, self.cfg.WEBP_METHOD), red.rects, ""
 
     # ------------------------------------------------- for on-screen marks
     def pin_element(self, element_id: str) -> str:
@@ -995,6 +1045,35 @@ class Perception:
             if elapsed >= timeout_ms:
                 return cur, False
 
+    def _add_ocr_rows(self, elements: list[UIElement], rgb: np.ndarray, monitor: osc.Monitor, exe: str,
+                      secret_rects: list[tuple[int, int, int, int]]) -> str:
+        """Thin accessibility tree: read the text on screen and add it as "t#" rows. -> a note for Claude."""
+        controls = sum(1 for el in elements if el.type not in ("Text", "Image"))
+        if not ocr_layer.needs_ocr(controls, exe, BROWSERS) or not ocr_layer.available():
+            return ""
+        lines, ms = ocr_layer.timed(rgb)
+        rows = ocr_layer.to_rows(lines, (monitor.rect.left, monitor.rect.top), secret_rects=secret_rects,
+                                 existing=elements)
+        for n, row in enumerate(rows, 1):
+            r = osc.Rect(*row.rect)
+            elements.append(UIElement(id=f"t{n}", type="Text", name=row.text, rect=r, conf=row.conf))
+        engine = ocr_layer.get_engine()
+        return f"{len(rows)} text rows (t1..) read from the screen by OCR in {ms:.0f} ms" \
+               f"{' (' + engine.name + ')' if engine else ''}" if rows else ""
+
+    def zoom(self, obs: Observation, region: tuple[int, int, int, int]) -> zoom_mod.ZoomView:
+        """A native-resolution picture of ``region`` (desktop pixels), from the newest frame, with secrets
+        blacked out. Raises ValueError if it cannot be shown."""
+        if obs.withheld:
+            raise ValueError(f"zoom refused: the screenshot is withheld ({obs.withheld})")
+        mon = obs.monitor.rect
+        shown = zoom_mod.clamp_region(region, (mon.left, mon.top, mon.right, mon.bottom))
+        if shown is None:
+            raise ValueError("that area is not on the screen being shown")
+        frame = self.grabber.latest_for(obs.monitor, 0.05)
+        rgb = frame.rgb if frame is not None and frame.monitor.rect == obs.monitor.rect else obs.frame
+        return zoom_mod.render_zoom(rgb, (mon.left, mon.top), shown, obs.redact_rects)
+
     def observe(self, *, hwnd: int | None = None, settle_from_ms: float | None = None,
                 baseline: Observation | None = None,
                 should_abort: Callable[[], bool] = osc.ABORT_EVENT.is_set) -> Observation:
@@ -1037,7 +1116,7 @@ class Perception:
 
             with Stopwatch() as sw_enc:
                 h, w = frame.rgb.shape[:2]
-                size = fit_image_size(w, h, self.cfg.TARGET_LONG_EDGE)
+                size = fit_image_size(w, h, self.screenshot_edge())
                 small = self.ops.downscale(frame.rgb, size)
                 image = encode_webp(small, self.cfg.WEBP_QUALITY, self.cfg.WEBP_METHOD)
 
@@ -1061,6 +1140,12 @@ class Perception:
                     uia_ms, uia_note = float(self.cfg.UIA_HARD_TIMEOUT_MS), "timeout (app not responding)"
                 except Exception as exc:  # noqa: BLE001
                     uia_note = f"error: {exc}"
+            for el in elements:
+                el.name = redact.clean_control_name(el.name)       # names are untrusted text
+            image, secret_rects, withheld = self._protect(elements, frame.rgb, monitor, size, image)
+            ocr_note = ""
+            if flag(self.cfg, "OCR_FALLBACK") == "auto" and not withheld:
+                ocr_note = self._add_ocr_rows(elements, frame.rgb, monitor, exe, secret_rects)
             browser_url = None
             if url_future is not None:
                 try:
@@ -1074,6 +1159,7 @@ class Perception:
                 elements=elements, settle_ms=settle_ms if settle_from_ms is not None else 0.0,
                 settled=settled, encode_ms=sw_enc.ms, uia_ms=uia_ms, uia_note=uia_note,
                 changed=changed, change_mae=mae, capture_backend=frame.backend,
-                browser_url=browser_url, windows=windows)
+                browser_url=browser_url, windows=windows, redact_rects=secret_rects, withheld=withheld,
+                ocr_note=ocr_note)
         finally:
             self.grabber.release_active()
