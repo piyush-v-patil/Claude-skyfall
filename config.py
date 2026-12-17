@@ -189,6 +189,35 @@ class SkyfallConfig:
     # Start acting at a pause while you're still talking (needs live captions). Costs extra requests when you
     # change your mind mid-sentence, and can start the wrong thing, so it is off unless you turn it on.
     EARLY_START: bool = False
+
+    # ---------------------------------------------- speed, accuracy and safety options (Settings > Advanced)
+    # Each can be switched in Settings and takes effect at once where the code reads it through
+    # config.flag(cfg, "NAME") (a few say "after restart"). Things that are required for safety or
+    # correctness have no switch: the stale-control re-check before acting, stopping a batch at its first
+    # failure, blacking out password fields in screenshots, and treating control names as untrusted text.
+    SETTLE_MODE: str = "adaptive"         # adaptive: look again once the screen is still. fixed: old waits
+    NOOP_DETECTION: bool = True           # tell Claude when an action changed nothing on screen
+    UIA_PATTERNS: bool = False            # experimental: press / toggle / set value through Windows' own
+    #                                       accessibility actions instead of a mouse click, where possible
+    ZOOM_ACTION: bool = True              # let Claude look at a small area at full detail
+    SCREENSHOT_DETAIL: str = "standard"   # standard: today's size. efficient: smaller (fewer tokens)
+    OCR_FALLBACK: str = "off"             # off | auto: read text on screen when Windows gives few controls
+    END_OF_TURN: str = "classic"          # classic: fixed silence. smart: also asks a small model if you're done
+    SPECULATIVE_DECODE: bool = False      # start transcribing at a short pause; discard if you go on
+    ADAPTIVE_NOISE_FLOOR: bool = True     # hands-free: the speech threshold follows the room's noise
+    CAPTION_ENGINE: str = "parakeet"      # parakeet | moonshine (lighter live captions; needs a download)
+    FUZZY_APP_NAMES: bool = True          # fix misheard app names against your Start-menu apps
+    ECHO_TEXT_DROP: bool = True           # ignore speech that matches what Skyfall just said
+    SPEECH_CANCEL_WORDS: bool = True      # "stop" cancels a task; other speech during it adjusts it
+    TYPED_TEXT_GUARD: bool = True         # ask before typing risky commands (rm -rf, curl | sh, ...)
+    INJECTION_GUARD: bool = True          # ask before acting when on-screen text tries to give orders
+    LESSONS_MEMORY: bool = True           # short per-app notes from mistakes, shown to Claude
+    TIMING_LOG: bool = True               # local log of how long each action takes
+    CONTROL_SERVER: bool = False          # let other tools (Claude Code...) drive Skyfall, with confirmations
+    CONTROL_SERVER_PORT: int = 8765
+    LOCAL_MODEL: str = "off"              # off | ollama: a small model on your PC for simple commands
+    LOCAL_MODEL_NAME: str = "qwen3:4b"
+    LOCAL_MODEL_URL: str = "http://127.0.0.1:11434"
     OVERLAY_IDLE_HANDLE: bool = True      # slim resting handle at the screen edge while idle
 
     # -------------------------------------------------------------- logging
@@ -250,6 +279,14 @@ class SkyfallConfig:
         need(self.ACTION_SPEED in ("fast", "balanced", "deliberate"),
              "ACTION_SPEED must be fast, balanced or deliberate")
         need(0.75 <= self.TEXT_SCALE <= 2.0, "TEXT_SCALE must be 0.75..2.0")
+        need(self.SETTLE_MODE in ("adaptive", "fixed"), "SETTLE_MODE must be adaptive or fixed")
+        need(self.MAX_HISTORY_IMAGES <= 6, "MAX_HISTORY_IMAGES must be <= 6")
+        need(self.SCREENSHOT_DETAIL in ("standard", "efficient"), "SCREENSHOT_DETAIL must be standard or efficient")
+        need(self.OCR_FALLBACK in ("off", "auto"), "OCR_FALLBACK must be off or auto")
+        need(self.END_OF_TURN in ("classic", "smart"), "END_OF_TURN must be classic or smart")
+        need(self.CAPTION_ENGINE in ("parakeet", "moonshine"), "CAPTION_ENGINE must be parakeet or moonshine")
+        need(self.LOCAL_MODEL in ("off", "ollama"), "LOCAL_MODEL must be off or ollama")
+        need(1024 <= self.CONTROL_SERVER_PORT <= 65535, "CONTROL_SERVER_PORT must be 1024..65535")
         need(self.OVERLAY_POSITION in ("top_center", "bottom_center", "bottom_right"),
              "OVERLAY_POSITION must be top_center, bottom_center or bottom_right")
         need(self.HOTKEY_KILL.lower() in ("esc+esc", "escape+escape"), "HOTKEY_KILL only supports 'esc+esc'")
@@ -372,6 +409,22 @@ def _file_overrides(base: SkyfallConfig) -> dict[str, Any]:
         else:
             log.warning("ignoring setting %s=%r (wrong type)", name, value)
     return out
+
+
+# Live values from the Settings window: a switch takes effect at once without rebuilding the (frozen) config.
+OVERRIDES: dict[str, Any] = {}
+
+
+def set_live(name: str, value: Any) -> None:
+    """Settings calls this when a switch is flipped; code reads it back through flag()."""
+    OVERRIDES[name] = value
+
+
+def flag(cfg: SkyfallConfig, name: str) -> Any:
+    """A setting's current value: a live change from Settings, else what the config was started with."""
+    if name in OVERRIDES:
+        return OVERRIDES[name]
+    return getattr(cfg, name)
 
 
 def load_config(**overrides: Any) -> SkyfallConfig:

@@ -388,6 +388,8 @@ class SettingsWindow(QWidget):
         performance = self._page(nav, "Performance", "Manage GPU use and task limits.")
         appearance = self._page(nav, "Appearance", "Choose where Skyfall appears on your desktop.")
         safety = self._page(nav, "Safety & logs", "Control confirmations and local diagnostics.")
+        advanced = self._page(nav, "Advanced", "Speed, accuracy and safety options. Each one can be switched off.")
+        self._build_advanced(advanced)
         if quick is not None:
             self._local_page(nav)
         self.navigation[0].setChecked(True)
@@ -803,6 +805,45 @@ class SettingsWindow(QWidget):
         sw.toggled.connect(toggled)
         return self._row("Live captions",
                          "Show your words in Skyfall while you talk. Uses a little CPU while you speak.", sw)
+
+    def _build_advanced(self, page: QVBoxLayout) -> None:
+        """Every row comes from advanced_settings.SECTIONS; saving and live updating are generic."""
+        import advanced_settings as adv  # noqa: PLC0415
+        import config as config_mod  # noqa: PLC0415
+
+        def changed(opt: adv.Option, value: Any) -> None:
+            config_mod.set_live(opt.field, value)
+            hook = getattr(self._talk, "apply_setting", None)
+            if hook is not None:
+                try:
+                    hook(opt.field, value)
+                except Exception:  # noqa: BLE001 - an app-side hook must not break the settings window
+                    pass
+            self._save(opt.field, value, opt.restart)
+
+        for title, options in adv.SECTIONS:
+            rows: list[QWidget] = []
+            for opt in options:
+                desc = opt.desc + (" Experimental." if opt.experimental else "")
+                if opt.restart:
+                    desc += " Applies after a restart."
+                value = adv.current(self.cfg, opt)
+                if opt.kind == "choice":
+                    combo = QComboBox()
+                    for stored, text in opt.choices:
+                        combo.addItem(text, stored)
+                    keys = [s for s, _ in opt.choices]
+                    combo.setCurrentIndex(keys.index(value) if value in keys else 0)
+                    combo.setMaximumWidth(200)
+                    combo.currentIndexChanged.connect(
+                        lambda _i, o=opt, c=combo: changed(o, c.currentData()))
+                    control: QWidget = combo
+                else:
+                    control = ToggleSwitch(bool(value))
+                    control.toggled.connect(lambda on, o=opt: changed(o, bool(on)))
+                rows.append(self._row(opt.label, desc, control))
+            page.addWidget(self._section(title, rows))
+        page.addStretch(1)
 
     def _early_start_row(self) -> QWidget:
         desc = ("At a pause, Skyfall starts on what you've said so far, and anything you add adjusts it. "
