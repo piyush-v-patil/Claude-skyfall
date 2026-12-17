@@ -804,6 +804,24 @@ def front_signature() -> tuple[int, str]:
     return hwnd, (window_title(hwnd) if hwnd else "")
 
 
+# Window classes of browsers and Chromium/Electron apps: their text boxes are web content, where writing a value
+# through accessibility does not tell the page's own scripts (typing must be real key presses there).
+WEB_WINDOW_CLASSES = ("Chrome_WidgetWin", "MozillaWindowClass", "ApplicationFrameWindow")
+
+
+def window_class(hwnd: int) -> str:
+    if not IS_WINDOWS or not hwnd:
+        return ""
+    buf = ctypes.create_unicode_buffer(96)
+    user32.GetClassNameW(hwnd, buf, 96)
+    return buf.value
+
+
+def is_web_surface(hwnd: int) -> bool:
+    """Is this a browser or an Electron-style app, where text boxes are web content?"""
+    return window_class(hwnd).startswith(WEB_WINDOW_CLASSES)
+
+
 def root_window(hwnd: int) -> int:
     if not IS_WINDOWS or not hwnd:
         return 0

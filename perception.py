@@ -39,6 +39,7 @@ import numpy as np
 from PIL import Image
 
 import os_control as osc
+import settle as settle_mod
 from config import SkyfallConfig
 from marks_api import RECT_UNKNOWN
 from telemetry import Stopwatch, now_ms
@@ -504,6 +505,35 @@ class HitInfo:
     rect: tuple[int, int, int, int] | None = None   # left, top, right, bottom (physical px), for marks
 
 
+@dataclass(frozen=True)
+class ElementState:
+    """What a control looks like right now (UI Automation), to compare with what Claude was shown."""
+    rect: tuple[int, int, int, int]          # physical px
+    name: str
+    enabled: bool = True
+
+
+@dataclass(frozen=True)
+class PatternResult:
+    """The outcome of acting on a control through Windows' own accessibility actions."""
+    ok: bool                 # it worked (and, where it can be read back, the read-back agrees)
+    detail: str = ""
+    uncertain: bool = False  # it may have happened (a timeout): never follow with a mouse click
+
+
+# UI Automation pattern ids and the properties that say a control supports them.
+_PATTERN_ID = {"invoke": 10000, "selitem": 10010, "expand": 10005, "toggle": 10015, "value": 10002}
+_PATTERN_AVAILABLE = {"invoke": 30031, "selitem": 30036, "expand": 30028, "toggle": 30041, "value": 30043}
+_PATTERN_IFACE = {"invoke": "IUIAutomationInvokePattern", "selitem": "IUIAutomationSelectionItemPattern",
+                  "expand": "IUIAutomationExpandCollapsePattern", "toggle": "IUIAutomationTogglePattern",
+                  "value": "IUIAutomationValuePattern"}
+# Which pattern(s) a click on this kind of control can use instead of the mouse, in order of preference.
+CLICK_PATTERNS: dict[str, tuple[str, ...]] = {
+    "Button": ("invoke",), "SplitButton": ("invoke",), "MenuItem": ("invoke",), "Hyperlink": ("invoke",),
+    "CheckBox": ("toggle",), "RadioButton": ("selitem", "invoke"), "TabItem": ("selitem",),
+    "ListItem": ("selitem",), "ComboBox": ("expand",),
+}
+
 BROWSERS = {"chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "chromium", "librewolf", "waterfox"}
 ADDRESS_BAR_NAMES = ("Address and search bar", "Search with Google or enter address", "Search or enter address",
                      "Address field", "Search or enter web address")
@@ -643,6 +673,48 @@ class UiaWalker:
         except (FutureTimeout, RuntimeError):
             return None
 
+    def element_state(self, element_id: str, timeout_s: float = 0.12) -> ElementState | str | None:
+        """How a control of the latest look is now: its rectangle and name. None if it is gone or
+        offscreen; RECT_UNKNOWN if the lookup could not run or finish in time (then nothing is known).
+        Used just before acting, to notice that the screen moved on since Claude's screenshot."""
+        el = self._walk_map.get(element_id)
+        if el is None:
+            return None
+        if self._busy.is_set():
+            return RECT_UNKNOWN
+        pending = self._rect_future
+        if pending is not None and not pending.done():
+            return RECT_UNKNOWN
+        try:
+            self._rect_future = fut = self._exec.submit(self._state_of, el)
+            return fut.result(timeout=timeout_s)
+        except (FutureTimeout, RuntimeError):
+            return RECT_UNKNOWN
+
+    def act_pattern(self, element_id: str, kind: str, timeout_s: float = 1.5) -> PatternResult:
+        """Press / toggle / select / expand a control of the latest look through its UI Automation pattern.
+        Runs on the UIA thread, with a time limit: a modal dialog can leave Invoke hanging."""
+        el = self._walk_map.get(element_id)
+        if el is None or self._uia is None:
+            return PatternResult(False, "no such control")
+        try:
+            return self._exec.submit(self._pattern_job, el, kind).result(timeout=timeout_s)
+        except FutureTimeout:
+            return PatternResult(True, f"{kind} sent, no answer yet (a dialog may have opened)", uncertain=True)
+        except RuntimeError:
+            return PatternResult(False, "UI Automation is shut down")
+
+    def set_focused_value(self, text: str, timeout_s: float = 1.0) -> PatternResult:
+        """Put ``text`` into the focused, empty, plain text box through its Value pattern, and read it back."""
+        if self._uia is None:
+            return PatternResult(False, "UI Automation unavailable")
+        try:
+            return self._exec.submit(self._set_value_job, text).result(timeout=timeout_s)
+        except FutureTimeout:
+            return PatternResult(True, "text sent, no answer yet", uncertain=True)
+        except RuntimeError:
+            return PatternResult(False, "UI Automation is shut down")
+
     def shutdown(self) -> None:
         self._exec.shutdown(wait=False, cancel_futures=True)
 
@@ -658,6 +730,78 @@ class UiaWalker:
         return HitInfo(type=CONTROL_TYPES.get(int(el.CachedControlType), "Unknown"),
                        name=(el.CachedName or "")[: self.cfg.UIA_NAME_MAX_CHARS],
                        is_password=bool(el.CachedIsPassword), rect=rect)
+
+    def _state_of(self, el) -> ElementState | None:  # noqa: ANN001 - IUIAutomationElement
+        rect = self._rect_of(el)
+        if rect is None:
+            return None
+        try:
+            name = (el.CurrentName or "")[: self.cfg.UIA_NAME_MAX_CHARS]
+            enabled = bool(el.CurrentIsEnabled)
+        except Exception:  # noqa: BLE001
+            name, enabled = "", True
+        return ElementState(rect, name, enabled)
+
+    def _pattern(self, el, kind: str):  # noqa: ANN001, ANN202 - the pattern object, or None
+        """The control's pattern of this kind if it supports it (checked first: no exceptions as flow control)."""
+        try:
+            if not bool(el.GetCurrentPropertyValue(_PATTERN_AVAILABLE[kind])):
+                return None
+            raw = el.GetCurrentPattern(_PATTERN_ID[kind])
+            return raw.QueryInterface(getattr(self._mod, _PATTERN_IFACE[kind]))
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _pattern_job(self, el, kind: str) -> PatternResult:  # noqa: ANN001
+        try:
+            if bool(el.CurrentIsPassword):
+                return PatternResult(False, "secure field")           # never through patterns
+            if not bool(el.CurrentIsEnabled):
+                return PatternResult(False, "disabled")
+        except Exception:  # noqa: BLE001
+            return PatternResult(False, "control not readable")
+        pattern = self._pattern(el, kind)
+        if pattern is None:
+            return PatternResult(False, f"no {kind} pattern")
+        try:
+            if kind == "invoke":
+                pattern.Invoke()
+                return PatternResult(True, "invoked")
+            if kind == "toggle":
+                before = int(pattern.CurrentToggleState)
+                pattern.Toggle()
+                after = int(pattern.CurrentToggleState)
+                return PatternResult(after != before, "toggled" if after != before else "state did not change")
+            if kind == "selitem":
+                pattern.Select()
+                selected = bool(pattern.CurrentIsSelected)
+                return PatternResult(selected, "selected" if selected else "not selected after Select")
+            if kind == "expand":
+                was_open = int(pattern.CurrentExpandCollapseState) in (1, 2)       # expanded / partly
+                pattern.Collapse() if was_open else pattern.Expand()
+                now_open = int(pattern.CurrentExpandCollapseState) in (1, 2)
+                return PatternResult(now_open != was_open, "expanded" if now_open else "collapsed")
+        except Exception as exc:  # noqa: BLE001 - the control refused: the caller falls back to a click
+            return PatternResult(False, f"{kind} failed: {type(exc).__name__}")
+        return PatternResult(False, f"unknown pattern {kind}")
+
+    def _set_value_job(self, text: str) -> PatternResult:
+        try:
+            el = self._uia.GetFocusedElement()
+            if not el or bool(el.CurrentIsPassword):
+                return PatternResult(False, "no plain text box in focus")
+            pattern = self._pattern(el, "value")
+            if pattern is None or bool(pattern.CurrentIsReadOnly):
+                return PatternResult(False, "no writable value")
+            if str(pattern.CurrentValue or ""):
+                return PatternResult(False, "the box is not empty")           # typing would add, not replace
+            pattern.SetValue(text)
+            back = str(pattern.CurrentValue or "")
+        except Exception as exc:  # noqa: BLE001
+            return PatternResult(False, f"value failed: {type(exc).__name__}")
+        if not back:
+            return PatternResult(False, "the box stayed empty")               # nothing was written: type instead
+        return PatternResult(True, "filled" if back == text else "filled (the app changed the text)")
 
     @staticmethod
     def _rect_of(el) -> tuple[int, int, int, int] | None:  # noqa: ANN001 - IUIAutomationElement
@@ -895,6 +1039,10 @@ class Perception:
         was busy or slow). The marks layer polls this slowly while a persistent mark is shown."""
         return self.uia.element_rect(key)
 
+    def element_state(self, element_id: str) -> ElementState | str | None:
+        """A control of the latest look as it is now (see UiaWalker.element_state)."""
+        return self.uia.element_state(element_id)
+
     def stop(self) -> None:
         self.grabber.stop()
         self.uia.shutdown()
@@ -946,9 +1094,17 @@ class Perception:
             return True
         return self.ops.diff(obs.frame, latest.rgb) > self.cfg.CHANGE_THRESHOLD
 
+    def latest_frame(self, monitor: osc.Monitor) -> CapturedFrame | None:
+        """The newest captured frame of ``monitor`` right now (never waits for one)."""
+        try:
+            return self.grabber.latest_for(monitor, 0.02)
+        except Exception:  # noqa: BLE001 - a stand-in grabber, or capture is down
+            return None
+
     def wait_for_settle(self, monitor: osc.Monitor, start_ms: float,
                         baseline: CapturedFrame | None,
-                        should_abort: Callable[[], bool]) -> tuple[CapturedFrame | None, bool]:
+                        should_abort: Callable[[], bool],
+                        profile: settle_mod.SettleProfile | None = None) -> tuple[CapturedFrame | None, bool]:
         """Return the first frame after the screen stops moving (or the newest at timeout).
 
         DXGI only produces a frame when something on screen changed, so "no new
@@ -958,6 +1114,8 @@ class Perception:
             app may simply not have started reacting yet.
         """
         cfg = self.cfg
+        if profile is not None:
+            return self._settle_with_profile(monitor, baseline, should_abort, profile)
         poll = cfg.SETTLE_POLL_MS / 1000.0
         quiet_ms_no_motion = max(cfg.SETTLE_MIN_MS, 120)
         timeout_ms = cfg.SETTLE_TIMEOUT_SEC * 1000.0
@@ -995,9 +1153,33 @@ class Perception:
             if elapsed >= timeout_ms:
                 return cur, False
 
+    def _settle_with_profile(self, monitor: osc.Monitor, baseline: CapturedFrame | None,
+                             should_abort: Callable[[], bool],
+                             profile: settle_mod.SettleProfile) -> tuple[CapturedFrame | None, bool]:
+        """The adaptive wait: how long to stay still, and when to give up, depends on the action."""
+        grabber = self.grabber
+
+        class Source:
+            last: CapturedFrame | None = baseline
+
+            def latest(self) -> tuple[int, np.ndarray] | None:
+                frame = grabber.latest_for(monitor, 0.05)
+                if frame is None:
+                    return None
+                self.last = frame
+                return frame.seq, frame.rgb
+
+        source = Source()
+        base = (baseline.seq, baseline.rgb) if baseline is not None else None
+        done = settle_mod.wait_until_still(
+            source, profile, diff=self.ops.diff, clock=now_ms, sleep=time.sleep, should_abort=should_abort,
+            baseline=base, poll_ms=float(self.cfg.SETTLE_POLL_MS), threshold=self.cfg.SETTLE_DIFF_THRESHOLD)
+        return source.last, done.settled
+
     def observe(self, *, hwnd: int | None = None, settle_from_ms: float | None = None,
                 baseline: Observation | None = None,
-                should_abort: Callable[[], bool] = osc.ABORT_EVENT.is_set) -> Observation:
+                should_abort: Callable[[], bool] = osc.ABORT_EVENT.is_set,
+                settle: settle_mod.SettleProfile | None = None) -> Observation:
         hwnd = hwnd or self.target_window()
         try:
             monitor = osc.monitor_for_window(hwnd)
@@ -1024,7 +1206,7 @@ class Perception:
                 if baseline is not None and baseline.monitor.rect == monitor.rect:
                     base_frame = CapturedFrame(baseline.seq, baseline.captured_ms, baseline.frame,
                                                baseline.monitor, baseline.capture_backend)
-                frame, settled = self.wait_for_settle(monitor, settle_from_ms, base_frame, should_abort)
+                frame, settled = self.wait_for_settle(monitor, settle_from_ms, base_frame, should_abort, settle)
             else:
                 # Capture is off while idle, so the first frame can take a moment (DXGI start-up).
                 frame = self.grabber.latest_for(monitor, 1.5)
