@@ -556,7 +556,8 @@ class VoiceCommandListener:
         # When Skyfall's own voice last played (time.monotonic()), so the pre-roll can leave it out.
         self._sound_at = sound_at
         self.cfg = cfg
-        self._on_caption = on_caption if cfg.LIVE_CAPTIONS else None
+        self._caption_cb = on_caption
+        self.captions_enabled = bool(cfg.LIVE_CAPTIONS) and on_caption is not None   # Settings can flip it live
         self._caption_gen = 0
         self.echo: EchoCanceller | None = None
         if cfg.ECHO_CANCEL:
@@ -592,6 +593,16 @@ class VoiceCommandListener:
         self._early_text = ""
         self._hf_thread: threading.Thread | None = None
         self.recorder.on_block = self._on_block
+
+    @property
+    def _on_caption(self) -> Callable[[str], None] | None:
+        return self._caption_cb if self.captions_enabled else None
+
+    def set_captions(self, on: bool) -> None:
+        """Live captions on or off, at once. Early start reads them, so it goes off with them."""
+        self.captions_enabled = bool(on) and self._caption_cb is not None
+        if not self.captions_enabled:
+            self.early_start = False
 
     def start(self) -> None:
         self.recorder.open()
@@ -946,7 +957,9 @@ class VoiceCommandListener:
                     text = rest
             if text and text != shown and self._phase == "recording" and gen == self._caption_gen:
                 shown = text
-                self._on_caption(text)
+                show = self._on_caption
+                if show is not None:
+                    show(text)
             if self.early_start and not self._early_text and not self._quiet and text:
                 self._maybe_start_early(text, audio, woke, gen)
 

@@ -26,6 +26,7 @@ from test_hands_free import BLOCK, room, voice
 import main
 import quick_commands as qc
 import settings_window as sw
+import user_settings as us
 import voice_input
 from config import SkyfallConfig
 
@@ -300,7 +301,7 @@ def test_settings_rows_save_the_right_types(monkeypatch: pytest.MonkeyPatch) -> 
     assert applied[-1] is True
     win.cfg = SkyfallConfig(USE_GPU=False, LIVE_CAPTIONS=False)
     off_row = win._early_start_row()
-    assert not off_row.findChildren(sw.ToggleSwitch)[0].isEnabled()
+    assert off_row.findChildren(sw.ToggleSwitch)[0].isEnabled()       # never greyed out: it turns captions on
 
 
 def test_overlay_options_are_passed_only_where_supported() -> None:
@@ -318,3 +319,34 @@ def test_single_esc_goes_to_the_overlay_when_it_handles_esc() -> None:
     app.ui.escape_pressed = lambda busy: calls.append(busy) or True
     app._on_single_esc()
     assert calls == [True] and app.ui.cleared == 0                     # the overlay decides (review cancel)
+
+
+def test_early_start_switch_is_never_greyed_out_and_turns_captions_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The switch used to be disabled whenever Live captions were off, so it could not be turned on."""
+    QApplication.instance() or QApplication([])
+    saved: list[dict[str, object]] = []
+    monkeypatch.setattr(us, "save_settings", lambda d: saved.append(dict(d)))
+    monkeypatch.setattr(us, "load_settings", lambda: {})
+
+    class FakeApp:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, bool]] = []
+
+        def set_early_start(self, on: bool) -> None:
+            self.calls.append(("early", on))
+
+        def set_live_captions(self, on: bool) -> None:
+            self.calls.append(("captions", on))
+
+        talk_button = "ctrl+shift+space"
+
+    app = FakeApp()
+    cfg = SkyfallConfig(USE_GPU=False, LIVE_CAPTIONS=False, EARLY_START=False)
+    win = sw.SettingsWindow(cfg, on_restart=lambda: None, on_open_logs=lambda: None, talk_button=app)
+    early, captions = win._early_switch, win._captions_switch
+    assert early.isEnabled() and not early.isChecked() and not captions.isChecked()
+    early.setChecked(True)                                       # the user turns it on
+    assert app.calls == [("early", True)]
+    assert captions.isChecked()                                  # it turned the captions on too
+    captions.setChecked(False)                                   # captions off: early start goes with them
+    assert app.calls[-1] == ("captions", False) and not early.isChecked()

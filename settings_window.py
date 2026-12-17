@@ -424,8 +424,7 @@ class SettingsWindow(QWidget):
                              "Open or switch apps, close windows, pause music, change the volume and search the "
                              "web straight away, without waiting for Claude. Anything else still goes to Claude.",
                              True),
-            self._toggle_row("LIVE_CAPTIONS", "Live captions",
-                             "Show your words in Skyfall while you talk. Uses a little CPU while you speak.", True),
+            self._live_captions_row(),
             self._mic_test_row(),
             self._vocab_row(),
         ]))
@@ -776,20 +775,55 @@ class SettingsWindow(QWidget):
             "Size of the top bar and the marks. You can also say \u201cmake the text bigger\u201d.",
             self.TEXT_SIZES, apply is None, on_change=apply)
 
+    @staticmethod
+    def _set_switch(sw: ToggleSwitch | None, on: bool) -> None:
+        """Show a state without firing the switch's own handler."""
+        if sw is not None and sw.isChecked() != on:
+            sw.blockSignals(True)
+            sw.setChecked(on)
+            sw.blockSignals(False)
+            sw.update()
+
+    def _live_captions_row(self) -> QWidget:
+        apply = getattr(self._talk, "set_live_captions", None)
+        sw = ToggleSwitch(bool(self.cfg.LIVE_CAPTIONS))
+        self._captions_switch = sw
+
+        def toggled(on: bool) -> None:
+            if apply is not None:
+                apply(bool(on))
+            elif on:
+                self._save("LIVE_CAPTIONS", True, True)
+            else:
+                self._save("LIVE_CAPTIONS", False, True)
+                self._save("EARLY_START", False, True)
+            if not on:
+                self._set_switch(getattr(self, "_early_switch", None), False)   # it needs the captions
+
+        sw.toggled.connect(toggled)
+        return self._row("Live captions",
+                         "Show your words in Skyfall while you talk. Uses a little CPU while you speak.", sw)
+
     def _early_start_row(self) -> QWidget:
-        captions = bool(self.cfg.LIVE_CAPTIONS)
         desc = ("At a pause, Skyfall starts on what you've said so far, and anything you add adjusts it. "
                 "Saves a moment only when you pause before letting go; a pause mid-sentence often starts it "
-                "on the first half, which costs an extra request and can start the wrong thing.")
-        if not captions:
-            desc += " Needs Live captions: turn them on first."
+                "on the first half, which costs an extra request and can start the wrong thing. "
+                "It reads your Live captions, so turning it on turns them on too.")
         apply = getattr(self._talk, "set_early_start", None)
-        sw = ToggleSwitch(bool(self.cfg.EARLY_START) and captions)
-        if apply is not None:
-            sw.toggled.connect(lambda on: apply(bool(on)))
-        else:
-            sw.toggled.connect(lambda on: self._save("EARLY_START", bool(on), True))
-        sw.setEnabled(captions)
+        sw = ToggleSwitch(bool(self.cfg.EARLY_START) and bool(self.cfg.LIVE_CAPTIONS))
+        self._early_switch = sw
+
+        def toggled(on: bool) -> None:
+            if apply is not None:
+                apply(bool(on))
+            else:
+                self._save("EARLY_START", bool(on), True)
+                if on:
+                    self._save("LIVE_CAPTIONS", True, True)
+            if on:
+                self._set_switch(getattr(self, "_captions_switch", None), True)
+
+        sw.toggled.connect(toggled)
         return self._row("Start acting while I'm still talking", desc, sw)
 
     def _combo_row(self, field: str, name: str, desc: str, options: list[tuple[str, str]]) -> QWidget:

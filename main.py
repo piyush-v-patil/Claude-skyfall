@@ -408,12 +408,30 @@ class SkyfallApp:
             apply(mode)
 
     def set_early_start(self, on: bool) -> None:
-        """Start acting at a pause while you're still talking (Settings). Applies at once."""
+        """Start acting at a pause while you're still talking (Settings). Applies at once.
+
+        It reads the live captions, so turning it on turns them on too."""
         from user_settings import save_settings  # noqa: PLC0415
 
+        changes: dict[str, bool] = {"EARLY_START": bool(on)}
+        if on:
+            changes["LIVE_CAPTIONS"] = True
         if self.voice is not None:
-            self.voice.early_start = bool(on) and bool(self.cfg.LIVE_CAPTIONS)
-        save_settings({"EARLY_START": bool(on)})
+            if on:
+                self.voice.set_captions(True)
+            self.voice.early_start = bool(on) and self.voice.captions_enabled
+        save_settings(changes)
+
+    def set_live_captions(self, on: bool) -> None:
+        """Live captions on or off (Settings). Applies at once; early start needs them, so it goes off too."""
+        from user_settings import save_settings  # noqa: PLC0415
+
+        changes: dict[str, bool] = {"LIVE_CAPTIONS": bool(on)}
+        if not on:
+            changes["EARLY_START"] = False
+        if self.voice is not None:
+            self.voice.set_captions(on)
+        save_settings(changes)
 
     def _on_voice_command(self, text: str, spec: Future | None, meta: dict) -> None:
         from telemetry import print_event  # noqa: PLC0415
