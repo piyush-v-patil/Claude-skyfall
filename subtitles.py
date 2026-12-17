@@ -182,7 +182,10 @@ def protect(hwnd: int) -> None:
 def display_text(text: str) -> str:
     """What the bar shows for a reply: the same cleaning the voice gets (no markdown marks, links turned into
     "a link", lines made into sentences), but the whole text, never cut short."""
-    return speakable(text, limit=len(text) + 1)
+    cleaned = speakable(text, limit=len(text) + 1)
+    if "\n" not in text.strip() and cleaned.endswith(".") and not text.rstrip().endswith("."):
+        cleaned = cleaned[:-1]            # one line the writer left unpunctuated ("Text size 125%"): keep it so
+    return cleaned
 
 
 def piece_seconds(piece: str) -> float:
