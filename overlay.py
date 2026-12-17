@@ -2176,8 +2176,16 @@ class OverlayController(QObject):
             return ""
         mark_id = self._shown.new_id()
         self._shown.add(MarkInfo(mark_id, "point", " ".join((text or "").split()), number, anchor.element_id))
-        self.call_soon(lambda: self.marks.pin(anchor, text, number, mark_id))
+        self.call_soon(lambda: self._pin_if_still_wanted(anchor, text, number, mark_id))
         return mark_id
+
+    def _pin_if_still_wanted(self, anchor: Anchor, text: str, number: int | None, mark_id: str) -> None:
+        """Runs on the UI thread. A pin that was queued before a clear (or before marks were switched off)
+        but runs after it must not appear: the registry of marks Claude was told about is the one truth, and a
+        clear removes the id from it at once, whichever thread asked. (A call made on the UI thread can run
+        ahead of calls other threads queued earlier, so queue order alone is not enough.)"""
+        if mark_id in self._shown:
+            self.marks.pin(anchor, text, number, mark_id)
 
     def clear_marks(self) -> None:
         self._shown.clear()
