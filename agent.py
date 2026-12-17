@@ -28,7 +28,7 @@ import time
 import urllib.request
 import uuid
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Literal, Protocol
 
@@ -37,9 +37,10 @@ import httpx2
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 import os_control as osc
-from config import SkyfallConfig
-from marks_api import Anchor, MarkInfo
-from perception import Observation, Perception
+import settle as settle_mod
+from config import SkyfallConfig, flag
+from marks_api import RECT_UNKNOWN, Anchor, MarkInfo
+from perception import BROWSERS, CLICK_PATTERNS, Observation, Perception
 from telemetry import SessionLogger, Stopwatch, TurnMetrics, now_ms, print_event, print_task_summary, print_turn
 
 log = logging.getLogger("skyfall.agent")
@@ -69,6 +70,11 @@ NOT_TEXT_TYPES = {"Button", "SplitButton", "Hyperlink", "MenuItem", "MenuBar", "
 TEXT_TYPES = {"Edit", "Document", "ComboBox"}
 FOCUS_SETTLE_S = 0.4         # after a click or shortcut, how long the new field may take to get focus
 # Smart marks (see ActionExecutor._mark_target): rules that keep the screen calm.
+STALE_SLACK_PX = 4           # a control that moved but still holds the click point is fine
+BETWEEN_CAP_MS = 800         # between two steps never wait longer than this for the screen to settle
+STEP_NEEDS_SETTLE = {"click", "double_click", "right_click", "middle_click", "drag", "open_app", "open_url",
+                     "focus_window"}
+_MODIFIER_KEYS = {"ctrl", "shift", "alt", "win", "lwin", "rwin"}
 HIGHLIGHT_MAX_SHARE = 0.40   # an element this big is a page or pane, not a target worth outlining
 SAME_MARK_S = 1.5            # the same element again within this: no new highlight
 MARK_GAP_S = 0.3             # steps this close together: one highlight, not a flicker
@@ -503,6 +509,10 @@ class ModelRouter:
             return self.cfg.REASONING_MODEL, reason
         return self.cfg.FAST_MODEL, "default"
 
+    def escalate(self, reason: str) -> None:
+        """Use the stronger model for the next turn (an action keeps having no effect)."""
+        self._escalate_next = reason
+
     def record(self, *, changed: bool | None, expect_change: bool, escalate_flag: bool) -> None:
         if escalate_flag:
             self._escalate_next = "model requested escalation"
@@ -643,6 +653,39 @@ def nearby_rects(obs: Observation, target: Any) -> tuple[tuple[int, int, int, in
     return tuple(rect for _d, rect in found[:NEARBY_MAX])
 
 
+@dataclass
+class StepWatch:
+    """One action whose effect is checked: the screen as it was just before, and as it was just after."""
+    i: int
+    kind: str                              # click | submit | type | scroll (settle.judged_kind)
+    label: str                             # the target's name, for the note Claude gets
+    key: tuple                             # what "the same action" means (settle.action_key)
+    before: Any                            # CapturedFrame just before the action, or None
+    roi: tuple[int, int, int, int] | None  # the target's box in frame pixels
+    fg_before: int = 0
+    after: Any = None                      # the settled frame right after (None: not known yet)
+    fg_after: int = 0
+    ok: bool = False                       # the action itself worked (a failed one is not judged)
+
+
+@dataclass
+class TurnJudgement:
+    """What the turn's actions did (see ActionExecutor.judge_turn)."""
+    extra: dict[str, Any] = field(default_factory=dict)   # for Claude: no_effect / stuck
+    level: int = 0                                         # 0 fine, 1 warned, 2 switch model, 3 ask the user
+    label: str = ""
+    count: int = 0
+
+
+def _names_alike(old: str, new: str) -> bool:
+    """Is it still the same control? Numbers and punctuation come and go ("Inbox (3)"), and a name may be
+    cut short; a name sharing no word with the old one is a different control."""
+    def words(text: str) -> set[str]:
+        return set(re.findall(r"[^\W\d_]+", text.casefold()))
+    a, b = words(old), words(new)
+    return not a or not b or bool(a & b)
+
+
 class ActionExecutor:
     def __init__(self, cfg: SkyfallConfig, perception: Perception, ui: AgentUI) -> None:
         self.cfg = cfg
@@ -660,6 +703,10 @@ class ActionExecutor:
         self._last_mark_at = -1e9
         self._notes_seen: set[tuple[str, str]] = set()
         self._pin_texts: list[str] = []         # labels pinned during this task (see drop_pin_echo)
+        # Checking what each action did (NOOP_DETECTION) and how long to wait for the screen (SETTLE_MODE).
+        self._stuck = settle_mod.StuckTracker()
+        self._runs: list[BatchRun] = []         # the batches of the current turn
+        self.last_profile: settle_mod.SettleProfile | None = None   # how to settle after the turn's last step
 
     # ------------------------------------------------------------- marks
     def new_task(self) -> None:
@@ -668,6 +715,9 @@ class ActionExecutor:
         self._notes_seen.clear()
         self._last_mark_key, self._last_mark_at = None, -1e9
         self._pin_texts.clear()
+        self._stuck.reset()
+        self._runs.clear()
+        self.last_profile = None
 
     def drop_pin_echo(self, message: str) -> str:
         """The reply, minus a sentence that only repeats a mark (pinned this task or still on screen)."""
@@ -707,6 +757,241 @@ class ActionExecutor:
     def _step_delay_ms(self) -> float:
         base = float(self.cfg.ACTION_STEP_DELAY_MS)
         return {"fast": base * 0.5, "deliberate": base + DELIBERATE_EXTRA_MS}.get(self.cfg.ACTION_SPEED, base)
+
+    # ----------------------------------------------- settling, effect checks, patterns
+    def _adaptive(self) -> bool:
+        """Wait for the screen to settle by what was just done (SETTLE_MODE), not by fixed pauses."""
+        return (flag(self.cfg, "SETTLE_MODE") == "adaptive" and hasattr(self.perception, "latest_frame")
+                and hasattr(self.perception, "wait_for_settle"))
+
+    @staticmethod
+    def _fg() -> int:
+        try:
+            return int(osc.foreground_window()) if osc.IS_WINDOWS else 0
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def _frame(self, obs: Observation) -> Any:
+        fn = getattr(self.perception, "latest_frame", None)
+        if fn is None:
+            return None
+        try:
+            return fn(obs.monitor)
+        except Exception:  # noqa: BLE001
+            return None
+
+    @staticmethod
+    def _needs_settle(prev: ActionStep, nxt: ActionStep) -> bool:
+        """After this step, is the next one likely to depend on the screen having reacted?"""
+        if nxt.type in ("wait", *MARK_ONLY_ACTIONS):
+            return False
+        if prev.type in STEP_NEEDS_SETTLE:
+            return True
+        if prev.type == "type":
+            return (prev.text or "").endswith("\n")
+        if prev.type == "hotkey":
+            keys = {osc.normalize_key_name(k) for k in prev.keys or []}
+            if keys & {"win", "lwin", "rwin"}:
+                return False                                  # the Start menu has its own wait
+            return len(keys) >= 2 or bool(keys & {"enter", "return", "f5", "esc"})
+        return False
+
+    def _settle_between(self, run: BatchRun, prev: ActionStep) -> None:
+        """Adaptive: instead of a fixed pause, wait until the screen has reacted to ``prev`` and is still."""
+        profile = settle_mod.profile_for(prev.type, prev.keys, prev.text)
+        profile = replace(profile, cap_ms=min(profile.cap_ms, BETWEEN_CAP_MS))
+        try:
+            frame, _settled = self.perception.wait_for_settle(
+                run.obs.monitor, now_ms(), run.prev_before,
+                lambda: osc.ABORT_EVENT.is_set() or osc.TAKEOVER_EVENT.is_set(), profile)
+        except Exception:  # noqa: BLE001 - never fail a step over the wait: fall back to the fixed pause
+            self.input._sleep(self._step_delay_ms())  # noqa: SLF001
+            return
+        run.carry = frame
+        watch = run.last_watch
+        if watch is not None and frame is not None:
+            watch.after, watch.fg_after = frame.rgb, self._fg()
+        if self.cfg.ACTION_SPEED == "deliberate":
+            self.input._sleep(DELIBERATE_EXTRA_MS)  # noqa: SLF001
+
+    def _roi(self, obs: Observation, step: ActionStep, native: tuple[int, int] | None) -> tuple | None:
+        """The box around a click's target, in the pixels of the monitor's frame."""
+        rect = None
+        if step.element_id:
+            el = obs.element(step.element_id)
+            if el is not None:
+                rect = (el.rect.left, el.rect.top, el.rect.right, el.rect.bottom)
+        if rect is None and native is not None:
+            rect = (native[0] - 24, native[1] - 24, native[0] + 24, native[1] + 24)
+        if rect is None:
+            return None
+        mon = obs.monitor.rect
+        return (rect[0] - mon.left, rect[1] - mon.top, rect[2] - mon.left, rect[3] - mon.top)
+
+    def _begin_watch(self, run: BatchRun, i: int, step: ActionStep, native: tuple[int, int] | None,
+                     label: str, control_type: str) -> StepWatch | None:
+        """Note the screen just before an action, so what it changed can be checked afterwards."""
+        run.last_watch = None
+        before, run.carry = run.carry or self._frame(run.obs), None
+        run.prev_before = before
+        if step.type not in ("wait", *MARK_ONLY_ACTIONS):
+            self.last_profile = settle_mod.profile_for(step.type, step.keys, step.text)
+        if before is None or not flag(self.cfg, "NOOP_DETECTION"):
+            return None
+        kind = settle_mod.judged_kind(step.type, step.keys, step.text, control_type)
+        if kind is None:
+            return None
+        watch = StepWatch(i, kind, label.strip(), settle_mod.action_key(step.type, label, native, step.text),
+                          before, self._roi(run.obs, step, native) if step.type != "type" else None, self._fg())
+        run.watches.append(watch)
+        run.last_watch = watch
+        return watch
+
+    def judge_turn(self, obs: Observation) -> TurnJudgement:
+        """After the turn's actions and the settled look: which of them changed nothing, and is Claude
+        going round in circles? (NOOP_DETECTION)"""
+        runs, self._runs = self._runs, []
+        watches = [w for r in runs for w in r.watches if w.ok]
+        if not watches or not flag(self.cfg, "NOOP_DETECTION"):
+            return TurnJudgement()
+        items: list[dict[str, Any]] = []
+        verdict, last = settle_mod.Verdict(0, 0), None
+        for n, w in enumerate(watches):
+            if w.after is not None:
+                after, fg_after = w.after, w.fg_after
+            elif n == len(watches) - 1:
+                after, fg_after = obs.frame, obs.fg_hwnd
+            else:
+                continue                                      # not settled right after it: cannot judge
+            before = w.before.rgb
+            changed_fg = bool(w.fg_before and fg_after and w.fg_before != fg_after)
+            effect = settle_mod.step_effect(before, after, w.roi, changed_fg)
+            verdict = self._stuck.record(w.key, effect.changed)
+            if not effect.changed:
+                items.append({"i": w.i, "kind": w.kind, "label": w.label})
+                last = w
+        extra: dict[str, Any] = {}
+        if items:
+            extra["no_effect"] = settle_mod.noop_note(items)
+        label = last.label if last is not None else ""
+        if verdict.level >= 1:
+            what = f"“{label}”" if label else "that action"
+            extra["stuck"] = (f"{what} has had no visible effect {verdict.count} times in a row: do not "
+                              "repeat it; use a different control, a keyboard route or another approach")
+        return TurnJudgement(extra, verdict.level, label, verdict.count)
+
+    def _recheck_target(self, obs: Observation, eid: str, nx: int, ny: int, name: str) -> tuple[int, int, bool]:
+        """Just before acting: is the control still there, still the same, still where Claude saw it?
+
+        Claude chose it from a screenshot a moment ago (longer with streamed actions: the page may have
+        moved on). Gone or renamed: nothing is clicked and Claude is told to look again. Moved but the
+        same control: click where it is now. Unknown (a slow app): carry on, the covered check still runs."""
+        state_fn = getattr(self.perception, "element_state", None)
+        if state_fn is None:
+            return nx, ny, False
+        try:
+            state = state_fn(eid)
+        except Exception:  # noqa: BLE001
+            return nx, ny, False
+        if state is RECT_UNKNOWN or isinstance(state, str):
+            return nx, ny, False
+        label = f"{eid} “{name[:30]}”" if name else eid
+        if state is None:
+            raise ValueError(f"{label} is no longer on screen: nothing was clicked, because the screen changed "
+                             "since the screenshot. Look at the screen again.")
+        if name and state.name and not _names_alike(name, state.name):
+            raise ValueError(f"{label} is now “{state.name[:30]}”: nothing was clicked, because the screen "
+                             "changed since the screenshot. Look at the screen again.")
+        left, top, right, bottom = state.rect
+        if not (left - STALE_SLACK_PX <= nx <= right + STALE_SLACK_PX
+                and top - STALE_SLACK_PX <= ny <= bottom + STALE_SLACK_PX):
+            return (left + right) // 2, (top + bottom) // 2, True
+        return nx, ny, False
+
+    def _click_by_pattern(self, step: ActionStep, control_type: str) -> str | None:
+        """UIA_PATTERNS (experimental): press / toggle / select / expand through Windows instead of the
+        mouse. None: not used (off, no such pattern, refused): the caller clicks as usual."""
+        if step.type != "click" or not step.element_id or not flag(self.cfg, "UIA_PATTERNS"):
+            return None
+        act = getattr(self.perception, "act_pattern", None)
+        if act is None:
+            return None
+        for kind in CLICK_PATTERNS.get(control_type, ()):
+            try:
+                result = act(step.element_id, kind)
+            except Exception:  # noqa: BLE001
+                return None
+            if result.uncertain:                        # it may have happened: never add a click on top
+                return f"pressed through Windows ({kind}); no confirmation yet"
+            if result.ok:
+                return f"pressed through Windows ({kind})"
+        return None
+
+    def _type_by_value(self, text: str, focus: Any, obs: Observation) -> bool:
+        """UIA_PATTERNS (experimental): fill an empty, plain, native text box in one go. Never for password
+        fields, boxes that already hold text (typing would add, not replace) or web pages (their scripts
+        only hear real key presses). True: done, do not type."""
+        body = text.rstrip("\n")
+        if (not flag(self.cfg, "UIA_PATTERNS") or focus is None or getattr(focus, "type", "") != "Edit"
+                or getattr(focus, "is_password", False) or getattr(focus, "value", None) != ""
+                or not body or "\t" in body or "\n" in body or len(body) > 2000):
+            return False
+        exe = os.path.basename(obs.process).lower().removesuffix(".exe")
+        if exe in BROWSERS or osc.is_web_surface(obs.fg_hwnd):
+            return False
+        setter = getattr(self.perception, "set_focused_value", None)
+        if setter is None:
+            return False
+        try:
+            result = setter(body)
+        except Exception:  # noqa: BLE001
+            return False
+        if not (result.ok or result.uncertain):
+            return False
+        if text.endswith("\n"):
+            self.input.type_text("\n")                  # the Enter that was asked for
+        return True
+
+    def _do_hotkey(self, step: ActionStep, run: BatchRun, rec: dict[str, Any]) -> str:
+        rec["keys"] = step.keys
+        keys = [osc.normalize_key_name(k) for k in step.keys or []]
+        prev = run.prev
+        if keys == ["enter"] and prev is not None and prev.type == "type" and \
+                (prev.text or "").endswith("\n") and run.results and run.results[-1].ok:
+            rec["skipped"] = "double enter"
+            return "skipped: the text before already ended with Enter"
+        opens_start = keys in (["win"], ["lwin"], ["win", "s"])
+        before = osc.foreground_window() if opens_start else 0
+        self.input.hotkey(step.keys or [])
+        if opens_start:
+            run.start_menu_from = before      # the next step waits for the Start menu
+        return "ok"
+
+    def _do_type(self, step: ActionStep, run: BatchRun, rec: dict[str, Any], watch: StepWatch | None) -> str:
+        """A "type" step: check the right field has focus, don't retype text that is already there,
+        and write it (through Windows' value action if that option is on and fits, else key presses)."""
+        obs, inp = run.obs, self.input
+        text = step.text or ""
+        prev = run.prev
+        settle = prev is not None and (prev.type in POINTER_ACTIONS or prev.type in (
+            "hotkey", "open_app", "open_url", "focus_window"))
+        focus, skip = self._focus_for_typing(text, settle)
+        secret = bool(focus and focus.is_password)
+        rec["text"] = f"[REDACTED {len(text)} chars]" if secret else text[:200]
+        if watch is not None and focus is not None and getattr(focus, "rect", None):
+            mon, fr = obs.monitor.rect, focus.rect
+            watch.roi = (fr[0] - mon.left, fr[1] - mon.top, fr[2] - mon.left, fr[3] - mon.top)
+        if skip:
+            rec["skipped"] = skip
+            tail = text[len(text.rstrip("\n\t")):]
+            if tail:
+                inp.type_text(tail)           # still submit what is already there
+            return f"not typed again: {skip}" + (" (pressed Enter)" if "\n" in tail else "")
+        if self._type_by_value(text, focus, obs):
+            rec["pattern"] = "filled through Windows"
+            return "filled through Windows"
+        inp.type_text(text)
+        return "ok"
 
     def _worth_highlighting(self, anchor: Anchor, obs: Observation) -> bool:
         """Smart rule: highlight a clicked element, unless it is huge, or it would flicker (the same
@@ -940,14 +1225,19 @@ class ActionExecutor:
 
     def start_batch(self, obs: Observation) -> BatchRun:
         """Steps can then be run one at a time, e.g. while Claude is still writing the rest."""
-        return BatchRun(self, obs)
+        run = BatchRun(self, obs)
+        self._runs.append(run)
+        return run
 
     def _run_step(self, i: int, step: ActionStep, run: BatchRun) -> tuple[StepResult, bool]:
         """-> (result, stop the batch)."""
         obs, inp, results = run.obs, self.input, run.results
         self.ui.step(i, "running")
         if i and run.prev is not None and run.prev.type not in ("wait", *MARK_ONLY_ACTIONS):
-            inp._sleep(self._step_delay_ms())  # noqa: SLF001
+            if self._adaptive() and self._needs_settle(run.prev, step):
+                self._settle_between(run, run.prev)       # until the screen has reacted and is still
+            else:
+                inp._sleep(self._step_delay_ms())  # noqa: SLF001
         if run.start_menu_from is not None:
             before, run.start_menu_from = run.start_menu_from, None
             try:
@@ -959,11 +1249,18 @@ class ActionExecutor:
                 return results[-1], True
         rec: dict[str, Any] = {"i": i, "type": step.type}
         native: tuple[int, int] | None = None
+        tname = ttype = ""
+        watch: StepWatch | None = None
         try:
             inp.check_abort()
             if step.type in POINTER_ACTIONS or step.type == "drag" or (
                     step.type == "scroll" and (step.element_id or step.x is not None)):
                 nx, ny, how, tname, ttype = self._resolve(obs, step.element_id, step.x, step.y, step.source)
+                if step.element_id and step.type != "move":
+                    # Required, no switch: is it still the control Claude chose, where it saw it?
+                    nx, ny, relocated = self._recheck_target(obs, step.element_id, nx, ny, tname)
+                    if relocated:
+                        how += "+moved"
                 native = (nx, ny)
                 rec.update(target=how, native=[nx, ny], name=tname[:40])
                 if how.startswith("uia") and step.type != "move":
@@ -992,9 +1289,14 @@ class ActionExecutor:
                 return results[-1], True
 
             inp.check_abort()  # A confirmation may have blocked for several seconds.
-            detail = "ok"
+            watch = self._begin_watch(run, i, step, native, tname, ttype)
+            pattern_detail = self._click_by_pattern(step, ttype)
+            if pattern_detail:
+                rec["pattern"] = pattern_detail
+            detail = pattern_detail or "ok"
             if step.type == "click":
-                inp.click(*native)
+                if pattern_detail is None:
+                    inp.click(*native)
             elif step.type == "double_click":
                 inp.click(*native, count=2)
             elif step.type == "right_click":
@@ -1014,35 +1316,9 @@ class ActionExecutor:
                 sx, sy = native if native else (None, None)
                 inp.scroll(sx, sy, step.direction or "down", step.amount or 3)
             elif step.type == "type":
-                text = step.text or ""
-                prev = run.prev
-                settle = prev is not None and (prev.type in POINTER_ACTIONS or prev.type in (
-                    "hotkey", "open_app", "open_url", "focus_window"))
-                focus, skip = self._focus_for_typing(text, settle)
-                secret = bool(focus and focus.is_password)
-                rec["text"] = f"[REDACTED {len(text)} chars]" if secret else text[:200]
-                if skip:
-                    rec["skipped"] = skip
-                    tail = text[len(text.rstrip("\n\t")):]
-                    if tail:
-                        inp.type_text(tail)           # still submit what is already there
-                    detail = f"not typed again: {skip}" + (" (pressed Enter)" if "\n" in tail else "")
-                else:
-                    inp.type_text(text)
+                detail = self._do_type(step, run, rec, watch)
             elif step.type == "hotkey":
-                rec["keys"] = step.keys
-                keys = [osc.normalize_key_name(k) for k in step.keys or []]
-                prev = run.prev
-                if keys == ["enter"] and prev is not None and prev.type == "type" and \
-                        (prev.text or "").endswith("\n") and run.results and run.results[-1].ok:
-                    rec["skipped"] = "double enter"
-                    detail = "skipped: the text before already ended with Enter"
-                else:
-                    opens_start = keys in (["win"], ["lwin"], ["win", "s"])
-                    before = osc.foreground_window() if opens_start else 0
-                    inp.hotkey(step.keys or [])
-                    if opens_start:
-                        run.start_menu_from = before      # the next step waits for the Start menu
+                detail = self._do_hotkey(step, run, rec)
             elif step.type in ("open_app", "open_url"):
                 rec["text"] = (step.text or "")[:200]
                 detail = self._open(step)
@@ -1078,6 +1354,8 @@ class ActionExecutor:
                 detail = "switched"
             results.append(StepResult(i, step.type, True, detail, native,
                                       obs.native_to_image(*native) if native else None, rec))
+            if watch is not None:
+                watch.ok = not rec.get("skipped")          # a step that was skipped changed nothing
             self.ui.step(i, "done")
             return results[-1], False
         except osc.AbortedError:
@@ -1108,6 +1386,11 @@ class BatchRun:
         self.start_menu_from: int | None = None     # Win was pressed: the next step waits for Start
         self.stopped = False
         self._started = False
+        # Effect checking and settling (see ActionExecutor._begin_watch / _settle_between).
+        self.watches: list[StepWatch] = []
+        self.last_watch: StepWatch | None = None
+        self.prev_before: Any = None                # the frame before the previous step
+        self.carry: Any = None                      # the settled frame after it, for the next step's "before"
 
     def step(self, step: ActionStep) -> bool:
         """Run the next step. False once the batch has stopped (a step failed or was denied)."""
@@ -1321,9 +1604,20 @@ def _iter_blocks(messages: list[dict[str, Any]]) -> Iterator[tuple[list[Any], in
                 yield content, idx, block
 
 
-def prune_history(messages: list[dict[str, Any]], max_images: int) -> int:
+def count_screenshots(messages: list[dict[str, Any]]) -> int:
+    return sum(1 for _c, _i, b in _iter_blocks(messages) if isinstance(b, dict) and b.get("type") == "image")
+
+
+def prune_history(messages: list[dict[str, Any]], max_images: int, slack: int = 0) -> int:
     """Replace all but the newest ``max_images`` screenshots (and their UI tables)
-    with one-line placeholders. Returns the number of blocks pruned."""
+    with one-line placeholders. Returns the number of blocks pruned.
+
+    With ``slack``: do nothing until there are more than ``max_images + slack`` screenshots, then prune
+    back to ``max_images``. Replacing an old screenshot changes the start of the conversation, so the
+    API cannot reuse its cached copy of everything after it; pruning every turn therefore re-reads the
+    whole history every turn, while pruning in batches leaves the cache valid in between."""
+    if slack and count_screenshots(messages) <= max_images + slack:
+        return 0
     images_seen = 0
     contexts_seen = 0
     pruned = 0

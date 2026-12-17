@@ -1043,6 +1043,13 @@ class Perception:
         """A control of the latest look as it is now (see UiaWalker.element_state)."""
         return self.uia.element_state(element_id)
 
+    def act_pattern(self, element_id: str, kind: str) -> PatternResult:
+        """Act on a control of the latest look through Windows' own accessibility action."""
+        return self.uia.act_pattern(element_id, kind)
+
+    def set_focused_value(self, text: str) -> PatternResult:
+        return self.uia.set_focused_value(text)
+
     def stop(self) -> None:
         self.grabber.stop()
         self.uia.shutdown()
