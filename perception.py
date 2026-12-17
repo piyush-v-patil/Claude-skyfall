@@ -833,6 +833,11 @@ class Observation:
     def window_hwnd(self, window_id: str) -> int | None:
         return next((w["hwnd"] for w in self.windows if w["id"] == window_id), None)
 
+    def redacted_frame(self) -> np.ndarray:
+        """The full-resolution capture with secret areas blacked out: what anything that reads the screen
+        for Skyfall's own checks (OCR for the injection guard...) should look at."""
+        return redact.apply_redaction(self.frame, (self.monitor.rect.left, self.monitor.rect.top), self.redact_rects)
+
     @property
     def scale_x(self) -> float:
         return self.img_w / self.monitor.rect.width
@@ -901,6 +906,8 @@ class Perception:
         self.uia = UiaWalker(cfg)
         self.ignore_hwnds: set[int] = set()
         self._last_target_hwnd = 0
+        self._ocr_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr")
+        self._ocr_hint: dict[int, bool] = {}      # window -> did its last look need OCR (start it early next time)
 
     def start(self) -> None:
         self.grabber.start()
@@ -948,6 +955,7 @@ class Perception:
     def stop(self) -> None:
         self.grabber.stop()
         self.uia.shutdown()
+        self._ocr_pool.shutdown(wait=False, cancel_futures=True)
 
     def trim_gpu(self) -> None:
         trim = getattr(self.ops, "trim", None)
@@ -1045,15 +1053,46 @@ class Perception:
             if elapsed >= timeout_ms:
                 return cur, False
 
+    def _ocr_view(self, frame_rgb: np.ndarray, monitor: osc.Monitor, hwnd: int) -> tuple[np.ndarray, tuple[int, int]]:
+        """The part of the frame worth reading: the foreground window (never the whole monitor). -> (pixels,
+        the native pixel that pixel (0, 0) shows)."""
+        mon = monitor.rect
+        try:
+            wr = osc.window_rect(hwnd)
+            left, top = max(mon.left, int(wr.left)), max(mon.top, int(wr.top))
+            right, bottom = min(mon.right, int(wr.right)), min(mon.bottom, int(wr.bottom))
+        except Exception:  # noqa: BLE001
+            left, top, right, bottom = mon.left, mon.top, mon.right, mon.bottom
+        if right - left < 64 or bottom - top < 64:
+            left, top, right, bottom = mon.left, mon.top, mon.right, mon.bottom
+        return frame_rgb[top - mon.top:bottom - mon.top, left - mon.left:right - mon.left], (left, top)
+
+    def _start_ocr(self, frame_rgb: np.ndarray, monitor: osc.Monitor, hwnd: int) -> Future | None:
+        """Speculative OCR in parallel with the UI Automation walk, only for a window that needed it last
+        time (so a window with a good accessibility tree never pays for it)."""
+        if not self._ocr_hint.get(hwnd) or not ocr_layer.available():
+            return None
+        view, origin = self._ocr_view(frame_rgb, monitor, hwnd)
+        return self._ocr_pool.submit(lambda: (*ocr_layer.timed(view), origin))
+
     def _add_ocr_rows(self, elements: list[UIElement], rgb: np.ndarray, monitor: osc.Monitor, exe: str,
-                      secret_rects: list[tuple[int, int, int, int]]) -> str:
+                      secret_rects: list[tuple[int, int, int, int]], hwnd: int = 0,
+                      early: Future | None = None) -> str:
         """Thin accessibility tree: read the text on screen and add it as "t#" rows. -> a note for Claude."""
         controls = sum(1 for el in elements if el.type not in ("Text", "Image"))
-        if not ocr_layer.needs_ocr(controls, exe, BROWSERS) or not ocr_layer.available():
+        needed = ocr_layer.needs_ocr(controls, exe, BROWSERS)
+        self._ocr_hint[hwnd] = needed
+        if not needed or not ocr_layer.available():
             return ""
-        lines, ms = ocr_layer.timed(rgb)
-        rows = ocr_layer.to_rows(lines, (monitor.rect.left, monitor.rect.top), secret_rects=secret_rects,
-                                 existing=elements)
+        if early is not None:
+            try:
+                lines, ms, origin = early.result(timeout=5.0)
+            except Exception:  # noqa: BLE001 - slow or failed: read again below
+                early = None
+        if early is None:
+            view, origin = self._ocr_view(rgb, monitor, hwnd)
+            lines, ms = ocr_layer.timed(view)
+        rows = ocr_layer.to_rows(lines, origin, secret_rects=secret_rects, existing=elements)
         for n, row in enumerate(rows, 1):
             r = osc.Rect(*row.rect)
             elements.append(UIElement(id=f"t{n}", type="Text", name=row.text, rect=r, conf=row.conf))
@@ -1131,6 +1170,7 @@ class Perception:
                     mae = self.ops.diff(baseline.frame, frame.rgb)
                     changed = mae > self.cfg.CHANGE_THRESHOLD
 
+            ocr_early = self._start_ocr(frame.rgb, monitor, hwnd) if flag(self.cfg, "OCR_FALLBACK") == "auto" else None
             elements: list[UIElement] = []
             uia_ms, uia_note = 0.0, "skipped (previous walk still running)"
             if uia_future is not None:
@@ -1145,7 +1185,7 @@ class Perception:
             image, secret_rects, withheld = self._protect(elements, frame.rgb, monitor, size, image)
             ocr_note = ""
             if flag(self.cfg, "OCR_FALLBACK") == "auto" and not withheld:
-                ocr_note = self._add_ocr_rows(elements, frame.rgb, monitor, exe, secret_rects)
+                ocr_note = self._add_ocr_rows(elements, frame.rgb, monitor, exe, secret_rects, hwnd, ocr_early)
             browser_url = None
             if url_future is not None:
                 try:

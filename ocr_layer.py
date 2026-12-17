@@ -37,7 +37,7 @@ MIN_CHARS = 2
 MAX_ROWS = 40                       # rows added to the element table
 OCR_MIN_CONTROLS = 6                # fewer interactive controls than this: UI Automation is not enough
 OCR_MIN_CONTROLS_BROWSER = 14       # a browser page with few controls is probably an unexposed page
-MAX_SIDE = 2400                     # longer images are shrunk for the engine; boxes are scaled back
+MAX_SIDE = 1600                     # longer images are shrunk for the engine; boxes are scaled back
 CACHE_SIZE = 4
 
 
@@ -113,7 +113,8 @@ class _RapidOcr(_Engine):
         self._engine = RapidOCR()
 
     def read(self, rgb: np.ndarray) -> list[OcrLine]:
-        result, _elapsed = self._engine(np.ascontiguousarray(rgb[:, :, ::-1]))      # RapidOCR expects BGR
+        # BGR input; the angle classifier is skipped (screen text is upright): about 15% faster.
+        result, _elapsed = self._engine(np.ascontiguousarray(rgb[:, :, ::-1]), use_cls=False)
         out: list[OcrLine] = []
         for box, text, conf in result or []:
             xs = [p[0] for p in box]
@@ -162,8 +163,9 @@ def available() -> bool:
 
 
 def _signature(rgb: np.ndarray) -> str:
-    """A cheap fingerprint of an image: the same screen reads the same text."""
-    small = np.ascontiguousarray(rgb[::8, ::8])
+    """A cheap fingerprint of an image: the same screen reads the same text. Coarse on purpose, so a
+    blinking caret or a clock tick does not count as a different screen."""
+    small = np.ascontiguousarray(rgb[::8, ::8].mean(axis=2).astype(np.uint8) >> 4)
     return hashlib.blake2b(small.tobytes() + str(rgb.shape).encode(), digest_size=12).hexdigest()
 
 
