@@ -20,11 +20,14 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from test_agent_loop import FakePerception, FakeSession, RecordingUI
+
 import agent as agent_mod
 import control_server as cs
 import os_control as osc
 from config import SkyfallConfig
-from test_agent_loop import FakePerception, FakeSession, RecordingUI
+
+DEFAULT = "use-the-real-token"
 
 
 class FakeBridge:
@@ -66,16 +69,16 @@ class Env:
         self.tokens = cs.TokenStore(tmp / "control_token")
         self.token = self.tokens.get()
         self.server = cs.ControlServer(self.bridge, self.tokens, 0, lambda: self.dry,
-                                       limiter=cs.RateLimiter(10_000, 10_000))
+                                       limiter=cs.RateLimiter(10_000, 10_000), guard=cs.AuthGuard(limit=10_000))
         self.server.start()
         self.port = self.server.port
 
-    def post(self, payload: Any = None, *, token: str | None = "default", headers: dict[str, str] | None = None,
-             raw: bytes | None = None, content_type: str = "application/json", path: str = "/mcp") -> tuple[int, Any,
-                                                                                                          Any]:
+    def post(self, payload: Any = None, *, token: str | None = DEFAULT, headers: dict[str, str] | None = None,
+             raw: bytes | None = None, content_type: str = "application/json",
+             path: str = "/mcp") -> tuple[int, Any, Any]:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         hdrs = {"Content-Type": content_type}
-        if token == "default":
+        if token == DEFAULT:
             token = self.token
         if token is not None:
             hdrs["Authorization"] = f"Bearer {token}"
@@ -132,7 +135,7 @@ def test_token_is_long_private_persistent_and_replaceable(tmp_path: Path) -> Non
 
 # ------------------------------------------------------------------ who may talk to it
 def test_listens_on_loopback_only_and_refuses_other_peers(env: Env) -> None:
-    assert env.server._httpd.server_address[0] == "127.0.0.1"           # noqa: SLF001
+    assert env.server._httpd.server_address[0] == "127.0.0.1"
     ok = cs.check_request("127.0.0.1", f"127.0.0.1:{env.port}", None, env.port)
     assert ok is None and cs.check_request("::1", f"[::1]:{env.port}", None, env.port) is None
     assert cs.check_request("::ffff:127.0.0.1", f"localhost:{env.port}", None, env.port) is None
@@ -195,7 +198,7 @@ def test_wrong_tokens_lock_the_door_for_a_while(tmp_path: Path) -> None:
     try:
         body = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
         for _ in range(cs.AUTH_FAIL_LIMIT):
-            assert e.post(body, token="wrong")[0] == 401
+            assert e.post(body, token="wrong")[0] == 401  # noqa: S106
         status, _, resp = e.post(body)                                   # even the right token waits now
         assert status == 429 and int(resp.getheader("Retry-After")) >= 1
         now[0] += cs.AUTH_LOCK_S + 1
@@ -329,7 +332,8 @@ def test_a_tool_can_never_answer_a_confirmation(env: Env) -> None:
 
 
 def test_credentials_are_never_accepted_as_arguments(env: Env) -> None:
-    for arg in ("api_key", "ANTHROPIC_API_KEY".lower(), "token", "Password", "authorization", "secret"):
+    for arg in ("api_key", "anthropic_api_key", "token", "Password", "authorization", "secret", "accessKey",
+                "session_cookie"):
         out = env.tool("skyfall_run", {"goal": "x", arg: "sk-ant-123"})
         assert out["error"]["code"] == -32602 and "never accepts" in out["error"]["message"], arg
     assert env.tool("skyfall_run", {"goal": "x", "wat": 1})["error"]["message"].startswith("Unexpected argument")
@@ -405,9 +409,9 @@ def _app_bridge(monkeypatch: pytest.MonkeyPatch, allow: bool = False, dry_run: b
     monkeypatch.setattr(inp, "wait_for_physical_modifiers_released", lambda *a: True)
     monkeypatch.setattr(inp, "hotkey", lambda keys: pressed.append(tuple(keys)))
     monkeypatch.setattr(inp, "_sleep", lambda ms: None)
-    monkeypatch.setattr(inp, "held_modifiers", lambda: set())
-    monkeypatch.setattr(agent.perception, "uia", types.SimpleNamespace(focused=lambda: None, element_at=lambda x, y: None),
-                        raising=False)
+    monkeypatch.setattr(inp, "held_modifiers", set)
+    monkeypatch.setattr(agent.perception, "uia",
+                        types.SimpleNamespace(focused=lambda: None, element_at=lambda x, y: None), raising=False)
     busy, lifecycle = threading.Lock(), threading.Lock()
     bridge = cs.AppBridge(agent=agent, perception=agent.perception, ui=ui, session=FakeSession(), busy=busy,
                           lifecycle=lifecycle, dry_run=lambda: dry_run, port=lambda: 1234)
@@ -430,7 +434,8 @@ def test_the_users_prompt_decides_a_risky_remote_step(monkeypatch: pytest.Monkey
     out = bridge.act(_batch({"type": "hotkey", "keys": ["shift", "delete"]},
                             {"type": "hotkey", "keys": ["ctrl", "l"]}), False)
     assert out["status"] == "denied" and hold.asked == ["Permanently delete?"]     # asked ON the user's screen
-    assert pressed == [] and out["not_run"] == 2 and "Do not retry" in out["note"]
+    assert pressed == [] and out["not_run"] == 1 and "Do not retry" in out["note"]      # 1 denied, 1 never ran
+    assert [r["ok"] for r in out["results"]] == [False]
     assert not busy.locked()
     bridge2, _a2, hold2, pressed2, _b2 = _app_bridge(monkeypatch, allow=True)       # the user said yes
     assert bridge2.act(_batch({"type": "hotkey", "keys": ["shift", "delete"]}), False)["status"] == "ok"

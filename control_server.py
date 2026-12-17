@@ -52,8 +52,14 @@ AUTH_FAIL_LIMIT = 5
 AUTH_WINDOW_S = 60.0
 AUTH_LOCK_S = 30.0
 MAX_GOAL_CHARS = 2000
-CREDENTIAL_ARGS = frozenset({"api_key", "apikey", "key", "token", "secret", "password", "authorization",
-                             "bearer", "credential", "credentials"})
+CREDENTIAL_WORDS = ("key", "token", "secret", "password", "passwd", "authorization", "bearer", "credential",
+                    "cookie")
+
+
+def looks_like_credential(name: str) -> bool:
+    """An argument whose name suggests a key or password: refused outright, so one can never be passed in."""
+    lowered = str(name).lower()
+    return any(w in lowered for w in CREDENTIAL_WORDS)
 
 
 class BusyError(Exception):
@@ -324,7 +330,7 @@ class ControlService:
             raise RpcError(-32602, "arguments must be an object")
         allowed = set(self._tools[name]["inputSchema"]["properties"])
         for key in args:
-            if str(key).lower() in CREDENTIAL_ARGS:
+            if looks_like_credential(key):
                 raise RpcError(-32602, "Skyfall never accepts keys, tokens or passwords as arguments")
             if key not in allowed:
                 raise RpcError(-32602, f"Unexpected argument: {str(key)[:40]}")
