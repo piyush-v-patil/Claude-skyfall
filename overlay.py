@@ -1836,6 +1836,8 @@ class OverlayController(QObject):
         self._shown = ShownMarks()
         self.marks.removed.connect(self._shown.remove)
         self.window.suppressed_changed.connect(self.marks.set_suppressed)
+        if self.subtitles is not None:
+            self.window.suppressed_changed.connect(self.subtitles.set_suppressed)    # game mode: no top bar
         # While a task runs, pinned marks don't query other apps' controls (Skyfall's own screen reads
         # share that thread).
         self._sig_state.connect(lambda name, _info: self.marks.set_busy(name in BUSY_STATES or name == "confirm"))
@@ -1915,6 +1917,8 @@ class OverlayController(QObject):
                 sub.clear()                         # you started talking: the old answer goes
         elif name == "thinking":
             self._intent_fresh = True
+            if sub.kind == "waiting":
+                sub.clear()                        # the "listening for a reply" cue no longer applies
             cmd = str(info.get("command") or "").strip()
             if cmd and sub.kind != "you":
                 sub.show_intent(cmd)               # typed or instant commands: the bar says what was asked

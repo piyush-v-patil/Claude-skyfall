@@ -316,7 +316,13 @@ class SubtitleBar(QWidget):
             self.update()
 
     def set_top_offset(self, value: int | Callable[[], int]) -> None:
+        """Room above the bar when the capsule sits at the top of the screen (it changes height).
+        Repeated identical values (the capsule reports every animation frame) do nothing."""
+        if value == self.top_offset:
+            return
         self.top_offset = value
+        if self._live:
+            self._place()
 
     def reposition(self) -> None:
         """The capsule moved or changed size: put the bar back where it belongs (cheap; no-op if hidden)."""
@@ -324,13 +330,6 @@ class SubtitleBar(QWidget):
             self._place()
 
     # ------------------------------------------------------------------ API
-    def set_top_offset(self, px: int) -> None:
-        """Room above the bar when the capsule sits at the top of the screen (it changes height)."""
-        if px != self.top_offset:
-            self.top_offset = px
-            if self.isVisible():
-                self._place()
-
     def set_status(self, status: str) -> None:
         """The small word above the text."""
         if status == self.status:
