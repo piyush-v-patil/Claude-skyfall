@@ -175,6 +175,9 @@ def test_rect_source_moves_the_mark_and_hides_it_when_scrolled_away(qapp: QAppli
     assert pin.rect == (700, 300, 820, 330) and pin.highlight.target.top() == 300
     where["r"] = None                                         # scrolled out of view
     layer._tick()
+    assert pin.note.isVisible()                               # one missed lookup is a blip, not a scroll
+    pin.extra["none_since"] -= mk.LOST_GRACE_S + 0.1          # still gone after the grace period
+    layer._tick()
     assert not pin.note.isVisible()
     where["r"] = (700, 350, 820, 380)                         # back again
     layer._tick()

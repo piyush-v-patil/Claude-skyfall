@@ -1842,6 +1842,7 @@ class OverlayController(QObject):
         # share that thread).
         self._sig_state.connect(lambda name, _info: self.marks.set_busy(name in BUSY_STATES or name == "confirm"))
         self._last_idle_esc = 0.0
+        self._last_ring = -1e9
         self._sig_click.connect(self._on_clicked)
         self._review_lock = threading.Lock()
         self._review_event: threading.Event | None = None
@@ -1953,10 +1954,18 @@ class OverlayController(QObject):
         """Skyfall clicked at (x, y) in physical pixels (from the agent thread)."""
         self._sig_click.emit(int(x), int(y))
 
+    RING_GAP_S: ClassVar[float] = 0.3
+
     def _on_clicked(self, x: int, y: int) -> None:
         # A ring only for a bare screen point: a known control already got its outline (highlight).
-        if self.marks.mode == "smart" and not self.marks.suppressed and not self.marks.covers(x, y):
-            self.click_ring.flash_at_native(x, y)
+        # Clicks under 0.3 s apart share one ring (one window: it would otherwise jump around).
+        if self.marks.mode != "smart" or self.marks.suppressed or self.marks.covers(x, y):
+            return
+        now = time.monotonic()
+        if now - self._last_ring < self.RING_GAP_S:
+            return
+        self._last_ring = now
+        self.click_ring.flash_at_native(x, y)
 
     # ------------------------------------------------------- on-screen marks
     def _sync_bar_offset(self) -> None:

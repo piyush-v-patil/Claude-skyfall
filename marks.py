@@ -70,6 +70,7 @@ MAX_PINNED = 4
 TRACK_FAST_MS = 200            # pinned marks: control position refresh, 5 Hz just after a change...
 TRACK_SLOW_MS = 1000           # ...then 1 Hz (a query into the app's accessibility layer each time)
 TRACK_BOOST_S = 5.0            # how long "just after" a pin or a window event lasts
+LOST_GRACE_S = 0.6             # a control must be missing this long before its mark hides (no flicker)
 FOLLOW_MS = 33                 # while their window is being dragged (between move-size start and end)
 FOLLOW_MAX_S = 30.0            # a missed "move ended" event can't leave the follow timer running
 PIN_MAX_AGE_S = 600.0          # guide marks nobody closed go away after 10 minutes
@@ -128,6 +129,19 @@ def nearby_logical(anchor: Anchor, screens: Sequence[Any] | None = None,
     dx, dy = shift
     return [native_rect_to_logical((r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy), screens)
             for r in anchor.nearby]
+
+
+def on_screen(target: QRectF, screens: Sequence[Any] | None = None) -> bool:
+    """Is any part of ``target`` (logical coordinates) on a screen? A control that scrolled away, or one
+    UI Automation reports at (-32000, -32000), must not get a mark clamped into a screen corner."""
+    if not (math.isfinite(target.x()) and math.isfinite(target.y())
+            and math.isfinite(target.width()) and math.isfinite(target.height())):
+        return False
+    screens = list(screens) if screens is not None else _screens()
+    if not screens:
+        return True
+    probe = target.normalized()
+    return any(not probe.intersected(QRectF(scr.geometry())).isEmpty() for scr in screens)
 
 
 def work_area_for(target: QRectF, screens: Sequence[Any] | None = None) -> QRectF:
@@ -755,8 +769,12 @@ class MarksLayer(QObject):
         """Skyfall is acting here. False when nothing was shown (mode, game mode)."""
         if self.mode != "smart" or self.suppressed:
             return False
+        screens = self.screens()
+        target = anchor_target(anchor, screens)
+        if not on_screen(target, screens):
+            return False
         self._apply_style()
-        self.hl.set_target(anchor_target(anchor, self.screens()), round_=anchor.rect is None)
+        self.hl.set_target(target, round_=anchor.rect is None)
         self.hl.appear(ttl_s)
         self.last_highlight = (time.monotonic(), anchor.rect)
         return True
@@ -769,11 +787,13 @@ class MarksLayer(QObject):
             return False
         if self.mode != "smart" or self.suppressed:
             return False
+        screens = self.screens()
+        target = anchor_target(anchor, screens)
+        if not on_screen(target, screens):
+            return False
         self._apply_style()
-        target = anchor_target(anchor, self.screens())
         n = self.note_win
         n.text, n.number = text, None
-        screens = self.screens()
         n.place(target, work_area_for(target, screens), self._avoid_for(None), self.pointer(),
                 nearby_logical(anchor, screens))
         n.appear(ttl_s)
@@ -784,9 +804,11 @@ class MarksLayer(QObject):
         self.note_win.fade_out()
 
     def covers(self, x: int, y: int, within_s: float = 0.4) -> bool:
-        """Did a highlight around (x, y) appear just now? (Then the click ring would only repeat it.)"""
+        """Is a highlight around (x, y) up, or did one just appear? (Then the click ring would only repeat
+        it. The outline can lead the click by 0.4 s or more at deliberate speed, so "still on screen" counts
+        as well as "just appeared".)"""
         t, rect = self.last_highlight
-        if rect is None or time.monotonic() - t > within_s:
+        if rect is None or (time.monotonic() - t > within_s and not self.hl.isVisible()):
             return False
         left, top, right, bottom = rect
         return left - 6 <= x <= right + 6 and top - 6 <= y <= bottom + 6
@@ -840,17 +862,23 @@ class MarksLayer(QObject):
         return list(self.pinned)
 
     def _show_pin(self, pin: Pinned) -> None:
-        if self.suppressed or pin.hidden:
+        if self.suppressed or pin.hidden or pin.extra.get("lost"):
             return
-        self._place_pin(pin)
+        if not self._place_pin(pin):               # its control is off every screen: nothing to point at
+            return
         pin.highlight.appear()
         if pin.note.text or pin.number is not None:
             pin.note.appear()
 
-    def _place_pin(self, pin: Pinned) -> None:
+    def _place_pin(self, pin: Pinned) -> bool:
+        """Put the pinned mark next to its control. False (and hidden) when the control is off screen."""
         screens = self.screens()
         anchor = Anchor(rect=pin.rect, x=pin.anchor.x, y=pin.anchor.y) if pin.rect is not None else pin.anchor
         target = anchor_target(anchor, screens)
+        if not on_screen(target, screens):
+            pin.highlight.hide_now()
+            pin.note.hide_now()
+            return False
         pin.highlight.set_target(target, round_=anchor.rect is None)
         if pin.note.text or pin.number is not None:
             if not pin.note.text:
@@ -860,6 +888,7 @@ class MarksLayer(QObject):
                 shift = (pin.rect[0] - pin.anchor.rect[0], pin.rect[1] - pin.anchor.rect[1])
             pin.note.place(target, work_area_for(target, screens), self._avoid_for(pin), None,
                            nearby_logical(pin.anchor, screens, shift))
+        return True
 
     def _reflow(self) -> None:
         """Place the pinned notes again, in order, each avoiding every pinned control and earlier note."""
@@ -899,6 +928,10 @@ class MarksLayer(QObject):
         self._track.stop()
         self._follow.stop()
         self.hook.unwatch()
+        if self._pool is not None:                     # nothing pinned: no idle worker thread either
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
+            self._refreshing = False
 
     def _boost(self) -> None:
         """Check often for a few seconds (just pinned, or a window just changed), then settle to 1 Hz."""
@@ -1012,11 +1045,14 @@ class MarksLayer(QObject):
             if isinstance(rect, str) and rect == RECT_UNKNOWN:
                 continue                               # the lookup was busy or slow: keep it where it is
             if rect is None:                           # scrolled away or gone: hide until it returns
-                if not pin.hidden:
-                    pin.extra["lost"] = True
+                now = time.monotonic()
+                first = pin.extra.setdefault("none_since", now)
+                if now - first >= LOST_GRACE_S and not pin.hidden and not pin.extra.get("lost"):
+                    pin.extra["lost"] = True           # (a lookup that misses once or twice is a blip)
                     pin.highlight.hide_now()
                     pin.note.hide_now()
                 continue
+            pin.extra.pop("none_since", None)
             rect = tuple(int(v) for v in rect)
             lost = pin.extra.pop("lost", False)
             if rect != pin.rect or lost:
@@ -1024,9 +1060,10 @@ class MarksLayer(QObject):
                 if pin.anchor.hwnd:
                     pin.frame = self.window_frame(pin.anchor.hwnd)
                 if not self.suppressed and not pin.hidden:
-                    self._place_pin(pin)
-                    if lost:
-                        self._show_pin(pin)
+                    if lost or not pin.highlight.isVisible():
+                        self._show_pin(pin)             # back in view (or never shown: it started off screen)
+                    else:
+                        self._place_pin(pin)
 
     # --------------------------------------------------------------- review
     def show_review(self, anchor: Anchor, title: str, seconds: float) -> None:
