@@ -82,6 +82,7 @@ _PREP = re.compile(
     re.IGNORECASE)
 
 VERB_MIN = 66.0        # score needed in a "open X" slot
+DESTRUCTIVE_MIN = 80.0   # and in a "close|quit|exit X" slot
 PREP_MIN = 80.0        # and in an "... in X" slot (the phrase is much less certain to be an app)
 PLAIN_MIN = 55.0       # and the spelling alone must be at least this close
 MARGIN = 7.0           # the best must beat every other app by this much
@@ -320,7 +321,10 @@ class NameIndex:
         for pattern, minimum in ((_VERB, VERB_MIN), (_PREP, PREP_MIN)):
             for m in list(pattern.finditer(out))[::-1]:      # right to left: earlier offsets stay valid
                 heard = m.group("name")
-                match = self.resolve(heard, minimum)
+                bar = minimum
+                if pattern is _VERB and re.match(r"\s*(?:close|quit|exit)\b", m.group("lead"), re.IGNORECASE):
+                    bar = DESTRUCTIVE_MIN                # closing the wrong app is worse than opening it
+                match = self.resolve(heard, bar)
                 if match is None:
                     continue
                 out = out[:m.start("name")] + match.canonical + out[m.end("name"):]

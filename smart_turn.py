@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import threading
+import time
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -31,6 +32,7 @@ log = logging.getLogger("skyfall.smart_turn")
 ROOT = Path(__file__).resolve().parent
 MODEL_DIR = ROOT / "models" / "smart_turn"
 MODEL_FILE = "smart-turn-v3.2-cpu.onnx"
+RETRY_AFTER_S = 300.0                          # after a failed download, try again no sooner than this
 MODEL_SIZE = 8679182
 MODEL_SHA256 = "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f"
 # Pinned to the commit the size and hash above were taken from, so a later upload can't change what we load.
@@ -135,9 +137,19 @@ def model_path() -> Path:
     return MODEL_DIR / MODEL_FILE
 
 
+_VERIFIED: set[str] = set()                    # files whose hash was checked in this process
+
+
 def model_ready() -> bool:
     p = model_path()
-    return p.is_file() and p.stat().st_size == MODEL_SIZE
+    if not (p.is_file() and p.stat().st_size == MODEL_SIZE):
+        return False
+    key = str(p)
+    if key not in _VERIFIED:                    # a same-size file that is not the pinned model is not used
+        if hashlib.sha256(p.read_bytes()).hexdigest() != MODEL_SHA256:
+            return False
+        _VERIFIED.add(key)
+    return True
 
 
 def ensure_model(progress: Callable[[str], None] | None = None) -> Path:
@@ -152,7 +164,11 @@ def ensure_model(progress: Callable[[str], None] | None = None) -> Path:
     digest = hashlib.sha256()
     req = urllib.request.Request(MODEL_URL, headers={"User-Agent": "Claude-Skyfall"})
     with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as fh:  # noqa: S310
+        got = 0
         while chunk := resp.read(1 << 20):
+            got += len(chunk)
+            if got > MODEL_SIZE:                # more than the pinned size: stop reading, it will not pass
+                break
             digest.update(chunk)
             fh.write(chunk)
     if part.stat().st_size != MODEL_SIZE or digest.hexdigest() != MODEL_SHA256:
@@ -178,8 +194,11 @@ class Loader:
         if self._model is not None:
             return self._model
         with self._lock:
+            if self._started and self.error is not None and time.monotonic() - self._failed_at > RETRY_AFTER_S:
+                self._started = False           # a failed download is retried now and then, not never
             if not self._started:
                 self._started = True
+                self.error = None
                 threading.Thread(target=self._load, name="smart-turn-load", daemon=True).start()
         return self._model
 
@@ -190,4 +209,5 @@ class Loader:
             log.info("end-of-turn model ready")
         except Exception as exc:  # noqa: BLE001 - offline, no onnxruntime, bad download: classic rule it is
             self.error = str(exc)
+            self._failed_at = time.monotonic()
             log.warning("smart end-of-turn unavailable: %s", exc)

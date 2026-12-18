@@ -216,7 +216,7 @@ control names are cleaned before Claude sees them. Send, Delete, Pay and similar
 | Ask when the screen gives orders | On | If text on a page or window tells Skyfall to do something, it asks you first. Also reads the page text in Chrome and Edge (separate switch). |
 | Remember lessons per app | On | Say "remember that in Excel …" to keep a note for an app; "forget the notes for Excel" removes them. Notes show in Settings with a Clear button. |
 | Keep a timing log | On | A local file (`timings.jsonl`, rotated at 5 MB) of how long each phase took. Nothing is sent anywhere. |
-| Let other tools control Skyfall | Off (experimental, restart) | A local-only control server for tools that speak MCP. It needs a private token, only accepts requests from this PC, starts in dry-run mode (it reports what it would do), and cannot approve Skyfall's own safety prompts. |
+| Let other tools control Skyfall | Off (experimental) | A local-only control server for tools that speak MCP. It needs a private token, only accepts requests from this PC, starts in dry-run mode (it reports what it would do), and cannot approve Skyfall's own safety prompts. |
 | Local model for simple commands | Off (experimental) | Lets a small local Ollama model plan simple commands without calling Claude. |
 
 Everything marked above was tested on Linux with a fake desktop and recorded speech; the Windows-only parts

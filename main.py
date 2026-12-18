@@ -558,6 +558,8 @@ class SkyfallApp:
 
         if not self._cancel_words_on() or meta.get("interrupting") or not is_stop_phrase(text):
             return False
+        with self._lifecycle:
+            self._pending_interrupt = None      # a correction said just before "stop" is dropped too
         if self._busy.locked():
             self.speaker.stop()
             with self._lifecycle:
@@ -567,8 +569,9 @@ class SkyfallApp:
             return True
         if self.speaker.speaking:
             self.speaker.stop()                 # it was only talking: it stops, nothing else happens
-            return True
-        return False                            # nothing to stop: an ordinary command ("stop the music")
+        else:
+            self.log.info("%r heard with nothing to stop; not sent to Claude", text)
+        return True                             # a bare stop word is never a paid command ("stop the music" is not one)
 
     # ------------------------------------------------------------ hands-free
     def set_hands_free(self, on: bool) -> None:
@@ -796,6 +799,18 @@ class SkyfallApp:
             self.local_planner = LocalPlanner(lambda name: config_mod.flag(cfg, name), self.quick.match)
             self.local_planner.start()                # a background check, only if it is switched on
         if config_mod.flag(cfg, "CONTROL_SERVER"):
+            self._start_control_server()
+
+    def apply_setting(self, field: str, value: Any) -> None:
+        """Called by Settings > Advanced after a switch changes (the value is already live in config)."""
+        if field != "CONTROL_SERVER":
+            return
+        if not value:
+            server, self.control = self.control, None
+            if server is not None:
+                threading.Thread(target=server.stop, name="control-stop", daemon=True).start()
+                self.log.info("control server stopped")
+        elif self.control is None:
             self._start_control_server()
 
     def _start_control_server(self) -> None:

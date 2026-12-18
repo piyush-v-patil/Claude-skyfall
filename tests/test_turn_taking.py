@@ -175,9 +175,16 @@ def test_stop_word_only_silences_speech_when_idle() -> None:
     assert fn(app, "never mind", {}) is True and calls == ["stop-speaking"]
 
 
-def test_stop_word_with_nothing_to_stop_is_an_ordinary_command() -> None:
+def test_stop_word_with_nothing_to_stop_is_swallowed_not_sent_to_claude() -> None:
     fn, app, calls = _app(busy=False, speaking=False)
-    assert fn(app, "stop", {}) is False and calls == []
+    assert fn(app, "never mind", {}) is True and calls == []
+
+
+def test_stop_word_drops_a_queued_correction() -> None:
+    fn, app, _calls = _app(busy=True, speaking=False)
+    app._pending_interrupt = ("open chrome", {})
+    assert fn(app, "stop", {}) is True
+    assert app._pending_interrupt is None
 
 
 def test_stop_word_is_ignored_when_the_setting_is_off_or_it_is_a_real_command() -> None:

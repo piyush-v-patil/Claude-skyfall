@@ -108,7 +108,7 @@ SECTIONS: tuple[tuple[str, tuple[Option, ...]], ...] = (
                "Lets Claude Code and similar tools connect over this PC only, with a secret token. They can "
                "see your screen. Risky actions still ask you first, on your screen, and a tool cannot answer "
                "for you. Starts as a dry run (see below).",
-               restart=True, experimental=True, extra="integr_settings:control_server_row"),
+               experimental=True, extra="integr_settings:control_server_row"),
         Option("CONTROL_SERVER_DRY_RUN", "Control server: dry run only",
                "On: connected tools are only told what Skyfall would do. Off: they can really operate your PC, "
                "so turn it off only for tools you trust."),

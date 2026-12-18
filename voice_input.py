@@ -1128,6 +1128,8 @@ class VoiceCommandListener:
         """Early start: you paused, and what you've said so far reads like a whole command ("open
         Spotify", not "open Spotify and"): send it now instead of waiting for the end of your turn.
         Anything you add after this goes in as a follow-up that adjusts it (see _finish)."""
+        if flag(self.cfg, "CAPTION_ENGINE") == "moonshine":
+            return                  # the words sent to Claude must never come from the weaker caption engine
         words = text.split()
         if (len(words) < EARLY_MIN_WORDS or ends_mid_phrase(text) or is_hallucination(text)
                 or still_speaking(audio, self.cfg.AUDIO_SAMPLE_RATE, tail_ms=EARLY_PAUSE_MS)):

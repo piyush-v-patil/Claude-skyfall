@@ -575,6 +575,9 @@ class AppBridge:
             if not self._busy.acquire(blocking=False):
                 raise BusyError
         self.perception.grabber.acquire_active()
+        guard = getattr(self.agent, "guard", None)
+        if guard is not None:
+            guard.new_task()                    # approvals from an earlier task never carry over
 
     def _end(self) -> None:
         try:

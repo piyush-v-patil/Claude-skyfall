@@ -155,3 +155,9 @@ def test_whisper_prompt_puts_the_users_own_words_last() -> None:
     prompt = vocabulary_prompt("Figma, Jira", ["Discord", "figma", "Spotify"])
     assert prompt == "Discord, Spotify, Figma, Jira."
     assert vocabulary_prompt("", []) == ""
+
+
+def test_closing_needs_a_closer_match_than_opening() -> None:
+    from app_names import DESTRUCTIVE_MIN, VERB_MIN  # noqa: PLC0415
+
+    assert DESTRUCTIVE_MIN > VERB_MIN
