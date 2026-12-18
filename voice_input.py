@@ -21,14 +21,14 @@ import queue
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
 
 from audio_duck import AudioDucker
-from config import SkyfallConfig
+from config import SkyfallConfig, flag
 from echo_cancel import EchoCanceller
 from hands_free import Addressee, SpeechDetector, ends_mid_phrase
 from parakeet import Parakeet
@@ -105,10 +105,18 @@ def normalise_level(audio: np.ndarray, target: float = 0.5, max_gain: float = 20
     return np.clip(audio * gain, -1.0, 1.0).astype(np.float32)
 
 
-def vocabulary_prompt(words: str) -> str:
-    """Whisper prompt from the user's custom words: biases recognition toward their spelling."""
-    items = [w.strip() for w in words.replace("\n", ",").split(",") if w.strip()]
-    return ", ".join(items[:60]) + "." if items else ""
+def vocabulary_prompt(words: str, extra: Iterable[str] = ()) -> str:
+    """Whisper prompt from the user's custom words (and the PC's app names): biases recognition toward them.
+
+    Whisper keeps only the END of an over-long prompt, so the user's own words go last and win.
+    Parakeet (onnx-asr) has no hotword or prompt input, so there the same help comes from the
+    app-name correction in app_names.py instead.
+    """
+    own = [w.strip() for w in words.replace("\n", ",").split(",") if w.strip()]
+    seen = {w.lower() for w in own}
+    apps = [w for w in dict.fromkeys(e.strip() for e in extra) if w and w.lower() not in seen][:25]
+    items = [*apps, *own[:40]]
+    return ", ".join(items) + "." if items else ""
 
 
 def list_input_devices() -> list[str]:
@@ -191,6 +199,9 @@ class AudioRecorder:
 
     def _callback(self, indata, frames, time_info, status) -> None:  # noqa: ANN001 - sounddevice API
         mono = indata[:, 0] if indata.ndim > 1 else indata
+        # No noise suppression or denoising here, on purpose: put in front of a modern recogniser it
+        # RAISES the word error rate (arXiv 2512.17562, 2603.04710). Echo cancellation below removes only
+        # Skyfall's own speech, which the recogniser cannot undo; everything else goes through untouched.
         self._track_switch(mono, frames)
         if self.echo is not None:
             try:
@@ -348,6 +359,7 @@ class Transcriber:
         self.device = "unloaded"
         self.ready = threading.Event()
         self.error: str | None = None
+        self.hints: Callable[[], Iterable[str]] | None = None    # app names to bias Whisper toward
         self._gpu_lock = threading.RLock()   # held while decoding, so game mode can't unload mid-use
         self._partial_lock = threading.Lock()   # one live-caption pass at a time
         self._offloaded = False
@@ -493,7 +505,14 @@ class Transcriber:
             return self._transcribe_parakeet(model, audio, partial)
         if model is None:
             raise RuntimeError(f"speech model unavailable: {self.error}")
-        prompt = vocabulary_prompt(self.cfg.SPEECH_VOCAB)
+        hints = self.hints
+        extra = ()
+        if hints is not None and flag(self.cfg, "FUZZY_APP_NAMES"):
+            try:
+                extra = hints()
+            except Exception:  # noqa: BLE001 - hints are a bonus, never a reason to fail a transcription
+                extra = ()
+        prompt = vocabulary_prompt(self.cfg.SPEECH_VOCAB, extra)
         name = self.device.split(":", 1)[1].split("/", 1)[0]
         segments, _info = model.transcribe(
             audio, beam_size=self.cfg.WHISPER_BEAM_SIZE, best_of=1, language=self._language(name),
@@ -559,6 +578,10 @@ class VoiceCommandListener:
         self._caption_cb = on_caption
         self.captions_enabled = bool(cfg.LIVE_CAPTIONS) and on_caption is not None   # Settings can flip it live
         self._caption_gen = 0
+        # Optional lighter live captions (CAPTION_ENGINE = "moonshine", see moonshine_stt.py): loaded in the
+        # background the first time they are wanted; until then, or if they can't load, Parakeet captions.
+        self._moon: Any = None
+        self._moon_state = ""            # "" | "loading" | "failed"
         self.echo: EchoCanceller | None = None
         if cfg.ECHO_CANCEL:
             echo = EchoCanceller(cfg.AUDIO_SAMPLE_RATE)
@@ -743,6 +766,8 @@ class VoiceCommandListener:
     def stop(self) -> None:
         self.enabled = False
         self.cancel()
+        if self._moon is not None:
+            self._moon.close()
         self.recorder.close()
         if self.echo is not None:
             self.echo.stop()
@@ -879,7 +904,8 @@ class VoiceCommandListener:
                 time.sleep(0.05)
             cut = quietest_point(audio, lo, need, sr)      # never in the middle of "Skyfall"
             try:
-                text = self.transcriber.transcribe(audio[:cut], partial=True)
+                text = self.transcriber.transcribe(audio[:cut], partial=True)   # always Parakeet: it finds
+                #                                                  "Skyfall" in 23 of 24 looks, Moonshine in 12-17
             except Exception as exc:  # noqa: BLE001 - never break listening over a look
                 log.debug("wake-word look failed: %s", exc)
                 return
@@ -912,12 +938,41 @@ class VoiceCommandListener:
         full = self.cfg.AUDIO_PREROLL_MS / 1000
         return None if quiet_for >= full else max(SHORT_PREROLL_S, quiet_for)
 
+    # ---- optional caption engine (Moonshine): everything about it is in these two helpers + the small
+    # hooks in _caption_loop; with the default setting none of it runs. Live captions only: the wake-word
+    # look stays on Parakeet (measured: Moonshine finds "Skyfall" far less often).
+    def _caption_engine(self) -> Any:
+        """The Moonshine caption engine when CAPTION_ENGINE says so and it is loaded, else None (Parakeet)."""
+        if flag(self.cfg, "CAPTION_ENGINE") != "moonshine":
+            return None
+        if self._moon is None and not self._moon_state:
+            self._moon_state = "loading"
+            threading.Thread(target=self._load_moonshine, name="moonshine-load", daemon=True).start()
+        return self._moon
+
+    def _load_moonshine(self) -> None:
+        try:
+            import moonshine_stt  # noqa: PLC0415 - optional
+
+            self._moon = moonshine_stt.load_engine(progress=log.info)
+        except Exception as exc:  # noqa: BLE001 - never let a caption nicety break listening
+            log.warning("Moonshine captions unavailable: %s", exc)
+            self._moon = None
+        self._moon_state = "" if self._moon is not None else "failed"
+
     def _caption_loop(self, gen: int) -> None:
         """Live captions, like dictation in a chat app: what has settled is locked in, only the newest
         few seconds are re-read, and passes are spaced by how long the last one took."""
         sr = self.cfg.AUDIO_SAMPLE_RATE
         committed, chunk_start, shown = "", 0, ""
         pause = CAPTION_EVERY_S
+        engine = self._caption_engine()          # None: the Parakeet captions below
+        if engine is not None:
+            try:
+                engine.begin()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Moonshine captions failed to start, using Parakeet: %s", exc)
+                engine = None
         while self._phase == "recording" and gen == self._caption_gen:
             time.sleep(pause)
             audio = self.recorder.snapshot()
@@ -925,15 +980,20 @@ class VoiceCommandListener:
                 continue
             t0 = time.perf_counter()
             try:
-                if audio.size - chunk_start > CAPTION_COMMIT_S * sr:
-                    # Lock in the older part at its quietest moment (between words), once.
-                    cut = quietest_point(audio, chunk_start + int(CAPTION_CUT_MIN_S * sr), audio.size - sr, sr)
-                    piece = self.transcriber.transcribe(audio[chunk_start:cut], partial=True)
-                    committed = f"{committed} {piece}".strip()
-                    chunk_start = cut
-                live = self.transcriber.transcribe(audio[chunk_start:], partial=True)
+                if engine is not None:
+                    live = engine.update(audio)      # it keeps its own state: only the new audio is read
+                else:
+                    if audio.size - chunk_start > CAPTION_COMMIT_S * sr:
+                        # Lock in the older part at its quietest moment (between words), once.
+                        cut = quietest_point(audio, chunk_start + int(CAPTION_CUT_MIN_S * sr), audio.size - sr, sr)
+                        piece = self.transcriber.transcribe(audio[chunk_start:cut], partial=True)
+                        committed = f"{committed} {piece}".strip()
+                        chunk_start = cut
+                    live = self.transcriber.transcribe(audio[chunk_start:], partial=True)
             except Exception as exc:  # noqa: BLE001 - captions are a nicety: never break listening
                 log.debug("live caption failed: %s", exc)
+                if engine is not None:
+                    engine.end()
                 return
             # Keep the CPU free most of the time: wait at least as long as the pass took.
             pause = max(CAPTION_EVERY_S, CAPTION_DUTY * (time.perf_counter() - t0))
@@ -962,6 +1022,8 @@ class VoiceCommandListener:
                     show(text)
             if self.early_start and not self._early_text and not self._quiet and text:
                 self._maybe_start_early(text, audio, woke, gen)
+        if engine is not None:
+            engine.end()
 
     def key_turn_active(self) -> bool:
         """True while you're holding the talk key or button (not a hands-free turn)."""

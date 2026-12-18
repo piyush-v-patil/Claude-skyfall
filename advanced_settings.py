@@ -70,12 +70,14 @@ SECTIONS: tuple[tuple[str, tuple[Option, ...]], ...] = (
         Option("ADAPTIVE_NOISE_FLOOR", "Adapt hands-free to the room",
                "The level that counts as speech follows the room's background noise."),
         Option("CAPTION_ENGINE", "Live caption engine",
-               "Moonshine is lighter than Parakeet for live captions and the wake word; the final text still "
-               "comes from Parakeet. Needs a one-time download.",
-               "choice", (("parakeet", "Parakeet"), ("moonshine", "Moonshine")), restart=True,
-               experimental=True),
+               "Moonshine reads only the new audio, so live captions use about half the CPU of Parakeet's "
+               "repeated re-reading, but the captions are less accurate (the words sent to Claude and the "
+               "wake word still use Parakeet). Helps on PCs without a GPU. The first time it downloads a "
+               "model (about 140 MB); until then, or if that fails, Parakeet captions are used.",
+               "choice", (("parakeet", "Parakeet"), ("moonshine", "Moonshine")), experimental=True),
         Option("FUZZY_APP_NAMES", "Fix misheard app names",
-               "Match what you said to the apps on your PC, so \u201copen crow\u201d becomes Chrome."),
+               "Match what you said to the apps on your PC, so \u201copen dis cord\u201d becomes Discord. "
+               "Also adds your app names to the speech model\u2019s hints. Only the app name is changed."),
         Option("ECHO_TEXT_DROP", "Ignore Skyfall's own words",
                "Drop speech that matches what Skyfall just said, as a backup to echo cancellation."),
         Option("SPEECH_CANCEL_WORDS", "\u201cStop\u201d cancels, other speech adjusts",

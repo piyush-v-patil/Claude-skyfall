@@ -23,6 +23,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+import app_names
+
 log = logging.getLogger("skyfall.quick")
 
 REPEAT = {"do that again", "repeat last command", "repeat that"}
@@ -362,6 +364,9 @@ class QuickCommands:
     shortcuts: dict[str, tuple[str, ...]] = field(default_factory=dict)
     corrections: dict[str, str] = field(default_factory=dict)
     recent: list[tuple[str, Plan | None]] = field(default_factory=list)
+    names: app_names.NameIndex = field(default_factory=app_names.NameIndex)
+    vocab: list[str] = field(default_factory=list)       # the user's own words (SPEECH_VOCAB) count as names
+    _names_stamp: tuple = ()
 
     def configure(self, shortcuts: str, corrections: str, *, save: bool = False) -> None:
         """Validate both lists before replacing either. Store names only, never executable paths."""
@@ -442,6 +447,33 @@ class QuickCommands:
         if _COMPOUND.search(name) or not re.fullmatch(r"[\w +'-]+", name) or not self._named_app(name):
             return None
         return "Open " + names[name]
+
+    def set_vocab(self, raw: str) -> None:
+        self.vocab = app_names.vocab_words(raw)
+        self._names_stamp = ()
+
+    def _window_titles(self) -> tuple[str, ...]:
+        try:
+            return tuple(sorted({w.title for w in (self.actions.windows() if self.actions else []) if w.title}))
+        except Exception:                                # noqa: BLE001 - a window list failure must never block a command
+            return ()
+
+    def fix_names(self, text: str) -> app_names.NameFix:
+        """Fix a misheard app name in a spoken command ("open crow" -> "open Google Chrome").
+
+        Only the name slot after open/launch/switch to/close... is touched, only toward names this PC
+        really has (Start-menu apps, open windows, built-in names, your words), and only when one name is
+        clearly the best. A learned correction always wins, so those phrases are left alone."""
+        with self._lock:
+            apps = tuple(a.name for a in self.apps)
+        titles = self._window_titles()
+        stamp = (apps, titles, tuple(self.vocab), tuple(self.corrections))
+        if stamp != self._names_stamp:
+            aliases = [*APP_ALIASES, *PROCESS_ALIASES, *BUILTINS, *WEBSITES]
+            self.names.rebuild(apps=apps, aliases=aliases, windows=titles, vocab=self.vocab)
+            self.names.skip = {app_names.compact(k) for k in self.corrections}
+            self._names_stamp = stamp
+        return self.names.fix(text)
 
     def clear_recent(self) -> None:
         with self._lock:

@@ -66,6 +66,8 @@ livekit>=1.0.0
 onnx-asr[cpu,hub]==0.13.0
 # Speaking: Kokoro voice (ONNX, CPU); espeak-ng phonemizer comes with it
 kokoro-onnx>=0.4.9
+# Fixing misheard app names (optional: without it the matcher uses the standard library, a bit slower)
+rapidfuzz>=3.9.0
 soundcard>=0.4.3 ; platform_system == "Windows"
 
 # --- Validation, terminal HUD, overlay ------------------------------------------

@@ -214,6 +214,7 @@ class SkyfallApp:
                 on_barge_in=self.speaker.stop, on_speech_start=self._warm_up_for_command,
                 speaking_since=lambda: self.speaker.started_at)
             self.voice.start()
+            self.voice.transcriber.hints = self._speech_hints
             # What Skyfall says, so its own words coming back through the microphone aren't a command.
             self.speaker.on_say = self.voice.addressee.spoke
         if self.voice is not None:
@@ -234,6 +235,7 @@ class SkyfallApp:
             self.quick = QuickCommands(WindowsActions(), cache_file=settings_dir() / "start_apps.json")
             self.quick.start()
             self.agent.executor.opener = self.quick
+            self.quick.set_vocab(self.cfg.SPEECH_VOCAB)
 
         # ---- integr: the local-model tier (inert unless switched on) and the control server (off by default)
         self.local_planner = None
@@ -501,10 +503,38 @@ class SkyfallApp:
             else:
                 self.log.debug("hands-free words while working ignored (addressed by %s)", meta.get("addressed"))
             return
+        text, meta = self._fix_heard_names(text, meta)
         self._new_command(text)
         if self._try_quick(text, "voice"):
             return
         self.start_task(text, spec, {"source": "voice", **meta})
+
+    def _speech_hints(self) -> list[str]:
+        """A few app names for the Whisper prompt: the ones in open windows first, then shortest Start-menu names."""
+        if self.quick is None:
+            return []
+        with self.quick._lock:                           # noqa: SLF001
+            names = [a.name for a in self.quick.apps]
+        return sorted((n for n in names if len(n) <= 24 and len(n.split()) <= 3), key=len)[:25]
+
+    def _fix_heard_names(self, text: str, meta: dict) -> tuple[str, dict]:
+        """Misheard app names ("open crow") are corrected before anything runs; Claude is told what was heard."""
+        from config import flag  # noqa: PLC0415
+
+        if self.quick is None or not flag(self.cfg, "FUZZY_APP_NAMES") or not self.cfg.QUICK_COMMANDS:
+            return text, meta
+        try:
+            fix = self.quick.fix_names(text)
+        except Exception:
+            self.log.exception("name correction failed")
+            return text, meta
+        if not fix.changed:
+            return text, meta
+        self.log.info("heard %r, understood %r", text, fix.text)
+        from telemetry import print_event  # noqa: PLC0415
+
+        print_event(f"✎  “{fix.original}” → “{fix.text}”", style="dim")
+        return fix.text, {**meta, "heard_as": fix.original}
 
     # ------------------------------------------------------------ hands-free
     def set_hands_free(self, on: bool) -> None:
