@@ -70,7 +70,8 @@ SECTIONS: tuple[tuple[str, tuple[Option, ...]], ...] = (
                "model (about 140 MB); until then, or if that fails, Parakeet captions are used.",
                "choice", (("parakeet", "Parakeet"), ("moonshine", "Moonshine")), experimental=True),
         Option("FUZZY_APP_NAMES", "Fix misheard app names",
-               "Match what you said to the apps on your PC, so \u201copen crow\u201d becomes Chrome."),
+               "Match what you said to the apps on your PC, so \u201copen dis cord\u201d becomes Discord. "
+               "Also adds your app names to the speech model\u2019s hints. Only the app name is changed."),
         Option("ECHO_TEXT_DROP", "Ignore Skyfall's own words",
                "Drop speech that matches what Skyfall just said, as a backup to echo cancellation."),
         Option("SPEECH_CANCEL_WORDS", "\u201cStop\u201d cancels, other speech adjusts",

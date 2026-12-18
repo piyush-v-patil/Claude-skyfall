@@ -1805,13 +1805,15 @@ class SkyfallAgent:
 
     # ----------------------------------------------------------------- task
     def _start_conversation(self, command: str, obs: Observation, spoken: bool = False,
-                            done_already: str = "") -> _Conversation:
+                            done_already: str = "", heard_as: str = "") -> _Conversation:
         prev = self._conversation
         label = "User command" if not spoken else (
             "User command (spoken - speech recognition can swap similar-sounding words, so read it by "
             "sound and by what is on screen, e.g. 'open crow' -> Chrome"
             + (f"; words this user often says: {self.cfg.SPEECH_VOCAB}" if self.cfg.SPEECH_VOCAB.strip() else "")
             + ")")
+        if heard_as:                               # an app name was corrected before Claude saw the command
+            label += f" [speech heard: '{heard_as}'; a misheard app name was already corrected]"
         marks = self._marks_extra()
         # Guide marks still up: "next" may come much later (you were following the steps), so allow
         # 30 minutes; otherwise a follow-up continues within 5 minutes.
@@ -1995,7 +1997,8 @@ class SkyfallAgent:
             self.session.event("task_start", task_id=task_id, command=command, **(meta or {}))
             obs = initial_obs if initial_obs is not None else self.perception.observe()
             conv = self._start_conversation(command, obs, spoken=(meta or {}).get("source") == "voice",
-                                            done_already=str((meta or {}).get("done_already", "")))
+                                            done_already=str((meta or {}).get("done_already", "")),
+                                            heard_as=str((meta or {}).get("heard_as", "")))
             messages = conv.messages
             deadline = time.monotonic() + self.cfg.MAX_TASK_SECONDS
             turn = 0

@@ -21,7 +21,7 @@ import queue
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
@@ -105,10 +105,18 @@ def normalise_level(audio: np.ndarray, target: float = 0.5, max_gain: float = 20
     return np.clip(audio * gain, -1.0, 1.0).astype(np.float32)
 
 
-def vocabulary_prompt(words: str) -> str:
-    """Whisper prompt from the user's custom words: biases recognition toward their spelling."""
-    items = [w.strip() for w in words.replace("\n", ",").split(",") if w.strip()]
-    return ", ".join(items[:60]) + "." if items else ""
+def vocabulary_prompt(words: str, extra: Iterable[str] = ()) -> str:
+    """Whisper prompt from the user's custom words (and the PC's app names): biases recognition toward them.
+
+    Whisper keeps only the END of an over-long prompt, so the user's own words go last and win.
+    Parakeet (onnx-asr) has no hotword or prompt input, so there the same help comes from the
+    app-name correction in app_names.py instead.
+    """
+    own = [w.strip() for w in words.replace("\n", ",").split(",") if w.strip()]
+    seen = {w.lower() for w in own}
+    apps = [w for w in dict.fromkeys(e.strip() for e in extra) if w and w.lower() not in seen][:25]
+    items = [*apps, *own[:40]]
+    return ", ".join(items) + "." if items else ""
 
 
 def list_input_devices() -> list[str]:
@@ -191,6 +199,9 @@ class AudioRecorder:
 
     def _callback(self, indata, frames, time_info, status) -> None:  # noqa: ANN001 - sounddevice API
         mono = indata[:, 0] if indata.ndim > 1 else indata
+        # No noise suppression or denoising here, on purpose: put in front of a modern recogniser it
+        # RAISES the word error rate (arXiv 2512.17562, 2603.04710). Echo cancellation below removes only
+        # Skyfall's own speech, which the recogniser cannot undo; everything else goes through untouched.
         self._track_switch(mono, frames)
         if self.echo is not None:
             try:
@@ -348,6 +359,7 @@ class Transcriber:
         self.device = "unloaded"
         self.ready = threading.Event()
         self.error: str | None = None
+        self.hints: Callable[[], Iterable[str]] | None = None    # app names to bias Whisper toward
         self._gpu_lock = threading.RLock()   # held while decoding, so game mode can't unload mid-use
         self._partial_lock = threading.Lock()   # one live-caption pass at a time
         self._offloaded = False
@@ -493,7 +505,14 @@ class Transcriber:
             return self._transcribe_parakeet(model, audio, partial)
         if model is None:
             raise RuntimeError(f"speech model unavailable: {self.error}")
-        prompt = vocabulary_prompt(self.cfg.SPEECH_VOCAB)
+        hints = self.hints
+        extra = ()
+        if hints is not None and flag(self.cfg, "FUZZY_APP_NAMES"):
+            try:
+                extra = hints()
+            except Exception:  # noqa: BLE001 - hints are a bonus, never a reason to fail a transcription
+                extra = ()
+        prompt = vocabulary_prompt(self.cfg.SPEECH_VOCAB, extra)
         name = self.device.split(":", 1)[1].split("/", 1)[0]
         segments, _info = model.transcribe(
             audio, beam_size=self.cfg.WHISPER_BEAM_SIZE, best_of=1, language=self._language(name),
