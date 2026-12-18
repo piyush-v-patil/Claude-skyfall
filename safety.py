@@ -357,7 +357,8 @@ def _chunks(text: str, size: int = 1200, most: int = 8) -> list[str]:
 
 def observation_texts(obs: Any) -> list[str]:
     """Everything on screen Skyfall can read as text, for the injection check: window titles, control
-    names, the page text UI Automation reads (``obs.page_text``), and OCR text if the observation already carries it (this never runs OCR itself)."""
+    names, the page text UI Automation reads (``obs.page_text``), and OCR text if the observation already
+    carries it (this never runs OCR itself)."""
     texts: list[str] = [getattr(obs, "window_title", "") or ""]
     for w in getattr(obs, "windows", None) or []:
         texts.append(str(w.get("title", "")))

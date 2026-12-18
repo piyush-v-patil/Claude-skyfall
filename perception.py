@@ -1076,7 +1076,7 @@ class Observation:
     redact_rects: list[tuple[int, int, int, int]] = field(default_factory=list)   # secret areas, native px
     withheld: str = ""              # non-empty: the screenshot was not sent (why)
     ocr_note: str = ""              # which OCR engine added "t#" rows, and how long it took
-    page_text: str = field(default="", repr=False)   # visible page text from UIA: for Skyfall's own checks only, never sent
+    page_text: str = field(default="", repr=False)   # UIA page text: Skyfall's own checks only, never sent
 
     def window_hwnd(self, window_id: str) -> int | None:
         return next((w["hwnd"] for w in self.windows if w["id"] == window_id), None)
