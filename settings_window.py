@@ -843,7 +843,37 @@ class SettingsWindow(QWidget):
                     control.toggled.connect(lambda on, o=opt: changed(o, bool(on)))
                 rows.append(self._row(opt.label, desc, control))
             page.addWidget(self._section(title, rows))
+        self._add_lessons_section(page)
         page.addStretch(1)
+
+    def _add_lessons_section(self, page: QVBoxLayout) -> None:
+        """What Skyfall has noted per app (lessons.py): a read-only list and a Clear button."""
+        import lessons  # noqa: PLC0415
+
+        view = QPlainTextEdit()
+        view.setReadOnly(True)
+        view.setMinimumHeight(110)
+        view.setMaximumHeight(170)
+        clear = _button("Clear all notes", "link")
+
+        def refresh() -> None:
+            notes = lessons.shared().all()
+            view.setPlainText("\n".join(f"{n.app}: {n.text}" + ("  (you taught this)" if n.taught else "")
+                                        for n in notes) or "No notes yet. Say \u201cremember that in Excel ...\u201d "
+                                                           "to teach one.")
+            clear.setEnabled(bool(notes))
+
+        def clear_all() -> None:
+            lessons.shared().clear()
+            refresh()
+
+        clear.clicked.connect(clear_all)
+        refresh()
+        self.refresh_lessons = refresh
+        page.addWidget(self._section("LESSONS", [self._row(
+            "Notes kept per app", "Short hints from mistakes, and what you told it to remember. Switch the "
+            "option above to stop using them. Say \u201cforget the notes for Excel\u201d to remove some.",
+            self._wrap(clear)), view]))
 
     def _early_start_row(self) -> QWidget:
         desc = ("At a pause, Skyfall starts on what you've said so far, and anything you add adjusts it. "
