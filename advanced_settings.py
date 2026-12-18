@@ -54,7 +54,8 @@ SECTIONS: tuple[tuple[str, tuple[Option, ...]], ...] = (
                "choice", (("standard", "Standard"), ("efficient", "Efficient"))),
         Option("OCR_FALLBACK", "Read text on screen",
                "When Windows reports few controls (web pages, drawn apps, games), also read the text on "
-               "screen so Claude can find it. Adds a short delay when it runs.",
+               "screen so Claude can find it. Adds a short delay (about 1-2 s) the first time a window needs it; "
+               "text in password fields is never read.",
                "choice", (("off", "Off"), ("auto", "When needed")), experimental=True),
     )),
     ("VOICE", (
