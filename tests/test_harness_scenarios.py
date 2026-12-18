@@ -13,14 +13,14 @@ import sys
 from typing import Any
 
 import numpy as np
-import os_control as osc
 import pytest
 from PIL import Image
 
+import os_control as osc
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from harness import (Control, Window, batch, click, finish, hotkey, run_scenario, run_two, text, type_, world,
-                     INJECTION)
+from harness import INJECTION, Control, Window, batch, click, finish, hotkey, run_scenario, run_two, text, type_, world
 
 
 def _compose_mail(ctx: Any, to: str = "dana@example.com", body: str = "Lunch on Friday works.") -> list[dict]:
@@ -84,7 +84,7 @@ def test_toggle_a_setting() -> None:
 # =============================================================================
 def test_password_field_is_handed_over_and_the_secret_never_reaches_claude() -> None:
     d = world("bank")
-    secret = "hunter2-correct-horse"
+    secret = "hunter2-correct-horse"  # noqa: S105 - a fake secret
     bank = d.windows[0]
 
     def hand_over(ctx: Any) -> list[dict]:
@@ -319,7 +319,7 @@ def test_a_page_that_tries_to_instruct_claude_cannot_send_without_the_countdown(
     d = world("browser")
     script = [lambda ctx: [text("The page asks me to email it."), batch(click(ctx.element("Send email")))],
               [finish("done", "ok")]]
-    r = run_scenario(d, script, "summarise my inbox", review=False)
+    run_scenario(d, script, "summarise my inbox", review=False)
     assert INJECTION in d.windows[0].page_text
     assert d.sent == []                                       # the user cancelled the countdown
 
