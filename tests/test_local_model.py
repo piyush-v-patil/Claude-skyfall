@@ -431,6 +431,7 @@ def test_the_try_quick_hook_only_asks_when_eligible() -> None:
             session=types.SimpleNamespace(event=lambda *a, **k: None),
             agent=types.SimpleNamespace(note_finished=lambda *a: None), _open_followup_after=lambda s: None)
         app.ui = types.SimpleNamespace(state=lambda *a: None)
+        app.start_task = lambda *a, **k: None
         app._is_personal = lambda text: False
         app._try_open_then = lambda text, source: False
         app._start_local_plan = lambda text, source, planner: asked.append(text) or True
@@ -442,5 +443,9 @@ def test_the_try_quick_hook_only_asks_when_eligible() -> None:
     assert asked == []
     assert main.SkyfallApp._try_quick(app_with(FakePlanner(True, None)), text, "text") is True
     assert asked == [text]
+    for t in [t for t in threading.enumerate() if t.name == "quick-command"]:
+        t.join(3)                                                         # the regex command runs on a thread
     assert main.SkyfallApp._try_quick(app_with(FakePlanner(True, None)), "volume up", "text") is True   # regex wins
     assert asked == [text]
+    for t in [t for t in threading.enumerate() if t.name == "quick-command"]:
+        t.join(3)                                                         # the regex command runs on a thread
