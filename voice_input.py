@@ -885,7 +885,8 @@ class VoiceCommandListener:
                 time.sleep(0.05)
             cut = quietest_point(audio, lo, need, sr)      # never in the middle of "Skyfall"
             try:
-                text = self._caption_look(audio[:cut])
+                text = self.transcriber.transcribe(audio[:cut], partial=True)   # always Parakeet: it finds
+                #                                                  "Skyfall" in 23 of 24 looks, Moonshine in 12-17
             except Exception as exc:  # noqa: BLE001 - never break listening over a look
                 log.debug("wake-word look failed: %s", exc)
                 return
@@ -918,8 +919,9 @@ class VoiceCommandListener:
         full = self.cfg.AUDIO_PREROLL_MS / 1000
         return None if quiet_for >= full else max(SHORT_PREROLL_S, quiet_for)
 
-    # ---- optional caption engine (Moonshine): everything about it is in these two helpers + three small
-    # hooks in _caption_loop / _wake_watch; with the default setting none of it runs.
+    # ---- optional caption engine (Moonshine): everything about it is in these two helpers + the small
+    # hooks in _caption_loop; with the default setting none of it runs. Live captions only: the wake-word
+    # look stays on Parakeet (measured: Moonshine finds "Skyfall" far less often).
     def _caption_engine(self) -> Any:
         """The Moonshine caption engine when CAPTION_ENGINE says so and it is loaded, else None (Parakeet)."""
         if flag(self.cfg, "CAPTION_ENGINE") != "moonshine":
@@ -938,16 +940,6 @@ class VoiceCommandListener:
             log.warning("Moonshine captions unavailable: %s", exc)
             self._moon = None
         self._moon_state = "" if self._moon is not None else "failed"
-
-    def _caption_look(self, audio: np.ndarray) -> str:
-        """One short look at the start of a turn (the hands-free wake-word check)."""
-        engine = self._caption_engine()
-        if engine is not None:
-            try:
-                return engine.look(audio)
-            except Exception as exc:  # noqa: BLE001
-                log.debug("Moonshine look failed, using Parakeet: %s", exc)
-        return self.transcriber.transcribe(audio, partial=True)
 
     def _caption_loop(self, gen: int) -> None:
         """Live captions, like dictation in a chat app: what has settled is locked in, only the newest

@@ -64,10 +64,10 @@ SECTIONS: tuple[tuple[str, tuple[Option, ...]], ...] = (
         Option("ADAPTIVE_NOISE_FLOOR", "Adapt hands-free to the room",
                "The level that counts as speech follows the room's background noise."),
         Option("CAPTION_ENGINE", "Live caption engine",
-               "Moonshine reads only the new audio, so live captions and the wake-word check use much less CPU "
-               "than Parakeet's repeated re-reading. The words sent to Claude still come from Parakeet. "
-               "The first time it downloads a model (about 140 MB); until then, or if that fails, "
-               "Parakeet captions are used.",
+               "Moonshine reads only the new audio, so live captions use about half the CPU of Parakeet's "
+               "repeated re-reading, but the captions are less accurate (the words sent to Claude and the "
+               "wake word still use Parakeet). Helps on PCs without a GPU. The first time it downloads a "
+               "model (about 140 MB); until then, or if that fails, Parakeet captions are used.",
                "choice", (("parakeet", "Parakeet"), ("moonshine", "Moonshine")), experimental=True),
         Option("FUZZY_APP_NAMES", "Fix misheard app names",
                "Match what you said to the apps on your PC, so \u201copen crow\u201d becomes Chrome."),

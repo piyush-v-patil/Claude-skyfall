@@ -2,8 +2,12 @@
 
 Skyfall's default captions re-read the newest few seconds with Parakeet a few times a second, about one CPU
 core while you talk. Moonshine's streaming models keep their state between calls and only look at the new
-audio, so a caption update costs a small fraction of that. Only the LIVE CAPTIONS and the hands-free
-wake-word look use it: the words that go to Claude still come from Parakeet (or Whisper).
+audio, so a caption update costs less. Only the LIVE CAPTIONS use it: the words that go to Claude and the
+hands-free wake-word check still come from Parakeet (or Whisper). Measured on 12 accented-English clips
+(4-core CPU, real-time feed): Parakeet captions 1.94 cores / 31% word error; Moonshine tiny 0.63 cores / 55%,
+small 1.03 / 47%, medium 1.37 / 43%. So this saves CPU on machines without a GPU and costs caption accuracy;
+it is optional and off by default. The wake word is found in 23 of 24 looks by Parakeet but only 12-17 of 24
+by Moonshine, which is why the wake-word check does not use it.
 
 The model files (a one-time download of 45-270 MB, see MODELS) are fetched from Moonshine's own host, checked
 against the pinned size and SHA-256 below, and kept under ``models/moonshine``. If anything is missing or
@@ -142,13 +146,6 @@ class MoonshineCaptions:
             t0 = time.perf_counter()
             transcript = self._stream.update_transcription()
             self.last_pass_s = time.perf_counter() - t0
-        return _join(transcript)
-
-    def look(self, audio: np.ndarray) -> str:
-        """One short look at a buffer (the hands-free wake-word check), independent of any turn."""
-        with self._lock:
-            transcript = self._transcriber.transcribe_without_streaming(
-                np.asarray(audio, dtype=np.float32).tolist(), SAMPLE_RATE)
         return _join(transcript)
 
     def end(self) -> None:
