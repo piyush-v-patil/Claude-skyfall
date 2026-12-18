@@ -67,6 +67,10 @@ SECTIONS: tuple[tuple[str, tuple[Option, ...]], ...] = (
         Option("SPECULATIVE_DECODE", "Transcribe at a short pause",
                "Start turning your speech into text at a short pause and throw it away if you carry on. "
                "Saves a little time; uses a little more CPU."),
+        Option("QUICK_END", "End at once on a complete short command",
+               "\u201cVolume up\u201d, \u201cnext\u201d, \u201cpause\u201d or \u201cstop\u201d go as soon "
+               "as you pause, instead of after the usual silence. Open-ended ones (\u201copen Spotify\u201d) "
+               "still wait, since you might carry on."),
         Option("ADAPTIVE_NOISE_FLOOR", "Adapt hands-free to the room",
                "The level that counts as speech follows the room's background noise."),
         Option("CAPTION_ENGINE", "Live caption engine",

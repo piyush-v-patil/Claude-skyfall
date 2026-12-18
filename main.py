@@ -276,8 +276,10 @@ class SkyfallApp:
     # ------------------------------------------------------------ hotkeys
     def _on_voice_press(self) -> None:
         self.speaker.stop()                 # the user is talking: Skyfall stops talking
-        if self._busy.locked() or self.voice is None:
+        if self.voice is None:
             return
+        if self._busy.locked() and not self._cancel_words_on():
+            return                          # (with cancel words on, you can hold the key to say "stop")
         self.voice.on_press()
 
     def _on_voice_release(self, postroll: bool = True) -> None:
@@ -485,7 +487,13 @@ class SkyfallApp:
 
         print_event(f"🎙  “{text}”  (STT {meta.get('stt_ms', 0):.0f} ms on {meta.get('stt_device')})"
                     + ("  [early]" if meta.get("early") else ""), style="bold")
+        if self._voice_stop(text, meta):
+            return
         if self._ui_command(text):
+            return
+        if (self._busy.locked() and not meta.get("interrupting") and not meta.get("hands_free")
+                and self._cancel_words_on()):
+            self._interrupt_with(text, meta)        # you held the talk key while it worked: a correction
             return
         if meta.get("early_followup") and self._busy.locked() and not meta.get("interrupting"):
             # You kept talking after Skyfall had already started on the first part: the whole sentence
@@ -535,6 +543,32 @@ class SkyfallApp:
 
         print_event(f"✎  “{fix.original}” → “{fix.text}”", style="dim")
         return fix.text, {**meta, "heard_as": fix.original}
+
+    # ----------------------------------------------------- stop words and corrections
+    def _cancel_words_on(self) -> bool:
+        from config import flag  # noqa: PLC0415
+
+        return bool(flag(self.cfg, "SPEECH_CANCEL_WORDS"))
+
+    def _voice_stop(self, text: str, meta: dict) -> bool:
+        """A bare "stop" / "cancel" / "never mind" / "wait": while a task runs it cancels the task; it is
+        not a new command for Claude. While Skyfall is only talking, it stops the talking. Anything else
+        said while a task runs is a correction (see _on_voice_command and _interrupt_with)."""
+        from turn_taking import is_stop_phrase  # noqa: PLC0415
+
+        if not self._cancel_words_on() or meta.get("interrupting") or not is_stop_phrase(text):
+            return False
+        if self._busy.locked():
+            self.speaker.stop()
+            with self._lifecycle:
+                if self._busy.locked():
+                    self.agent.abort(reason="stop", task=self.agent.task_serial)
+            self.log.info("task cancelled by voice (%r)", text)
+            return True
+        if self.speaker.speaking:
+            self.speaker.stop()                 # it was only talking: it stops, nothing else happens
+            return True
+        return False                            # nothing to stop: an ordinary command ("stop the music")
 
     # ------------------------------------------------------------ hands-free
     def set_hands_free(self, on: bool) -> None:

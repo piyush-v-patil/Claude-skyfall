@@ -320,7 +320,9 @@ def test_an_interrupted_conversation_continues_with_unanswered_calls_closed() ->
     follow = conv.messages[-1]
     assert conv.messages[-2]["role"] == "assistant" and follow["role"] == "user"
     assert follow["content"][0]["type"] == "tool_result" and follow["content"][0]["tool_use_id"] == "toolu_9"
-    assert any("adjusts or replaces" in b.get("text", "") for b in follow["content"] if isinstance(b, dict))
+    texts = [b.get("text", "") for b in follow["content"] if isinstance(b, dict)]
+    # With cancel/correction words on (the default) the label names what was being done.
+    assert any("still working on \u201cdraw a red circle\u201d" in t for t in texts)
     assert "interrupted" in agent_mod.RESUMABLE
     # Stopped while Claude was still answering: the unanswered user turn is added to, not doubled.
     conv.messages.append({"role": "assistant", "content": [{"type": "text", "text": "ok"}]})
@@ -383,3 +385,16 @@ def test_captions_only_appear_once_speech_is_for_skyfall(monkeypatch: pytest.Mon
     feed(lst, room(1.5))
     settle(lst)
     lst.stop()
+
+
+def test_the_interrupted_label_is_the_old_one_with_cancel_words_off() -> None:
+    ag = agent_mod.SkyfallAgent.__new__(agent_mod.SkyfallAgent)
+    ag.cfg, ag._recent = SkyfallConfig(USE_GPU=False, SPEECH_CANCEL_WORDS=False), []
+    conv = agent_mod._Conversation(messages=[
+        {"role": "user", "content": [{"type": "text", "text": "User command: draw a red circle"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}], command="draw a red circle")
+    conv.ended_status, conv.ended_at = "interrupted", time.monotonic()
+    ag._conversation = conv
+    ag._start_conversation("actually make it blue", _obs())
+    texts = [b.get("text", "") for b in conv.messages[-1]["content"] if isinstance(b, dict)]
+    assert any("adjusts or replaces" in t for t in texts)
