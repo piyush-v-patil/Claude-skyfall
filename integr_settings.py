@@ -90,6 +90,7 @@ def control_server_row(window: Any) -> QWidget:
         controls.addWidget(b)
     controls.addStretch(1)
     refresh()
+    window.__dict__.setdefault("_integr_refresh", []).append(refresh)       # called after any Advanced change
     return _block(status, controls)
 
 
@@ -151,4 +152,5 @@ def local_model_row(window: Any) -> QWidget:
     controls.addWidget(check)
     controls.addStretch(1)
     show()
+    window.__dict__.setdefault("_integr_refresh", []).append(show)
     return _block(status, controls)

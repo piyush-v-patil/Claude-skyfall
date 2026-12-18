@@ -20,10 +20,11 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from test_reliability import FakePC
+
 import local_model as lm
 import main
 from quick_commands import AppEntry, Plan, QuickCommands
-from test_reliability import FakePC
 
 LABEL_TO_CODE = {i.label: i.code for i in lm.INTENTS} | {lm.NONE_INTENT.label: "none"}
 
@@ -31,7 +32,8 @@ LABEL_TO_CODE = {i.label: i.code for i in lm.INTENTS} | {lm.NONE_INTENT.label: "
 def choose(command: str) -> str:
     """What a sensible small model would pick for a command (the fake's brain)."""
     c = command.lower()
-    rules = [(r"\b(?:open|launch|fire up)\b", "open"), ("unmute", "unmute"), ("mute", "mute"), (r"\b(?:down|lower|quieter|softer)\b", "vol_down"),
+    rules = [(r"\b(?:open|launch|fire up)\b", "open"), ("unmute", "unmute"), ("mute", "mute"),
+             (r"\b(?:down|lower|quieter|softer)\b", "vol_down"),
              (r"\b(?:up|louder|bump|raise)\b", "vol_up"), (r"\d+ ?(?:percent|%)", "vol_set"),
              (r"\b(?:pause|play)\b", "pause"), (r"\b(?:next|skip)\b", "next"), ("desktop", "desktop"),
              (r"\b(?:search|google)\b", "search"), ("switch", "switch")]
@@ -62,11 +64,11 @@ class FakeOllama:
                 self.end_headers()
                 self.wfile.write(raw)
 
-            def do_GET(self) -> None:  # noqa: N802
+            def do_GET(self) -> None:
                 outer.requests.append((self.path, {}))
                 self._reply(200, {"models": [{"name": m} for m in outer.models]})
 
-            def do_POST(self) -> None:  # noqa: N802
+            def do_POST(self) -> None:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 outer.requests.append((self.path, body))
                 if outer.delay:
@@ -257,11 +259,11 @@ def test_without_logprobs_three_shuffled_votes_must_all_agree(ollama: FakeOllama
     assert len(orders) > 1                                              # the options really were reordered
     ollama.mode = "disagree"
     assert planner.plan("turn it down a bit") is None
-    assert planner._logprobs is False                                   # noqa: SLF001 - remembered: no more probing
+    assert planner._logprobs is False
 
 
 def test_nothing_destructive_or_personal_is_ever_acted_on() -> None:
-    safe = lm.LocalPlanner._safe                                        # noqa: SLF001
+    safe = lm.LocalPlanner._safe
     for kind in ("close_foreground", "close_app", "lock", "group", "missing"):
         assert not safe(Plan(kind))
     assert not safe(Plan("launch_app", "x", "X", personal=True))
@@ -316,7 +318,7 @@ def test_three_failures_in_a_row_pause_the_tier_for_a_while(ollama: FakeOllama) 
     assert not planner.eligible("turn it down a bit") and planner.status().text.startswith("Paused")
     ollama.mode = "logprobs"
     assert not planner.eligible("turn it down a bit")                   # still paused...
-    planner._paused_until = 0.0                                         # noqa: SLF001 - ...until the time is up
+    planner._paused_until = 0.0
     assert planner.eligible("turn it down a bit") and planner.plan("turn it down a bit") is not None
     planner.refresh()                                                   # "Check" in Settings also resets it
     wait_ready(planner)
@@ -393,7 +395,7 @@ def _wait(cond: Any) -> None:
 
 def test_main_runs_a_confident_local_plan_and_says_done() -> None:
     app, seen = _app("Volume 40%", FakePlanner(True, Plan("volume_step", -0.1)))
-    assert main.SkyfallApp._start_local_plan(app, "turn it down a bit", "voice", app.local_planner) is True  # noqa: SLF001
+    assert main.SkyfallApp._start_local_plan(app, "turn it down a bit", "voice", app.local_planner) is True
     _wait(lambda: seen["state"])
     assert seen["state"] == [("done", "Volume 40%")] and seen["tasks"] == [] and seen["noted"] == ["turn it down a bit"]
     assert seen["events"][0][0] == "local_model" and seen["events"][0][1]["ok"] is True
@@ -401,16 +403,16 @@ def test_main_runs_a_confident_local_plan_and_says_done() -> None:
 
 def test_main_hands_everything_else_to_claude() -> None:
     app, seen = _app(None, FakePlanner(True, None))                     # the model gave nothing
-    main.SkyfallApp._start_local_plan(app, "make it cozy", "text", app.local_planner)  # noqa: SLF001
+    main.SkyfallApp._start_local_plan(app, "make it cozy", "text", app.local_planner)
     _wait(lambda: seen["tasks"])
     assert seen["tasks"] == [("make it cozy", {"source": "text", "local_model": "fallthrough"})]
     assert seen["state"] == [] and seen["ran"] == []
     app2, seen2 = _app(None, FakePlanner(True, Plan("media", "medianext")))   # the action itself failed
-    main.SkyfallApp._start_local_plan(app2, "skip this", "voice", app2.local_planner)  # noqa: SLF001
+    main.SkyfallApp._start_local_plan(app2, "skip this", "voice", app2.local_planner)
     _wait(lambda: seen2["tasks"])
     assert seen2["tasks"][0][1] == {"source": "voice", "quick_fallback": "media"}
     app3, seen3 = _app("x", types.SimpleNamespace(plan=lambda t: (_ for _ in ()).throw(RuntimeError("boom"))))
-    main.SkyfallApp._start_local_plan(app3, "skip this", "voice", app3.local_planner)  # noqa: SLF001
+    main.SkyfallApp._start_local_plan(app3, "skip this", "voice", app3.local_planner)
     _wait(lambda: seen3["tasks"])
     assert seen3["tasks"][0][1]["local_model"] == "fallthrough"           # even a crash costs nothing
 
@@ -423,9 +425,12 @@ def test_the_try_quick_hook_only_asks_when_eligible() -> None:
     def app_with(planner: Any) -> Any:
         app = types.SimpleNamespace(
             quick=quick, cfg=types.SimpleNamespace(QUICK_COMMANDS=True), _busy=threading.Lock(),
-            log=types.SimpleNamespace(exception=lambda *a, **k: None), ui=types.SimpleNamespace(),
+            log=types.SimpleNamespace(exception=lambda *a, **k: None),
             local_planner=planner, perception=types.SimpleNamespace(target_window=lambda: 1),
-            speaker=types.SimpleNamespace(stop=lambda: None))
+            speaker=types.SimpleNamespace(stop=lambda: None, say=lambda *a, **k: None),
+            session=types.SimpleNamespace(event=lambda *a, **k: None),
+            agent=types.SimpleNamespace(note_finished=lambda *a: None), _open_followup_after=lambda s: None)
+        app.ui = types.SimpleNamespace(state=lambda *a: None)
         app._is_personal = lambda text: False
         app._try_open_then = lambda text, source: False
         app._start_local_plan = lambda text, source, planner: asked.append(text) or True

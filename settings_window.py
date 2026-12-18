@@ -820,6 +820,8 @@ class SettingsWindow(QWidget):
                 except Exception:  # noqa: BLE001 - an app-side hook must not break the settings window
                     pass
             self._save(opt.field, value, opt.restart)
+            for refresh in list(self.__dict__.get("_integr_refresh", ())):   # status lines under the rows
+                refresh()
 
         for title, options in adv.SECTIONS:
             rows: list[QWidget] = []
