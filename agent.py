@@ -2041,6 +2041,7 @@ class SkyfallAgent:
         if self._recent:
             recent = self._recent[-self.cfg.RECENT_COMMAND_MEMORY:]
             intro += "\nRecent commands (already finished): " + " | ".join(recent)
+        intro += self._intro_notes(obs)
         memo = ObsMemo()
         image_block, context_block = observation_blocks(obs, 0, marks or None, memo=memo)
         conv = _Conversation(messages=[{"role": "user", "content": [
@@ -2173,6 +2174,7 @@ class SkyfallAgent:
             self.executor.hold_while = hold if callable(hold) else None
         if hasattr(self.executor, "new_task"):
             self.executor.new_task()
+        self._safe_task_start(command)
         watch = self._start_cursor_watch()
         if watch is not None and callable(hold):
             watch.hold_while = hold                       # your hand on the talk button is not a takeover
@@ -2361,9 +2363,10 @@ class SkyfallAgent:
                 if batch_for_routing is not None:
                     router.record(changed=new_obs.changed, expect_change=batch_for_routing.expect_change,
                                   escalate_flag=batch_for_routing.escalate_to_sonnet)
+                    self._safe_turn(obs, batch_for_routing, new_obs.changed)
                 m.screen_changed = new_obs.changed
                 obs_extra = {"screen_changed": new_obs.changed, "settled": new_obs.settled,
-                             **self._marks_extra()}
+                             **self._marks_extra(), **self._safe_extra(new_obs)}
                 fresh = needs_fresh_image(batch_for_routing, tool_results, new_obs.changed)
                 conv.answered.clear()                    # sent now, with the observation
                 conv.running.clear()
@@ -2404,6 +2407,7 @@ class SkyfallAgent:
         self.session.event("task_end", task_id=task_id, status=status, message=message,
                            wall_ms=round(wall, 1), turns=len(rows))
         print_task_summary(task_id, command, rows, status, wall)
+        self._safe_task_end(status)
         if status == "needs_user":
             self._hand_over_secret_field()
         self._abort_reason = "stop"
@@ -2413,7 +2417,73 @@ class SkyfallAgent:
                           {"message": message, "command": command, "voice": (meta or {}).get("source") == "voice"})
         return TaskOutcome(status, message, len(rows), wall)
 
+    # --------------------------------------- safety, lessons and timing hooks (safety.py, lessons.py, timing.py)
+    def _safe_task_start(self, command: str) -> None:
+        learner = getattr(self.executor, "learner", None)
+        if learner is not None:
+            learner.followup(command)                 # "no, that's wrong" soon after the last task
+            learner.new_task("", command)
+
+    def _intro_notes(self, obs: Observation) -> str:
+        """Hints for the first message of a task: this app's notes, and a warning if the page gives orders."""
+        out = ""
+        try:
+            if flag(self.cfg, "LESSONS_MEMORY"):
+                hints = lessons.hints_text(obs.process)
+                if hints:
+                    out += "\n" + hints
+            guard = getattr(self.executor, "guard", None)
+            if guard is not None:
+                guard.scan(obs)
+                note = guard.injection_note()
+                if note:
+                    out += "\n" + note
+        except Exception:
+            log.debug("intro notes failed", exc_info=True)
+        return out
+
+    def _safe_extra(self, obs: Observation) -> dict[str, Any]:
+        guard = getattr(self.executor, "guard", None)
+        if guard is None:
+            return {}
+        try:
+            guard.scan(obs)
+            note = guard.injection_note()
+        except Exception:  # noqa: BLE001
+            return {}
+        return {"warning": note} if note else {}
+
+    def _safe_turn(self, obs: Observation, batch: ActionBatch, changed: bool | None) -> None:
+        learner = getattr(self.executor, "learner", None)
+        if learner is None:
+            return
+        try:
+            sig = None
+            for step in reversed(batch.actions):
+                if step.type in ("click", "double_click") and step.element_id:
+                    el = obs.element(step.element_id)
+                    if el is not None and el.name:
+                        sig = f"{step.type}:{el.name}"
+                    break
+            learner.turn(learner.app or lessons.app_key(obs.process), sig, changed, batch.expect_change)
+        except Exception:
+            log.debug("lesson turn failed", exc_info=True)
+
+    def _safe_task_end(self, status: str) -> None:
+        learner = getattr(self.executor, "learner", None)
+        if learner is not None:
+            try:
+                learner.task_end(status)
+            except Exception:
+                log.debug("lesson task end failed", exc_info=True)
+
     def _finish_row(self, m: TurnMetrics, rows: list[TurnMetrics]) -> None:
         rows.append(m)
+        try:
+            if flag(self.cfg, "TIMING_LOG"):
+                timing.shared(self.cfg.LOG_DIR).log("turn", m.api_ms + m.exec_ms + m.settle_ms, m.action_ok,
+                                                    m.model, len(m.actions))
+        except Exception:
+            log.debug("timing log failed", exc_info=True)
         print_turn(m)
         self.session.turn(m)

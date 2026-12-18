@@ -151,6 +151,17 @@ def print_turn(m: TurnMetrics) -> None:
         CONSOLE.print(t)
 
 
+def _slowest_action() -> str:
+    """One line from the local timing log (see timing.py), or '' (off, empty, or any trouble)."""
+    try:
+        import timing  # noqa: PLC0415
+
+        log = timing.peek()
+        return log.slowest_line() if log is not None else ""
+    except Exception:  # noqa: BLE001 - a summary line must never break a task
+        return ""
+
+
 def print_task_summary(task_id: str, command: str, rows: Iterable[TurnMetrics], outcome: str,
                        wall_ms: float) -> None:
     rows = list(rows)
@@ -175,6 +186,9 @@ def print_task_summary(task_id: str, command: str, rows: Iterable[TurnMetrics], 
     with _PRINT_LOCK:
         CONSOLE.print(Text(f"  “{command}”", style="italic dim"))
         CONSOLE.print(table)
+        slowest = _slowest_action()
+        if slowest:
+            CONSOLE.print(Text(f"  {slowest}", style="dim"))
         CONSOLE.print()
 
 

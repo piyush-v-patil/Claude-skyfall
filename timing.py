@@ -155,6 +155,11 @@ def shared(log_dir: str | None = None) -> TimingLog:
         return _shared
 
 
+def peek() -> TimingLog | None:
+    """The log if one exists (never creates it)."""
+    return _shared
+
+
 def set_shared(store: TimingLog | None) -> None:
     global _shared
     with _shared_lock:
