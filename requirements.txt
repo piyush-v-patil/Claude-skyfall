@@ -72,3 +72,8 @@ soundcard>=0.4.3 ; platform_system == "Windows"
 pydantic>=2.7.0
 rich>=13.7.0
 PySide6>=6.7.0
+
+# Optional, not installed by default: read text on screen when Windows reports few controls
+# (Settings > Advanced > "Read text on screen"). Skyfall works without these; to use the feature run
+#   pip install rapidocr-onnxruntime        (cross-platform, Apache-2.0)
+#   pip install winocr                      (Windows only: uses Windows' built-in OCR, faster)
