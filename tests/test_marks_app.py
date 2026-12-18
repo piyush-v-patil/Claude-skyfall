@@ -87,7 +87,7 @@ def _app(ui: FakeUI | None = None, busy: bool = False) -> Any:
         app._busy.acquire()
     for name in ("_ui_command", "set_text_scale", "_clear_marks", "_marks_visible", "_new_command",
                  "_on_text_command", "_run_text_command", "_on_single_esc", "_watch_single_esc",
-                 "_on_text_hotkey"):
+                 "_on_text_hotkey", "_voice_stop", "_cancel_words_on"):
         setattr(app, name, getattr(main.SkyfallApp, name).__get__(app))
     app._try_quick = lambda text, source: False
     app.start_task = lambda text, spec, meta: app.started.append((text, meta))
