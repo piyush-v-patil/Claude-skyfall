@@ -1,0 +1,6 @@
+# Test tooling: the fakes deliberately catch broad errors (a failing script becomes a 400 the scenario can
+# see) and import lazily where a module needs Qt or the patched os_control first.
+extend = "../../ruff.toml"
+
+[lint]
+extend-ignore = ["PLC0415", "BLE001", "E501", "ANN401"]

@@ -1125,6 +1125,10 @@ class ShownMarks:
         with self._lock:
             return len(self._items)
 
+    def __contains__(self, mark_id: object) -> bool:
+        with self._lock:
+            return any(i.id == mark_id for i in self._items)
+
 
 def logical_rect(widget: QWidget) -> QRectF:
     """A visible window's area, for the avoid list."""
