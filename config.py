@@ -212,6 +212,7 @@ class SkyfallConfig:
     SPEECH_CANCEL_WORDS: bool = True      # "stop" cancels a task; other speech during it adjusts it
     TYPED_TEXT_GUARD: bool = True         # ask before typing risky commands (rm -rf, curl | sh, ...)
     INJECTION_GUARD: bool = True          # ask before acting when on-screen text tries to give orders
+    PAGE_TEXT_SCAN: bool = True           # also read the page's own text (UI Automation) for the injection check
     LESSONS_MEMORY: bool = True           # short per-app notes from mistakes, shown to Claude
     TIMING_LOG: bool = True               # local log of how long each action takes
     CONTROL_SERVER: bool = False          # let other tools (Claude Code...) drive Skyfall, with confirmations

@@ -88,6 +88,9 @@ SECTIONS: tuple[tuple[str, tuple[Option, ...]], ...] = (
         Option("INJECTION_GUARD", "Ask when the screen gives orders",
                "If text on screen tries to instruct Skyfall (\u201cignore your instructions\u201d), ask "
                "before acting."),
+        Option("PAGE_TEXT_SCAN", "Also read the page text for that check",
+               "Web pages hide orders in the page itself, not in button names. Reads the visible page text "
+               "(never password fields, never sent anywhere) so the check above can see it. Needs the guard on."),
     )),
     ("EXTRAS", (
         Option("LESSONS_MEMORY", "Remember lessons per app",

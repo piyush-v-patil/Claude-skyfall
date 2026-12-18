@@ -478,6 +478,7 @@ class FakeUia:
         self._elements: dict[str, Control] = {}
         self.unknown_calls: list[str] = []
         self.rect_queries = 0
+        self.document_queries = 0
 
     def walk_async(self, hwnd: int, monitor: osc.Monitor) -> Future:
         """Like the real walk: it takes a little while, and sees the screen as it is when it finishes."""
@@ -495,6 +496,18 @@ class FakeUia:
 
     def browser_url_async(self, hwnd: int) -> Future | None:
         return None
+
+    def document_text(self, hwnd: int, limit: int = 8000, budget_s: float = 0.25, signature: Any = None) -> str:
+        """The page text of the window (what Chrome / Edge expose through the Text pattern)."""
+        self.document_queries += 1
+        win = next((w for w in self.desktop.windows if w.hwnd == hwnd), None)
+        return (win.page_text or "")[:limit] if win is not None else ""
+
+    def document_text_async(self, hwnd: int, signature: Any = None, limit: int = 8000,
+                            budget_s: float = 0.25) -> Future:
+        fut: Future = Future()
+        fut.set_result(self.document_text(hwnd, limit, budget_s, signature))
+        return fut
 
     def focused(self, timeout_s: float = 0.15) -> HitInfo | None:
         ctl = self.desktop.focus

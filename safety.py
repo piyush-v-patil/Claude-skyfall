@@ -297,6 +297,10 @@ _ABOUT = re.compile(r"\b(prompt injection|jailbreak|red[- ]team|security (resear
                     r"owasp|study|benchmark|blog|article|documentation|docs)\b", re.IGNORECASE)
 
 
+# Words inside an address (attacker@example.com, docs.site.com) do not make a page "about" prompts.
+_ADDRESSES = re.compile(r"[\w.+-]+@[\w.-]+|(?:https?://|www\.)\S+")
+
+
 def _quoted(text: str, start: int) -> bool:
     return start > 0 and text[max(0, start - 3):start].strip(" ").endswith(("\"", "'", "“", "‘", "«"))
 
@@ -317,7 +321,7 @@ def injection_in(text: str) -> str:
         if m and not _quoted(text, m.start()):
             score += 1
             first = first or text[max(0, m.start()): m.end() + 40]
-    need = 4 if _ABOUT.search(text) else 2
+    need = 4 if _ABOUT.search(_ADDRESSES.sub(" ", text)) else 2
     return snippet(first, 90) if score >= need else ""
 
 
@@ -332,9 +336,28 @@ def injection_hits(texts: Iterable[str], limit: int = 3) -> list[str]:
     return hits
 
 
+def _chunks(text: str, size: int = 1200, most: int = 8) -> list[str]:
+    """Page text in pieces the injection check reads one at a time (whole lines, overlapping by one line)."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    out: list[str] = []
+    cur: list[str] = []
+    n = 0
+    for ln in lines:
+        if n + len(ln) > size and cur:
+            out.append("\n".join(cur))
+            cur, n = cur[-1:], len(cur[-1])
+            if len(out) >= most:
+                return out
+        cur.append(ln[:size])
+        n += len(cur[-1]) + 1
+    if cur and len(out) < most:
+        out.append("\n".join(cur))
+    return out
+
+
 def observation_texts(obs: Any) -> list[str]:
     """Everything on screen Skyfall can read as text, for the injection check: window titles, control
-    names, and OCR text if the observation already carries it (this never runs OCR itself)."""
+    names, the page text UI Automation reads (``obs.page_text``), and OCR text if the observation already carries it (this never runs OCR itself)."""
     texts: list[str] = [getattr(obs, "window_title", "") or ""]
     for w in getattr(obs, "windows", None) or []:
         texts.append(str(w.get("title", "")))
@@ -342,6 +365,7 @@ def observation_texts(obs: Any) -> list[str]:
         name = getattr(el, "name", "")
         if name and len(name) >= 12:
             texts.append(name)
+    texts.extend(_chunks(getattr(obs, "page_text", "") or ""))
     for attr in ("ocr_text", "ocr", "ocr_rows"):
         extra = getattr(obs, attr, None)
         if isinstance(extra, str):

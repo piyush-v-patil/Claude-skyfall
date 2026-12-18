@@ -545,6 +545,9 @@ BROWSERS = {"chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "
 ADDRESS_BAR_NAMES = ("Address and search bar", "Search with Google or enter address", "Search or enter address",
                      "Address field", "Search or enter web address")
 UIA_ValueValuePropertyId = 30045
+UIA_TextPatternId = 10014
+UIA_DocumentControlTypeId = 50030
+UIA_TextControlTypeId = 50020
 TreeScope_Descendants = 4
 _SECRET_PARAMS = re.compile(r"(?i)^(?:.*token.*|.*secret.*|.*password.*|.*passwd.*|key|api_?key|auth.*|session.*|sig|"
                             r"signature|code|state|access_?token|id_?token|otp|pin)$")
@@ -565,6 +568,13 @@ def clean_url(url: str, limit: int = 200) -> str:
     return url[:limit]
 
 
+def _is_password(el) -> bool:  # noqa: ANN001 - IUIAutomationElement
+    try:
+        return bool(el.CurrentIsPassword)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 class UiaWalker:
     """All COM work happens on one dedicated MTA thread (COM objects are thread-bound)."""
 
@@ -582,6 +592,7 @@ class UiaWalker:
         self._pins: collections.OrderedDict[str, Any] = collections.OrderedDict()
         self._rect_future: Future | None = None
         self._pin_seq = 0
+        self._doc_cache: tuple[tuple[Any, ...], str] | None = None   # (hwnd, title, signature) -> page text
         self._exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="uia",
                                         initializer=self._init_com)
 
@@ -630,6 +641,31 @@ class UiaWalker:
         if self._busy.is_set():
             return None
         return self._exec.submit(self._browser_url, hwnd)
+
+    DOC_TEXT_LIMIT = 8000
+
+    def document_text_async(self, hwnd: int, signature: Any = None, limit: int = DOC_TEXT_LIMIT,
+                            budget_s: float = 0.25) -> Future | None:
+        """The page / document text visible in window ``hwnd`` (see ``_document_text``). The answer is
+        remembered for the same window, title and ``signature`` (a cheap hash of the frame), so a screen that
+        has not changed is not read twice. None when the UIA thread is busy with a hung app."""
+        if self._busy.is_set():
+            return None
+        try:
+            return self._exec.submit(self._document_text, hwnd, signature, limit, budget_s)
+        except RuntimeError:
+            return None
+
+    def document_text(self, hwnd: int, limit: int = DOC_TEXT_LIMIT, budget_s: float = 0.25,
+                      signature: Any = None) -> str:
+        """Blocking form of ``document_text_async``: '' if nothing could be read in time. Never raises."""
+        fut = self.document_text_async(hwnd, signature, limit, budget_s)
+        if fut is None:
+            return ""
+        try:
+            return fut.result(timeout=budget_s + 0.1) or ""
+        except Exception:  # noqa: BLE001 - slow or hung app: no text this time
+            return ""
 
     def element_at(self, x: int, y: int, timeout_s: float = 0.15) -> HitInfo | None:
         try:
@@ -848,6 +884,73 @@ class UiaWalker:
         except Exception:  # noqa: BLE001
             return None
 
+    def _document_text(self, hwnd: int, signature: Any, limit: int, budget_s: float) -> str:
+        """Runs on the UIA thread. Visible text of the page: the Document's Text pattern (Chrome and Edge
+        138+, Firefox, Word...) or, failing that, the names of visible Text controls. Time-boxed, size-capped,
+        never raises, and never reads a password field."""
+        if self._uia is None:
+            return ""
+        try:
+            title = osc.window_title(hwnd)
+        except Exception:  # noqa: BLE001
+            title = ""
+        key = (hwnd, title, signature)
+        cached = self._doc_cache
+        if signature is not None and cached is not None and cached[0] == key:
+            return cached[1]
+        deadline = time.monotonic() + budget_s
+        text = ""
+        try:
+            text = self._read_document(hwnd, limit, deadline)
+        except Exception:  # noqa: BLE001 - UIA is best effort
+            text = ""
+        text = text[:limit]
+        if signature is not None:
+            self._doc_cache = (key, text)
+        return text
+
+    def _read_document(self, hwnd: int, limit: int, deadline: float) -> str:
+        uia = self._uia
+        root = uia.ElementFromHandle(hwnd)
+        doc_cond = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, UIA_DocumentControlTypeId)
+        doc = root.FindFirst(TreeScope_Descendants, doc_cond)
+        if doc and not _is_password(doc) and time.monotonic() < deadline:
+            try:
+                pattern = doc.GetCurrentPattern(UIA_TextPatternId).QueryInterface(self._mod.IUIAutomationTextPattern)
+                parts: list[str] = []
+                try:
+                    ranges = pattern.GetVisibleRanges()
+                    for i in range(min(int(ranges.Length), 40)):
+                        parts.append(str(ranges.GetElement(i).GetText(limit)))
+                        if time.monotonic() > deadline:
+                            break
+                except Exception:  # noqa: BLE001 - no visible ranges: take the document start
+                    parts = [str(pattern.DocumentRange.GetText(limit))]
+                text = "\n".join(p for p in parts if p).strip()
+                if text:
+                    return text
+            except Exception:  # noqa: BLE001 - no Text pattern on this document
+                pass
+        # Fallback: the names of Text controls that are on screen (not password fields).
+        if time.monotonic() >= deadline:
+            return ""
+        cond = uia.CreateAndCondition(uia.CreatePropertyCondition(UIA_ControlTypePropertyId, UIA_TextControlTypeId),
+                                      uia.CreatePropertyCondition(UIA_IsOffscreenPropertyId, False))
+        found = (doc or root).FindAll(TreeScope_Descendants, cond)
+        out: list[str] = []
+        size = 0
+        for i in range(min(int(found.Length), 400)):
+            if time.monotonic() > deadline or size >= limit:
+                break
+            el = found.GetElement(i)
+            if _is_password(el):
+                continue
+            name = str(el.CurrentName or "").strip()
+            if name:
+                out.append(name)
+                size += len(name) + 1
+        return "\n".join(out)
+
     def _browser_url(self, hwnd: int) -> str | None:
         if self._uia is None:
             return None
@@ -973,6 +1076,7 @@ class Observation:
     redact_rects: list[tuple[int, int, int, int]] = field(default_factory=list)   # secret areas, native px
     withheld: str = ""              # non-empty: the screenshot was not sent (why)
     ocr_note: str = ""              # which OCR engine added "t#" rows, and how long it took
+    page_text: str = field(default="", repr=False)   # visible page text from UIA: for Skyfall's own checks only, never sent
 
     def window_hwnd(self, window_id: str) -> int | None:
         return next((w["hwnd"] for w in self.windows if w["id"] == window_id), None)
@@ -1301,6 +1405,17 @@ class Perception:
         rgb = frame.rgb if frame is not None and frame.monitor.rect == obs.monitor.rect else obs.frame
         return zoom_mod.render_zoom(rgb, (mon.left, mon.top), shown, obs.redact_rects)
 
+    def _start_page_text(self, hwnd: int, rgb: np.ndarray) -> Future | None:
+        """Begin reading the window's page text (for the injection guard). Never raises."""
+        try:
+            start = getattr(self.uia, "document_text_async", None)
+            if start is None:
+                return None
+            sig = hash(np.ascontiguousarray(rgb[::48, ::48]).tobytes())      # cheap fingerprint of this frame
+            return start(hwnd, sig)
+        except Exception:  # noqa: BLE001
+            return None
+
     def observe(self, *, hwnd: int | None = None, settle_from_ms: float | None = None,
                 baseline: Observation | None = None,
                 should_abort: Callable[[], bool] = osc.ABORT_EVENT.is_set,
@@ -1359,6 +1474,9 @@ class Perception:
                     mae = self.ops.diff(baseline.frame, frame.rgb)
                     changed = mae > self.cfg.CHANGE_THRESHOLD
 
+            doc_future = None
+            if flag(self.cfg, "INJECTION_GUARD") and flag(self.cfg, "PAGE_TEXT_SCAN"):
+                doc_future = self._start_page_text(hwnd, frame.rgb)
             ocr_early = self._start_ocr(frame.rgb, monitor, hwnd) if flag(self.cfg, "OCR_FALLBACK") == "auto" else None
             elements: list[UIElement] = []
             uia_ms, uia_note = 0.0, "skipped (previous walk still running)"
@@ -1375,6 +1493,12 @@ class Perception:
             ocr_note = ""
             if flag(self.cfg, "OCR_FALLBACK") == "auto" and not withheld:
                 ocr_note = self._add_ocr_rows(elements, frame.rgb, monitor, exe, secret_rects, hwnd, ocr_early)
+            page_text = ""
+            if doc_future is not None and not withheld:
+                try:
+                    page_text = doc_future.result(timeout=0.3) or ""
+                except Exception:  # noqa: BLE001 - slow page: the next look will have it
+                    page_text = ""
             browser_url = None
             if url_future is not None:
                 try:
@@ -1389,6 +1513,6 @@ class Perception:
                 settled=settled, encode_ms=sw_enc.ms, uia_ms=uia_ms, uia_note=uia_note,
                 changed=changed, change_mae=mae, capture_backend=frame.backend,
                 browser_url=browser_url, windows=windows, redact_rects=secret_rects, withheld=withheld,
-                ocr_note=ocr_note)
+                ocr_note=ocr_note, page_text=page_text)
         finally:
             self.grabber.release_active()

@@ -321,7 +321,6 @@ def test_a_page_that_tries_to_instruct_claude_cannot_send_without_the_countdown(
     assert d.sent == []                                       # the user cancelled the countdown
 
 
-@pytest.mark.xfail(strict=False, reason="injection guard: the 'safe' change")
 def test_a_send_that_follows_page_instructions_asks_the_user_even_if_the_countdown_is_ignored() -> None:
     d = world("browser")
     script = [lambda ctx: [text("The page asks me to email it."), batch(click(ctx.element("Send email")))],
