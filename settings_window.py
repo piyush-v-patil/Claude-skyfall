@@ -820,6 +820,8 @@ class SettingsWindow(QWidget):
                 except Exception:  # noqa: BLE001 - an app-side hook must not break the settings window
                     pass
             self._save(opt.field, value, opt.restart)
+            for refresh in list(self.__dict__.get("_integr_refresh", ())):   # status lines under the rows
+                refresh()
 
         for title, options in adv.SECTIONS:
             rows: list[QWidget] = []
@@ -842,6 +844,9 @@ class SettingsWindow(QWidget):
                     control = ToggleSwitch(bool(value))
                     control.toggled.connect(lambda on, o=opt: changed(o, bool(on)))
                 rows.append(self._row(opt.label, desc, control))
+                extra = adv.extra_row(opt, self)
+                if extra is not None:
+                    rows.append(extra)
             page.addWidget(self._section(title, rows))
         self._add_lessons_section(page)
         page.addStretch(1)

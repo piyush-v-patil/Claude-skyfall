@@ -23,6 +23,7 @@ class Option:
     choices: tuple[tuple[Any, str], ...] = ()    # (stored value, label) for a choice
     restart: bool = False                        # applies after a restart
     experimental: bool = False                   # shown with "Experimental" in its description
+    extra: str = ""                              # "module:function": a widget row shown right under this one
 
 
 # (section title, options). Keep the descriptions plain: what it does, and what it costs.
@@ -95,15 +96,35 @@ SECTIONS: tuple[tuple[str, tuple[Option, ...]], ...] = (
         Option("TIMING_LOG", "Keep a timing log",
                "A local file of how long each kind of action takes, for tuning speed."),
         Option("CONTROL_SERVER", "Let other tools control Skyfall",
-               "Lets Claude Code and similar tools drive Skyfall over a local connection with a secret token. "
-               "Everything still goes through Skyfall's confirmations, and starts as a dry run.",
-               restart=True, experimental=True),
+               "Lets Claude Code and similar tools connect over this PC only, with a secret token. They can "
+               "see your screen. Risky actions still ask you first, on your screen, and a tool cannot answer "
+               "for you. Starts as a dry run (see below).",
+               restart=True, experimental=True, extra="integr_settings:control_server_row"),
+        Option("CONTROL_SERVER_DRY_RUN", "Control server: dry run only",
+               "On: connected tools are only told what Skyfall would do. Off: they can really operate your PC, "
+               "so turn it off only for tools you trust."),
         Option("LOCAL_MODEL", "Local model for simple commands",
                "Use a small model on your PC (through Ollama) for simple commands the instant commands "
-               "don't cover. Anything unsure goes to Claude. Needs Ollama running.",
-               "choice", (("off", "Off"), ("ollama", "Ollama")), restart=True, experimental=True),
+               "don't cover, such as \u201cturn it down a bit\u201d. Anything it is unsure about goes to "
+               "Claude. A model that is slow to answer adds up to 1.5 s before Claude starts, so it switches "
+               "itself off for a while if that keeps happening. Needs Ollama running.",
+               "choice", (("off", "Off"), ("ollama", "Ollama")), experimental=True,
+               extra="integr_settings:local_model_row"),
     )),
 )
+
+
+def extra_row(option: Option, window: Any) -> Any:
+    """The widget row an option adds under itself (a status line, buttons...), or None."""
+    if not option.extra:
+        return None
+    try:
+        import importlib  # noqa: PLC0415
+
+        module, _, name = option.extra.partition(":")
+        return getattr(importlib.import_module(module), name)(window)
+    except Exception:  # noqa: BLE001 - a broken extra row must not take the page down
+        return None
 
 
 def all_options() -> list[Option]:
