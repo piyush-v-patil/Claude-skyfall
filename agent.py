@@ -37,7 +37,7 @@ import httpx2
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 import os_control as osc
-from config import SkyfallConfig
+from config import SkyfallConfig, flag
 from marks_api import Anchor, MarkInfo
 from perception import Observation, Perception
 from telemetry import SessionLogger, Stopwatch, TurnMetrics, now_ms, print_event, print_task_summary, print_turn
@@ -1830,8 +1830,16 @@ class SkyfallAgent:
             turn = prev.turn_counter
             follow = label.replace("User command", "User follow-up")
             if prev.ended_status == "interrupted":
-                follow = follow.replace("User follow-up", "User follow-up (said while you were still working on "
-                                                          "the last command: it adjusts or replaces it)")
+                prior = prev.command.split(" \u2192 ")[-1].strip()
+                if prior and flag(self.cfg, "SPEECH_CANCEL_WORDS"):
+                    # Say what was being done, so the correction is applied to it ("make it the red one").
+                    follow = follow.replace(
+                        "User follow-up", f"User follow-up (said while you were still working on \u201c{prior[:200]}"
+                                          "\u201d: it corrects or adds to that request, so apply it to what you "
+                                          "were doing instead of starting over)")
+                else:
+                    follow = follow.replace("User follow-up", "User follow-up (said while you were still working "
+                                                              "on the last command: it adjusts or replaces it)")
             blocks: list[Any] = [{"type": "text", "text": f"{follow}: {command}"},
                                  *observation_blocks(obs, turn, marks or None, memo=prev.memo)]
             close_open_tool_calls(prev.messages)
