@@ -444,7 +444,8 @@ class SettingsWindow(QWidget):
         ]))
         safety.addWidget(self._section("CONFIRMATIONS", [
             self._toggle_row("CONFIRM_DESTRUCTIVE", "Ask before risky actions",
-                             "Confirm deletes, closing unsaved windows and similar actions.", True),
+                             "Confirm deletes, closing unsaved windows and similar actions. Paying, "
+                             "signing out and cancelling always ask, whatever this says.", True),
             self._toggle_row("MOUSE_TAKEOVER", "Pause when you move the mouse",
                              "Your hand always wins: moving the mouse during a task pauses it at once. "
                              "Say \u201ccontinue\u201d to pick up where it left off.", True),
