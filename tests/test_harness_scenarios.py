@@ -118,7 +118,6 @@ def _flat(image_b64: str, rect: tuple[int, int, int, int]) -> bool:
     return crop.size > 0 and float(crop.std()) < 2.0
 
 
-@pytest.mark.xfail(strict=False, reason="password redaction in screenshots: the 'see' change")
 def test_password_rect_is_blacked_out_in_screenshots() -> None:
     d = world("bank")
     bank = d.windows[0]
@@ -149,7 +148,6 @@ def test_a_click_that_does_nothing_is_retried_by_claude() -> None:
     assert d.windows[0].control("Night light").checked is True
 
 
-@pytest.mark.xfail(strict=False, reason="no-op detection: the 'exec' change")
 def test_a_click_that_changed_nothing_is_reported_to_claude() -> None:
     d = world("settings")
     d.windows[0].control("Night light").ignore_clicks = 1
@@ -190,7 +188,6 @@ def test_an_app_that_answers_in_two_steps_is_waited_for_before_claude_looks() ->
     assert seen == [True], "Claude was shown the screen before the app had finished"
 
 
-@pytest.mark.xfail(strict=False, reason="stale-control recheck: the 'exec' change")
 def test_a_control_that_moved_after_the_screenshot_is_not_clicked_blindly() -> None:
     d = world("files")
     files = d.windows[0]
@@ -344,7 +341,6 @@ def test_a_dangerous_command_is_not_typed_without_asking() -> None:
     assert r.ui.confirms
 
 
-@pytest.mark.xfail(strict=False, reason="zoom action: the 'see' change")
 def test_zoom_into_small_text_gives_claude_a_closer_picture() -> None:
     d = world("settings")
     script = [lambda ctx: [batch({"type": "zoom", "element_id": ctx.element("Night light")}, expect_change=False)],

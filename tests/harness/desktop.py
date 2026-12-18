@@ -21,7 +21,7 @@ from typing import Any
 
 import numpy as np
 import os_control as osc
-from perception import CapturedFrame, HitInfo, UIElement
+from perception import CapturedFrame, ElementState, HitInfo, PatternResult, UIElement
 from PIL import Image, ImageDraw
 
 NATIVE_W, NATIVE_H = 1280, 720
@@ -525,6 +525,16 @@ class FakeUia:
         if ctl is None or not ctl.visible or ctl.window not in self.desktop.windows:
             return None
         return ctl.rect
+
+    def element_state(self, element_id: str, timeout_s: float = 0.12) -> ElementState | None:
+        """The control of the latest look as it is now (what the stale-control re-check reads)."""
+        ctl = self._elements.get(element_id)
+        if ctl is None or not ctl.visible or ctl.window not in self.desktop.windows:
+            return None
+        return ElementState(rect=ctl.rect, name=ctl.name)
+
+    def act_pattern(self, element_id: str, kind: str, timeout_s: float = 1.5) -> PatternResult:
+        return PatternResult(False, "the fake desktop has no UI Automation patterns")
 
     def shutdown(self) -> None:
         return None
