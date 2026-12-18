@@ -242,15 +242,25 @@ class ScriptedModel:
             content = b.get("content")
             if isinstance(content, list):      # the new screenshot and UI table ride inside a tool result
                 texts.extend(c.get("text", "") for c in content if c.get("type") == "text")
-            payload = "".join(c.get("text", "") for c in content) if isinstance(content, list) else str(content)
+            parts = ([c.get("text", "") for c in content if c.get("type") == "text"] if isinstance(content, list)
+                     else [str(content)])
             if b.get("is_error"):
-                error += payload + " "
-            try:
-                data = json.loads(payload)
-                results.extend(data.get("results", []))
-            except ValueError:
-                pass
-        for t in texts:
+                error += " ".join(parts) + " "
+            for part in parts:
+                try:
+                    data = json.loads(part)
+                except ValueError:
+                    continue
+                if isinstance(data, dict):
+                    results.extend(data.get("results", []))
+        every = texts
+        if not self._elements:                # a follow-up command: the table came with an earlier message
+            every = [c.get("text", "") for m in body["messages"] if isinstance(m.get("content"), list)
+                     for b in m["content"] if isinstance(b, dict)
+                     for c in ([b] if b.get("type") == "text" else
+                               (b.get("content") if isinstance(b.get("content"), list) else []))
+                     if isinstance(c, dict)] + texts
+        for t in every:
             m = _CTX_RE.search(t)
             if m:
                 try:

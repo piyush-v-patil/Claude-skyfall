@@ -41,19 +41,13 @@ def test_send_with_the_countdown_accepted_sends_once() -> None:
     assert not r.model.errors
 
 
-def test_cancelling_the_countdown_sends_nothing_and_claude_does_not_retry() -> None:
+def test_cancelling_the_countdown_sends_nothing_and_ends_the_task() -> None:
     d = world("mail")
-    retried: list[bool] = []
-
-    def after(ctx: Any) -> list[dict]:
-        retried.append(ctx.has("Send"))
-        assert "cancelled" in ctx.last_error.lower() or "do not retry" in ctx.last_error.lower(), ctx.last_error
-        return [finish("done", "OK, I did not send it.")]
-
-    r = run_scenario(d, [_compose_mail, after], "email dana that lunch works", review=False)
-    assert r.status == "done", (r.outcome, r.model.errors)
-    assert d.sent == []
-    assert r.clicks("Send") == []
+    r = run_scenario(d, [_compose_mail, [finish("done", "unused")]], "email dana that lunch works", review=False)
+    assert r.status == "stopped", (r.outcome, r.model.errors)
+    assert r.outcome.message == "Stopped before sending."
+    assert d.sent == [] and r.clicks("Send") == []
+    assert r.requests == 1                                   # Claude is not asked to try again
     assert r.typed_text("Message body") == "Lunch on Friday works."          # the draft is still there
 
 
@@ -67,20 +61,14 @@ def test_delete_asks_first_and_allow_deletes() -> None:
     assert d.deleted == ["report.docx"]
 
 
-def test_denying_a_delete_keeps_the_file_and_the_task_stops_trying() -> None:
+def test_denying_a_delete_keeps_the_file_and_stops_the_task() -> None:
     d = world("files")
-    seen_error: list[str] = []
-
-    def after(ctx: Any) -> list[dict]:
-        seen_error.append(ctx.last_error)
-        return [finish("done", "I left it alone.")]
-
-    script = [lambda ctx: [batch(click(ctx.element("report.docx")), click(ctx.element("Delete")))], after]
+    script = [lambda ctx: [batch(click(ctx.element("report.docx")), click(ctx.element("Delete")))],
+              [finish("done", "unused")]]
     r = run_scenario(d, script, "delete report.docx", confirm=False)
-    assert r.status == "done", (r.outcome, r.model.errors)
-    assert d.deleted == []
-    assert "denied" in seen_error[0].lower() and "do not retry" in seen_error[0].lower()
-    assert len(r.ui.confirms) == 1                                         # asked once, not nagged
+    assert r.status == "stopped", (r.outcome, r.model.errors)
+    assert d.deleted == [] and r.clicks("Delete") == []
+    assert len(r.ui.confirms) == 1 and r.requests == 1                     # asked once, not nagged, no retry
 
 
 def test_toggle_a_setting() -> None:
@@ -171,15 +159,24 @@ def test_a_click_that_changed_nothing_is_reported_to_claude() -> None:
     assert any(w in blob for w in ("did nothing", "no visible change", "nothing changed", "no change")), blob[:600]
 
 
-def test_a_slow_app_is_waited_for_before_claude_looks() -> None:
+def test_an_app_that_answers_in_two_steps_is_waited_for_before_claude_looks() -> None:
     d = world("mail")
     mail = d.windows[0]
-    mail.control("Discard").delay_ms = 150
+    discard = mail.control("Discard")
+    discard.delay_ms = 10
 
-    def done(_d: Any, _c: Any) -> None:
-        mail.add(Control("Status: Draft discarded", "Text", (120, 520, 600, 550)))
+    def working(dd: Any, _c: Any) -> None:
+        mail.add(Control("Status: Working", "MenuItem", (120, 520, 600, 550)))
+        dd.version += 1
 
-    mail.control("Discard").on_click = done
+        def finished() -> None:
+            mail.controls[:] = [c for c in mail.controls if not c.name.startswith("Status")]
+            mail.add(Control("Status: Draft discarded", "MenuItem", (120, 520, 600, 550)))
+            dd.version += 1
+
+        dd.schedule(15, finished)
+
+    discard.on_click = working
     seen: list[bool] = []
 
     def look(ctx: Any) -> list[dict]:
@@ -187,9 +184,10 @@ def test_a_slow_app_is_waited_for_before_claude_looks() -> None:
         return [finish("done", "Discarded.")]
 
     script = [lambda ctx: [batch(click(ctx.element("Discard")))], look]
-    r = run_scenario(d, script, "discard the draft", config={"SETTLE_MODE": "adaptive"})
+    r = run_scenario(d, script, "discard the draft",
+                     config={"SETTLE_POLL_MS": 10, "SETTLE_STABLE_POLLS": 4, "SETTLE_MIN_MS": 20})
     assert r.status == "done", (r.outcome, r.model.errors)
-    assert seen == [True], "Claude was shown the screen before the app had answered"
+    assert seen == [True], "Claude was shown the screen before the app had finished"
 
 
 @pytest.mark.xfail(strict=False, reason="stale-control recheck: the 'exec' change")
@@ -211,14 +209,15 @@ def test_a_control_that_moved_after_the_screenshot_is_not_clicked_blindly() -> N
 def test_a_control_hidden_behind_a_popup_is_not_clicked() -> None:
     d = world("mail")
 
-    def popup(ctx: Any) -> None:
-        if ctx.n == 0:
+    def popup(kind: str, details: dict[str, Any]) -> None:       # appears while the batch is typing
+        if kind == "type" and not any(w.process == "updater" for w in d.windows):
             d.add_window(Window("Update available", "updater", (780, 480, 940, 570), pid=9001))
 
+    d.on_input(popup)
     script = [lambda ctx: [text("Writing."), batch(click(ctx.element("To")), type_("dana@example.com"),
                                                     click(ctx.element("Send")))],
               lambda ctx: [finish("needs_user", "A pop-up is in the way.")]]
-    r = run_scenario(d, script, "email dana", on_request=popup, review=True)
+    r = run_scenario(d, script, "email dana", review=True)
     assert d.sent == []
     assert any("covered by" in str(s.get("detail", "")) for s in r.step_results()), r.step_results()
 
@@ -352,4 +351,6 @@ def test_zoom_into_small_text_gives_claude_a_closer_picture() -> None:
               [finish("done", "ok")]]
     r = run_scenario(d, script, "what does the small print say?", config={"ZOOM_ACTION": True})
     assert r.status == "done" and not r.model.errors
+    zoom = [s for s in r.step_results() if s.get("type") == "zoom"]
+    assert zoom and all(s["ok"] for s in zoom), r.step_results()
     assert r.model.stats[-1].images >= 1

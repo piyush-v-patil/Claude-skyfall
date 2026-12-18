@@ -473,16 +473,24 @@ class FakeUia:
 
     def __init__(self, desktop: FakeDesktop) -> None:
         self.desktop = desktop
+        self.latency_s = 0.03                  # how long a walk takes (the real one is slower)
         self._pins: dict[str, Control] = {}
         self._elements: dict[str, Control] = {}
         self.unknown_calls: list[str] = []
         self.rect_queries = 0
 
     def walk_async(self, hwnd: int, monitor: osc.Monitor) -> Future:
+        """Like the real walk: it takes a little while, and sees the screen as it is when it finishes."""
         fut: Future = Future()
-        els = self.desktop.elements()
-        self._elements = {el.id: self.desktop.element_for(el.id) for el in els if self.desktop.element_for(el.id)}  # type: ignore[misc]
-        fut.set_result((els, 2.0, "fake uia"))
+
+        def walk() -> None:
+            time.sleep(self.latency_s)
+            self.desktop.tick()
+            els = self.desktop.elements()
+            self._elements = {el.id: ctl for el in els if (ctl := self.desktop.element_for(el.id))}
+            fut.set_result((els, self.latency_s * 1000, "fake uia"))
+
+        threading.Thread(target=walk, daemon=True).start()
         return fut
 
     def browser_url_async(self, hwnd: int) -> Future | None:
