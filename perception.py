@@ -512,6 +512,14 @@ class HitInfo:
     rect: tuple[int, int, int, int] | None = None   # left, top, right, bottom (physical px), for marks
 
 
+_OCR_ID = re.compile(r"t\d+")
+
+
+def is_ocr_row_id(element_id: str) -> bool:
+    """"t1", "t12": a text row read by OCR (see Perception._add_ocr_rows), not a UI Automation control."""
+    return bool(_OCR_ID.fullmatch(element_id or ""))
+
+
 @dataclass(frozen=True)
 class ElementState:
     """What a control looks like right now (UI Automation), to compare with what Claude was shown."""
@@ -722,7 +730,7 @@ class UiaWalker:
         Used just before acting, to notice that the screen moved on since Claude's screenshot."""
         el = self._walk_map.get(element_id)
         if el is None:
-            return None
+            return RECT_UNKNOWN if is_ocr_row_id(element_id) else None     # OCR rows are not UIA controls
         if self._busy.is_set():
             return RECT_UNKNOWN
         pending = self._rect_future

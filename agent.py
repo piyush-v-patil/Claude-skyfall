@@ -40,13 +40,14 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 import lessons
 import os_control as osc
+import redact
 import safety
 import settle as settle_mod
 import timing
 import zoom as zoom_mod
 from config import SkyfallConfig, flag
 from marks_api import RECT_UNKNOWN, Anchor, MarkInfo
-from perception import BROWSERS, CLICK_PATTERNS, Observation, Perception
+from perception import BROWSERS, CLICK_PATTERNS, Observation, Perception, is_ocr_row_id
 from telemetry import SessionLogger, Stopwatch, TurnMetrics, now_ms, print_event, print_task_summary, print_turn
 
 log = logging.getLogger("skyfall.agent")
@@ -65,7 +66,8 @@ POINTER_ACTIONS = {"click", "double_click", "right_click", "middle_click", "move
 CLICK_ACTIONS = {"click", "double_click", "right_click", "middle_click"}
 # Steps that only show or clear on-screen marks: no input is sent, so nothing to make click-through.
 MARK_ONLY_ACTIONS = {"point", "clear_marks", "zoom"}      # zoom only looks: no input is sent either
-ZOOM_KEEP = 1                # zoom pictures kept in the conversation (older ones become a text placeholder)
+ZOOM_KEEP = 1                # zoom pictures kept in the conversation (older ones become a text placeholder);
+                             # all the pictures of the newest message are kept even when there are more
 # A model note may ride on these (they have a clear target on screen).
 NOTE_ACTIONS = CLICK_ACTIONS | {"move", "drag"}
 POINT_TEXT_MAX = 60
@@ -580,9 +582,14 @@ def _with_injection(verdict: SafetyVerdict | None, hit: str) -> SafetyVerdict:
 
 
 def assess_risk(step: ActionStep, target_name: str, target_type: str, window_title: str,
-                focused_type: str | None, held: set[str] | None = None) -> SafetyVerdict | None:
-    """Pure function (unit-tested): does this step need the user's OK?"""
-    if step.type in ("hotkey", "key_down"):
+                focused_type: str | None, held: set[str] | None = None,
+                floor_only: bool = False) -> SafetyVerdict | None:
+    """Pure function (unit-tested): does this step need the user's OK?
+
+    ``floor_only``: "Ask before risky actions" is off, so only the always-on floor rule applies (a control
+    named like a payment, a sign-out / cancellation or a delete in another language); the softer prompts
+    (delete / reset words, Alt+F4, Shift+Delete, closing an unsaved window) are skipped."""
+    if step.type in ("hotkey", "key_down") and not floor_only:
         keys = {osc.normalize_key_name(k) for k in step.keys or []}
         keys.update(held or ())
         if keys.intersection({"lshift", "rshift"}):
@@ -601,7 +608,7 @@ def assess_risk(step: ActionStep, target_name: str, target_type: str, window_tit
     if step.type in ("click", "double_click", "right_click", "middle_click"):
         name = (target_name or "").strip()
         actionable = (target_type or "") not in safety.NOT_ACTIONABLE     # a box named "Delete" is not a button
-        if name and actionable and _DESTRUCTIVE_NAME.search(name):
+        if name and actionable and not floor_only and _DESTRUCTIVE_NAME.search(name):
             return SafetyVerdict("Allow this action?", f"Click “{name[:60]}” ({target_type or 'control'}).")
         # Floor rule (always on): the control's own name decides, whatever the model said about it.
         kind = safety.classify_click(name, target_type)
@@ -611,7 +618,7 @@ def assess_risk(step: ActionStep, target_name: str, target_type: str, window_tit
             return SafetyVerdict("Sign out or cancel?", f"Click “{name[:60]}”: this signs you out or cancels something.")
         if kind == "destructive":
             return SafetyVerdict("Allow this action?", f"Click “{name[:60]}” ({target_type or 'control'}).")
-        if name.lower() == "close" and _UNSAVED_TITLE.search(window_title or ""):
+        if not floor_only and name.lower() == "close" and _UNSAVED_TITLE.search(window_title or ""):
             return SafetyVerdict("Close with unsaved changes?", f"“{window_title[:60]}” looks unsaved.")
     return None
 
@@ -756,6 +763,7 @@ class ActionExecutor:
         self._runs: list[BatchRun] = []         # the batches of the current turn
         self.last_profile: settle_mod.SettleProfile | None = None   # how to settle after the turn's last step
         self._last_zoom: Any = None             # the newest zoom picture (clicks with source "zoom" map through it)
+        self._live_name = ""                    # the control's name as _recheck_target last read it (raw)
         # Typed-text and injection guards (safety.py) and the per-app lessons learner (lessons.py).
         self.guard = safety.TaskGuard(lambda: bool(flag(cfg, "TYPED_TEXT_GUARD")),
                                       lambda: bool(flag(cfg, "INJECTION_GUARD")))
@@ -775,6 +783,12 @@ class ActionExecutor:
         guard = getattr(self, "guard", None)
         if guard is not None:
             guard.new_task()
+
+    def drop_runs(self) -> None:
+        """Forget the batches run so far (each keeps the full-resolution frames of its look): for a caller
+        that never calls judge_turn, such as the control server's one-off batches."""
+        self._runs.clear()
+        self.last_profile = None
 
     def drop_pin_echo(self, message: str) -> str:
         """The reply, minus a sentence that only repeats a mark (pinned this task or still on screen)."""
@@ -943,9 +957,10 @@ class ActionExecutor:
         Claude chose it from a screenshot a moment ago (longer with streamed actions: the page may have
         moved on). Gone or renamed: nothing is clicked and Claude is told to look again. Moved but the
         same control: click where it is now. Unknown (a slow app): carry on, the covered check still runs."""
+        self._live_name = ""
         state_fn = getattr(self.perception, "element_state", None)
-        if state_fn is None:
-            return nx, ny, False
+        if state_fn is None or is_ocr_row_id(eid):
+            return nx, ny, False             # an OCR text row (t1..) is not a UI Automation control: nothing to re-read
         try:
             state = state_fn(eid)
         except Exception:  # noqa: BLE001
@@ -956,8 +971,12 @@ class ActionExecutor:
         if state is None:
             raise ValueError(f"{label} is no longer on screen: nothing was clicked, because the screen changed "
                              "since the screenshot. Look at the screen again.")
-        if name and state.name and not _names_alike(name, state.name):
-            raise ValueError(f"{label} is now “{state.name[:30]}”: nothing was clicked, because the screen "
+        self._live_name = state.name or ""     # raw: for the safety check only, never shown to Claude
+        # The observation's names were cleaned (emails, links, long numbers) before Claude saw them: clean the
+        # live name the same way, both to compare like with like and so the raw name never reaches Claude.
+        now = redact.clean_control_name(state.name or "")
+        if name and now and not _names_alike(name, now):
+            raise ValueError(f"{label} is now “{now[:30]}”: nothing was clicked, because the screen "
                              "changed since the screenshot. Look at the screen again.")
         left, top, right, bottom = state.rect
         if not (left - STALE_SLACK_PX <= nx <= right + STALE_SLACK_PX
@@ -1041,9 +1060,15 @@ class ActionExecutor:
         if watch is not None and focus is not None and getattr(focus, "rect", None):
             mon, fr = obs.monitor.rect, focus.rect
             watch.roi = (fr[0] - mon.left, fr[1] - mon.top, fr[2] - mon.left, fr[3] - mon.top)
+        tail = text[len(text.rstrip("\n\t")):]
         if skip:
             rec["skipped"] = skip
-            tail = text[len(text.rstrip("\n\t")):]
+            if "\n" in tail:
+                # The Enter is still pressed, and it runs / sends what the field already holds: the same
+                # send countdown and typed-text guard as for text typed now.
+                why, review = self._gate_typing(text, obs)
+                if why:
+                    raise GateStopError(why, review)
             if tail:
                 inp.type_text(tail)           # still submit what is already there
             return f"not typed again: {skip}" + (" (pressed Enter)" if "\n" in tail else "")
@@ -1320,7 +1345,8 @@ class ActionExecutor:
             self.input._sleep(50)  # noqa: SLF001
             focus = uia.focused() or focus
         if focus.type in NOT_TEXT_TYPES:
-            name = f" “{focus.name[:30]}”" if focus.name else ""
+            shown = redact.clean_control_name(focus.name or "")
+            name = f" “{shown[:30]}”" if shown else ""
             raise ValueError(f"keyboard focus is on a {focus.type}{name}, not a text field - nothing typed. "
                              "Click the text field first.")
         core = text.rstrip("\n\t")
@@ -1347,6 +1373,12 @@ class ActionExecutor:
         self.input._sleep(120)  # noqa: SLF001
         return detail
 
+    def _hit_at(self, nx: int, ny: int) -> Any:
+        """The control under a point, for its name (always looked up: the always-on floor rule needs it,
+        whatever "Ask before risky actions" says). None when UI Automation has no answer."""
+        uia = getattr(self.perception, "uia", None)
+        return uia.element_at(nx, ny) if uia is not None else None
+
     def _resolve(self, obs: Observation, element_id: str | None, x: float | None, y: float | None,
                  source: str | None) -> tuple[int, int, str, str, str]:
         """-> (native_x, native_y, how, target_name, target_type)."""
@@ -1365,7 +1397,7 @@ class ActionExecutor:
                 raise ValueError(f"zoom coordinate ({x:.0f},{y:.0f}) is outside the "
                                  f"{view.width}x{view.height} zoom picture")
             nx, ny = view.to_native(x, y)
-            hit = self.perception.uia.element_at(nx, ny) if self.cfg.CONFIRM_DESTRUCTIVE else None
+            hit = self._hit_at(nx, ny)
             return nx, ny, "vision", (hit.name if hit else ""), (hit.type if hit else "")
         if source == "uia":
             vs = osc.virtual_screen()
@@ -1379,7 +1411,7 @@ class ActionExecutor:
                                  f"{obs.img_w}x{obs.img_h} screenshot")
             nx, ny = obs.image_to_native(x, y)
             how = "vision"
-        hit = self.perception.uia.element_at(nx, ny) if self.cfg.CONFIRM_DESTRUCTIVE else None
+        hit = self._hit_at(nx, ny)
         return nx, ny, how, (hit.name if hit else ""), (hit.type if hit else "")
 
     def _zoom_corner(self, obs: Observation, x: float, y: float, source: str | None) -> tuple[int, int]:
@@ -1421,16 +1453,29 @@ class ActionExecutor:
         return view.describe(), view
 
     def _confirm_if_risky(self, step: ActionStep, obs: Observation, target_name: str,
-                          target_type: str, anchor: Anchor | None = None) -> bool:
-        if not self.cfg.CONFIRM_DESTRUCTIVE:
+                          target_type: str, anchor: Anchor | None = None, live_name: str = "") -> bool:
+        """Ask before a risky step. With "Ask before risky actions" off, the always-on floor rule still
+        applies to clicks (payment, sign-out / cancel, delete in other languages), judged on the name Claude
+        was shown and on the control's name right now (a button renamed "Archive" -> "Delete archive")."""
+        floor_only = not self.cfg.CONFIRM_DESTRUCTIVE
+        if floor_only and step.type not in CLICK_ACTIONS:
             return True
         focused_type = None
-        if step.type in ("hotkey", "key_down") and "delete" in {osc.normalize_key_name(k) for k in step.keys or []}:
+        if not floor_only and step.type in ("hotkey", "key_down") and "delete" in {
+                osc.normalize_key_name(k) for k in step.keys or []}:
             info = self.perception.uia.focused()
             focused_type = info.type if info else None
         held = self.input.held_modifiers() if step.type in ("hotkey", "key_down") else None
-        verdict = assess_risk(step, target_name, target_type, obs.window_title, focused_type, held)
-        injected = self._injection_if_consequential(step, target_name, target_type)
+        names = [target_name] + ([live_name] if live_name and live_name != target_name else [])
+        verdict: SafetyVerdict | None = None
+        injected = ""
+        for name in names:
+            verdict = assess_risk(step, name, target_type, obs.window_title, focused_type, held, floor_only)
+            injected = self._injection_if_consequential(step, name, target_type)
+            if verdict is not None or injected:
+                break
+        if floor_only and verdict is None:
+            return True                        # the toggle only governs the softer prompts
         if injected:
             verdict = _with_injection(verdict, injected)
         if verdict is None:
@@ -1523,9 +1568,11 @@ class ActionExecutor:
             if step.type in POINTER_ACTIONS or step.type == "drag" or (
                     step.type == "scroll" and (step.element_id or step.x is not None)):
                 nx, ny, how, tname, ttype = self._resolve(obs, step.element_id, step.x, step.y, step.source)
+                live_name = ""
                 if step.element_id and step.type != "move":
                     # Required, no switch: is it still the control Claude chose, where it saw it?
                     nx, ny, relocated = self._recheck_target(obs, step.element_id, nx, ny, tname)
+                    live_name = self._live_name
                     if relocated:
                         how += "+moved"
                 native = (nx, ny)
@@ -1533,7 +1580,7 @@ class ActionExecutor:
                 if how.startswith("uia") and step.type != "move":
                     self._check_not_covered(obs, nx, ny, step.element_id)
                 anchor = self._anchor(obs, step.element_id, native)
-                if not self._confirm_if_risky(step, obs, tname, ttype, anchor):
+                if not self._confirm_if_risky(step, obs, tname, ttype, anchor, live_name):
                     rec["denied"] = True
                     results.append(StepResult(i, step.type, False, "DENIED by user - do not retry",
                                               native, obs.native_to_image(nx, ny), rec))
@@ -1576,7 +1623,22 @@ class ActionExecutor:
             elif step.type == "move":
                 inp.move(*native)
             elif step.type == "drag":
-                ex, ey, how2, _, _ = self._resolve(obs, step.to_element_id, step.to_x, step.to_y, step.source)
+                ex, ey, how2, dname, dtype = self._resolve(obs, step.to_element_id, step.to_x, step.to_y,
+                                                           step.source)
+                dlive = ""
+                if step.to_element_id:
+                    # The drop point gets the same checks as a click target: still there, not covered, not risky.
+                    ex, ey, _moved = self._recheck_target(obs, step.to_element_id, ex, ey, dname)
+                    dlive = self._live_name
+                if how2.startswith("uia"):
+                    self._check_not_covered(obs, ex, ey, step.to_element_id)
+                drop = step.model_copy(update={"type": "click"})
+                if not self._confirm_if_risky(drop, obs, dname, dtype, None, dlive):
+                    rec["denied"] = True
+                    results.append(StepResult(i, step.type, False, "DENIED by user - do not retry",
+                                              native, obs.native_to_image(nx, ny), rec))
+                    self.ui.step(i, "denied")
+                    return results[-1], True
                 rec.update(to=how2, to_native=[ex, ey])
                 inp.drag(native[0], native[1], ex, ey)
             elif step.type == "scroll":
@@ -1866,9 +1928,10 @@ def needs_fresh_image(batch: ActionBatch | None, tool_results: list[dict[str, An
     return all(step.type == "wait" for step in batch.actions)
 
 
-def _iter_blocks(messages: list[dict[str, Any]]) -> Iterator[tuple[list[Any], int, Any]]:
-    """Yield (container_list, index, block) for user-side blocks, newest first."""
-    for msg in reversed(messages):
+def _iter_message_blocks(messages: list[dict[str, Any]]) -> Iterator[tuple[int, list[Any], int, Any]]:
+    """Yield (message_index, container_list, index, block) for user-side blocks, newest first."""
+    for mi in range(len(messages) - 1, -1, -1):
+        msg = messages[mi]
         if msg.get("role") != "user" or not isinstance(msg.get("content"), list):
             continue
         content = msg["content"]
@@ -1878,9 +1941,15 @@ def _iter_blocks(messages: list[dict[str, Any]]) -> Iterator[tuple[list[Any], in
                     block.get("content"), list):
                 inner = block["content"]
                 for j in range(len(inner) - 1, -1, -1):
-                    yield inner, j, inner[j]
+                    yield mi, inner, j, inner[j]
             else:
-                yield content, idx, block
+                yield mi, content, idx, block
+
+
+def _iter_blocks(messages: list[dict[str, Any]]) -> Iterator[tuple[list[Any], int, Any]]:
+    """Yield (container_list, index, block) for user-side blocks, newest first."""
+    for _mi, container, idx, block in _iter_message_blocks(messages):
+        yield container, idx, block
 
 
 def zoom_image_blocks(views: list[Any]) -> list[dict[str, Any]]:
@@ -1903,7 +1972,8 @@ def count_screenshots(messages: list[dict[str, Any]]) -> int:
 
 def prune_history(messages: list[dict[str, Any]], max_images: int, slack: int = 0) -> int:
     """Replace all but the newest ``max_images`` screenshots (and their UI tables)
-    with one-line placeholders. Zoom pictures have their own, smaller allowance (ZOOM_KEEP).
+    with one-line placeholders. Zoom pictures have their own, smaller allowance (ZOOM_KEEP; every picture of
+    the newest message is kept, so a turn's several zoom pictures all reach Claude).
     Returns the number of blocks pruned.
 
     With ``slack``: do nothing until there are more than ``max_images + slack`` screenshots, then prune
@@ -1916,12 +1986,16 @@ def prune_history(messages: list[dict[str, Any]], max_images: int, slack: int = 
     zooms_seen = 0
     contexts_seen = 0
     pruned = 0
-    for container, idx, block in _iter_blocks(messages):
+    newest_zooms = sum(1 for mi, _c, _i, b in _iter_message_blocks(messages) if mi == len(messages) - 1
+                       and isinstance(b, dict) and b.get("type") == "image" and _is_zoom_image(b))
+    for _mi, container, idx, block in _iter_message_blocks(messages):
         if not isinstance(block, dict):
             continue
         if block.get("type") == "image" and _is_zoom_image(block):
+            # The pictures that came with the newest message (up to three, one per zoom action) are all
+            # kept: Claude has not seen them yet. Older ones only fill whatever ZOOM_KEEP leaves over.
             zooms_seen += 1
-            if zooms_seen > ZOOM_KEEP:
+            if zooms_seen > max(ZOOM_KEEP, newest_zooms):
                 container[idx] = {"type": "text", "text": "[Older zoom picture pruned]"}
                 pruned += 1
         elif block.get("type") == "image":
@@ -2286,6 +2360,8 @@ class SkyfallAgent:
             live.run.step(step)
             if any(r.log_record.get("denied") for r in live.run.results):
                 self._live_halted = True          # denied: nothing else in this reply may run
+            elif any(not r.ok for r in live.run.results):
+                self._live_halted = True          # failed: Claude planned the later calls without knowing that
 
     def _close_live(self) -> None:
         for live in self._live.values():
@@ -2296,8 +2372,16 @@ class SkyfallAgent:
         self._declined.clear()
 
     def _batch_not_run(self, block: Any, stop_reason: str | None, declined_ran: list[StepResult],
-                       m: TurnMetrics) -> dict[str, Any] | None:
+                       m: TurnMetrics, earlier_failed: bool = False) -> dict[str, Any] | None:
         """The error result for an execute_actions call that must not run (or finish), else None."""
+        if earlier_failed:
+            # Claude planned this call before it knew an earlier one of the reply failed: do not act on it.
+            ran = self._retire_live(block.id)
+            m.actions.extend(r.log_record for r in ran)
+            m.action_ok = False
+            note = f"{ran_summary(ran)}. " if ran else ""
+            return tool_result(block.id, f"Not run: an earlier batch failed. {note}"
+                               "Look at the new screenshot and plan from there.", is_error=True)
         if stop_reason == "max_tokens":
             ran = self._retire_live(block.id)
             m.actions.extend(r.log_record for r in ran)
@@ -2704,6 +2788,7 @@ class SkyfallAgent:
                 t_exec_end = now_ms()
                 exec_sw = Stopwatch()
                 denied = send_cancelled = False
+                earlier_failed = False             # a batch of this reply did not fully succeed
                 for block in tool_uses:
                     if block.name == "finish":
                         try:
@@ -2716,8 +2801,9 @@ class SkyfallAgent:
                     if block.name != "execute_actions":
                         answer(tool_result(block.id, f"Unknown tool {block.name}", is_error=True))
                         continue
-                    not_run = self._batch_not_run(block, final.stop_reason, declined_ran, m)
+                    not_run = self._batch_not_run(block, final.stop_reason, declined_ran, m, earlier_failed)
                     if not_run is not None:
+                        earlier_failed = True
                         answer(not_run)
                         continue
                     live = self._live.pop(block.id, None)
@@ -2732,6 +2818,7 @@ class SkyfallAgent:
                         answer(tool_result(
                             block.id, f"Invalid action batch, {note}. {errs}", is_error=True))
                         m.action_ok = False
+                        earlier_failed = True
                         continue
                     batch_for_routing = batch
                     if live is None:
@@ -2767,6 +2854,7 @@ class SkyfallAgent:
                     t_exec_end = now_ms()
                     m.actions.extend(r.log_record for r in results)
                     m.action_ok = m.action_ok and all(r.ok for r in results)
+                    earlier_failed = earlier_failed or not all(r.ok for r in results)
                     markers.extend((r.image_xy[0], r.image_xy[1], f"{r.index}:{r.type}")
                                    for r in results if r.image_xy)
                     if any(r.log_record.get("denied") for r in results):

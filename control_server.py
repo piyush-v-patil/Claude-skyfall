@@ -575,9 +575,17 @@ class AppBridge:
             if not self._busy.acquire(blocking=False):
                 raise BusyError
         self.perception.grabber.acquire_active()
-        guard = getattr(self.agent, "guard", None)
-        if guard is not None:
-            guard.new_task()                    # approvals from an earlier task never carry over
+        # Everything one task builds up in the executor (typed-text guard and its approvals, the injection
+        # warning, stuck tracking, the last zoom picture, batch runs with their frames) starts clean: the
+        # control server never calls run_task, which is what does this for the app's own commands.
+        executor = getattr(self.agent, "executor", None)
+        new_task = getattr(executor, "new_task", None)
+        if callable(new_task):
+            new_task()
+        else:
+            guard = getattr(self.agent, "guard", None)
+            if guard is not None:
+                guard.new_task()                # approvals from an earlier task never carry over
 
     def _end(self) -> None:
         try:
@@ -663,6 +671,9 @@ class AppBridge:
             stop_watch = getattr(self.agent, "_stop_cursor_watch", None)
             if stop_watch is not None and watch is not None:
                 stop_watch(watch)
+            drop_runs = getattr(getattr(self.agent, "executor", None), "drop_runs", None)
+            if callable(drop_runs):
+                drop_runs()                     # nothing judges these batches: don't keep their frames
             self.ui.state("idle", {})
             self._end()
 
