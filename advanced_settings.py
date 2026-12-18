@@ -36,8 +36,12 @@ SECTIONS: tuple[tuple[str, tuple[Option, ...]], ...] = (
                "Tell Claude when a click or key changed nothing on screen, so it tries another way."),
         Option("UIA_PATTERNS", "Use Windows' own button actions",
                "Press, toggle and fill controls through Windows accessibility instead of moving the mouse, "
-               "when the app supports it. Faster and works behind other windows. Falls back to a click.",
+               "when the app supports it (not for text boxes on web pages). Faster and works behind other "
+               "windows. Falls back to a click.",
                experimental=True),
+        Option("PRUNE_BATCHING", "Clear old screenshots in batches",
+               "Lets up to two extra old screenshots build up before they are dropped, so most of each "
+               "request is read from cache (about a fifth cheaper per step in a long task)."),
         Option("MAX_HISTORY_IMAGES", "Older screenshots kept",
                "More lets Claude reuse more of its earlier work in long tasks, but makes each request bigger.",
                "choice", ((2, "2 (default)"), (3, "3"), (4, "4"))),

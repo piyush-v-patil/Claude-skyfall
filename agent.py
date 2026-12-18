@@ -70,6 +70,7 @@ NOT_TEXT_TYPES = {"Button", "SplitButton", "Hyperlink", "MenuItem", "MenuBar", "
 TEXT_TYPES = {"Edit", "Document", "ComboBox"}
 FOCUS_SETTLE_S = 0.4         # after a click or shortcut, how long the new field may take to get focus
 # Smart marks (see ActionExecutor._mark_target): rules that keep the screen calm.
+PRUNE_SLACK = 2             # extra old screenshots allowed before pruning (PRUNE_BATCHING)
 STALE_SLACK_PX = 4           # a control that moved but still holds the click point is fine
 BETWEEN_CAP_MS = 800         # between two steps never wait longer than this for the screen to settle
 STEP_NEEDS_SETTLE = {"click", "double_click", "right_click", "middle_click", "drag", "open_app", "open_url",
@@ -283,6 +284,7 @@ SYSTEM_PROMPT = """You are Claude-Skyfall, a fast desktop agent operating the us
    - marks_shown (if any): marks you placed with point that are still on screen: id, text, n (step number) and on (the element, as it was when you placed the mark). Marks sit on a transparent layer and never appear in your screenshots.
 3. After each batch: a result for every action, whether the screen changed, and whether it settled.
 4. When nothing on screen changed after a batch you said would not change it, the screenshot is not sent again: you get "[Screen unchanged since the turn-N screenshot ...]" and that earlier screenshot is still the current screen. Likewise "[UI context unchanged since turn N]" means the uia_elements and open_windows of turn N still apply, with the same ids. To look again anyway, send a batch with just a wait action: its result always carries a fresh screenshot.
+   screen_context may also carry "no_effect" (actions that visibly changed nothing) and "stuck" (the same action has done nothing several times): do not repeat those; use another control, a keyboard route or a different approach.
 
 ## Choosing targets (most to least precise)
 1. element_id: use whenever the control you want is in uia_elements. It is exact even for 14 px checkboxes.
@@ -2258,6 +2260,38 @@ class SkyfallAgent:
         log.error("task %s crashed", task_id, exc_info=exc)
         return "error", f"{type(exc).__name__}: {exc}"
 
+    def _observe_after(self, t_exec_end: float, obs: Observation) -> Observation:
+        """The look after a batch; with adaptive settling, waited out by what the batch did."""
+        adaptive = getattr(self.executor, "_adaptive", None)
+        profile = getattr(self.executor, "last_profile", None) if adaptive and adaptive() else None
+        if profile is None:
+            return self.perception.observe(settle_from_ms=t_exec_end, baseline=obs)
+        self.executor.last_profile = None
+        return self.perception.observe(settle_from_ms=t_exec_end, baseline=obs, settle=profile)
+
+    def _judge_turn(self, new_obs: Observation, router: ModelRouter) -> TurnJudgement:
+        """Which actions changed nothing, and is Claude going round in circles? Level 2 gets the stronger
+        model for the next turn; level 3 ends the task."""
+        judge = getattr(self.executor, "judge_turn", None)
+        verdict = judge(new_obs) if judge is not None else TurnJudgement()
+        if verdict.level >= 2:
+            router.escalate(f"“{verdict.label or 'an action'}” had no effect {verdict.count} times")
+        return verdict
+
+    @staticmethod
+    def _stuck_finish(verdict: TurnJudgement) -> FinishCall | None:
+        """The same action has done nothing four times: stop and ask (the task stays resumable)."""
+        if verdict.level < 3:
+            return None
+        what = f"“{verdict.label}”" if verdict.label else "an action"
+        return FinishCall(status="needs_user", message=(
+            f"I keep trying {what} but nothing on screen changes. Can you take a look, or tell me "
+            "another way to do it?")[:400])
+
+    def _prune(self, messages: list[dict[str, Any]]) -> None:
+        prune_history(messages, flag(self.cfg, "MAX_HISTORY_IMAGES"),
+                      PRUNE_SLACK if flag(self.cfg, "PRUNE_BATCHING") else 0)
+
     def run_task(self, command: str, initial_obs: Observation | None = None,
                  meta: dict[str, Any] | None = None) -> TaskOutcome:
         task_id = uuid.uuid4().hex[:6]
@@ -2460,20 +2494,23 @@ class SkyfallAgent:
 
                 # Observe the result: settle, re-encode, re-walk UIA (in parallel).
                 self.ui.state("observing", {})
-                new_obs = self.perception.observe(settle_from_ms=t_exec_end, baseline=obs)
+                new_obs = self._observe_after(t_exec_end, obs)
                 if batch_for_routing is not None:
                     router.record(changed=new_obs.changed, expect_change=batch_for_routing.expect_change,
                                   escalate_flag=batch_for_routing.escalate_to_sonnet)
                 m.screen_changed = new_obs.changed
                 obs_extra = {"screen_changed": new_obs.changed, "settled": new_obs.settled,
                              **self._marks_extra()}
+                verdict = self._judge_turn(new_obs, router)
+                obs_extra.update(verdict.extra)
+                finished = finished or self._stuck_finish(verdict)
                 fresh = needs_fresh_image(batch_for_routing, tool_results, new_obs.changed)
                 conv.answered.clear()                    # sent now, with the observation
                 conv.running.clear()
                 messages.append({"role": "user", "content": attach_observation(
                     tool_results, observation_blocks(new_obs, conv.turn_counter, obs_extra,
                                                      memo=conv.memo, send_image=fresh))})
-                prune_history(messages, self.cfg.MAX_HISTORY_IMAGES)
+                self._prune(messages)
                 obs = new_obs
                 self._finish_row(m, rows)
 

@@ -197,6 +197,7 @@ class SkyfallConfig:
     # failure, blacking out password fields in screenshots, and treating control names as untrusted text.
     SETTLE_MODE: str = "adaptive"         # adaptive: look again once the screen is still. fixed: old waits
     NOOP_DETECTION: bool = True           # tell Claude when an action changed nothing on screen
+    PRUNE_BATCHING: bool = True           # drop old screenshots in batches so more of the chat stays cached
     UIA_PATTERNS: bool = False            # experimental: press / toggle / set value through Windows' own
     #                                       accessibility actions instead of a mouse click, where possible
     ZOOM_ACTION: bool = True              # let Claude look at a small area at full detail
