@@ -187,6 +187,41 @@ Click **Refresh** to check again after a download. **Appearance** previews the o
 Settings are saved to `%APPDATA%\Claude-Skyfall\settings.json` as you change them, and updates keep them. Some
 settings need a restart: a **Restart now** bar appears when they do.
 
+### Advanced settings
+
+**Settings → Advanced** holds the switches for the speed, accuracy, voice, safety and extras options below. Each one
+applies at once unless it says "restart"; experimental ones are marked. A few protections have **no switch because
+they are required for safe, correct runs**: re-checking a control is still there right before Skyfall acts on it,
+a batch of steps stops at the first step that fails, password fields are never read or sent to Claude, and
+control names are cleaned before Claude sees them. Send, Delete, Pay and similar buttons always ask first.
+
+| Option | Default | What it does |
+|---|---|---|
+| Wait for the screen to settle | Adaptive | After a click or key, Skyfall waits until the screen stops changing instead of a fixed pause: faster on quick clicks' follow-ups, safer on slow page loads. |
+| Notice actions that did nothing | On | If an action changed nothing, Claude is told, and a task that repeats the same dead action four times stops with a plain message. |
+| Use Windows' own button actions | Off (experimental) | Presses buttons, sets text and selects items through Windows accessibility instead of mouse clicks where the control supports it. |
+| Clear old screenshots in batches | On | Prunes old screenshots every couple of steps instead of every step, which keeps Claude's cached prefix stable and trims tokens. |
+| Let Claude zoom in | On | A `zoom` action returns a sharper crop of one area for small text. |
+| Screenshot detail | Standard | **Efficient** sends 1280 px screenshots: fewer tokens, slightly less detail. |
+| Read text on screen | Off (experimental) | Adds on-screen text from OCR for windows that expose no accessibility info. |
+| Knowing when you've finished | Classic | **Smart** uses a small local model (8 MB, downloaded once) plus the words you said to decide you are done. Left off because it did not clearly beat the default in testing. |
+| Transcribe at a short pause | On | Starts transcribing at a 0.2 s pause and keeps the result only if you did not carry on: about 0.65 s faster to start. |
+| End at once on a complete short command | On | "Volume up", "mute", "next song" and similar run without waiting for the usual silence. "Open …" and "search …" never end early. |
+| Adapt hands-free to the room | On | Tracks background noise so hands-free works in a noisy room. |
+| Live caption engine | Parakeet (experimental) | **Moonshine** uses less CPU for the live captions but is less accurate; the wake word always uses Parakeet. |
+| Fix misheard app names | On | "open crow" becomes "open Chrome" when one installed app is clearly the match. Claude still sees what you said. |
+| Ignore Skyfall's own words | On | Drops microphone text that matches what Skyfall just said. |
+| "Stop" cancels, other speech adjusts | On | A bare "stop", "cancel" or "never mind" cancels the task and silences speech; anything else said mid-task is a correction. "Stop the music" is still a normal command. |
+| Ask before typing risky commands | On | Asks before typing commands such as `rm -rf` or `format` into a terminal. |
+| Ask when the screen gives orders | On | If text on a page or window tells Skyfall to do something, it asks you first. Also reads the page text in Chrome and Edge (separate switch). |
+| Remember lessons per app | On | Say "remember that in Excel …" to keep a note for an app; "forget the notes for Excel" removes them. Notes show in Settings with a Clear button. |
+| Keep a timing log | On | A local file (`timings.jsonl`, rotated at 5 MB) of how long each phase took. Nothing is sent anywhere. |
+| Let other tools control Skyfall | Off (experimental, restart) | A local-only control server for tools that speak MCP. It needs a private token, only accepts requests from this PC, starts in dry-run mode (it reports what it would do), and cannot approve Skyfall's own safety prompts. |
+| Local model for simple commands | Off (experimental) | Lets a small local Ollama model plan simple commands without calling Claude. |
+
+Everything marked above was tested on Linux with a fake desktop and recorded speech; the Windows-only parts
+(accessibility patterns, OCR, the microphone path, the Smart Turn download) have not run on a real Windows PC yet.
+
 ### Teach Skyfall your app names and shortcuts
 
 With **Instant commands** enabled, open **Settings → Local commands**. Choose **Save commands**
