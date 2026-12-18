@@ -102,6 +102,44 @@ def _toast_worth_it(ui: Any, elapsed_s: float) -> bool:
     return elapsed_s >= LONG_TASK_TOAST_S
 
 
+def _app_for_notes(spoken: str) -> str | None:
+    """A spoken app name ("excel", "google chrome") -> the process name notes are filed under."""
+    from quick_commands import APP_ALIASES, PROCESS_ALIASES  # noqa: PLC0415
+
+    q = " ".join(spoken.lower().split())
+    return PROCESS_ALIASES.get(q) or PROCESS_ALIASES.get(APP_ALIASES.get(q, q))
+
+
+def lessons_command(app: Any, text: str) -> bool:
+    """"Remember that in Excel the Save button is at the top" / "forget the notes for Excel"."""
+    import lessons  # noqa: PLC0415
+    from config import flag  # noqa: PLC0415
+
+    store = lessons.shared()
+
+    def known(cand: str) -> str | None:
+        key = lessons.app_key(cand).replace(" ", "")
+        return _app_for_notes(cand) or (key if key in store.apps() else None)
+
+    teach = lessons.parse_teach(text, known)
+    if teach is None:
+        return False
+    if not flag(app.cfg, "LESSONS_MEMORY"):
+        _show_notice(app.ui, "Notes are turned off in Settings")
+        return True
+    if teach.kind == "forget":
+        n = store.forget(teach.app) if teach.app else store.clear()
+        _show_notice(app.ui, f"Forgot {n} note{'s' if n != 1 else ''}" if n else "No notes to forget")
+        return True
+    who = teach.app or (osc.foreground_process() if osc.IS_WINDOWS else "")
+    if not who:
+        _show_notice(app.ui, "Say which app: remember that in Excel ...", "error")
+        return True
+    _show_notice(app.ui, "Got it, I'll remember that" if store.add(who, teach.note, taught=True)
+                 else "I already have that note")
+    return True
+
+
 class SkyfallApp:
     def __init__(self, cfg, app, args: argparse.Namespace) -> None:  # noqa: ANN001
         from agent import SkyfallAgent  # noqa: PLC0415
@@ -322,6 +360,8 @@ class SkyfallApp:
         """"Clear the marks", "make the text bigger": Skyfall's own on-screen controls, done at once."""
         from quick_commands import next_text_scale, ui_command  # noqa: PLC0415
 
+        if lessons_command(self, text):
+            return True
         found = ui_command(text)
         if found is None:
             return False
