@@ -262,3 +262,10 @@ def describe(kind: str, label: str) -> str:
     if kind == "scroll":
         return "scroll (nothing moved: probably already at the end)"
     return {"submit": "Enter", "type": "typing"}.get(kind, kind)
+
+
+def noop_note(items: list[dict]) -> str:
+    """For Claude, in screen_context: which of this turn's actions visibly changed nothing."""
+    parts = [f"step {it['i'] + 1}: {describe(it['kind'], it.get('label', ''))}" for it in items[:4]]
+    more = f" (+{len(items) - 4} more)" if len(items) > 4 else ""
+    return "no visible change after " + "; ".join(parts) + more + ". It may not have worked."
