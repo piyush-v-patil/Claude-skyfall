@@ -30,14 +30,18 @@ import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
+from time import perf_counter as _perf_counter
 from typing import Any, Literal, Protocol
 
 import anthropic
 import httpx2
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+import lessons
 import os_control as osc
-from config import SkyfallConfig
+import safety
+import timing
+from config import SkyfallConfig, flag
 from marks_api import Anchor, MarkInfo
 from perception import Observation, Perception
 from telemetry import SessionLogger, Stopwatch, TurnMetrics, now_ms, print_event, print_task_summary, print_turn
@@ -531,9 +535,7 @@ _SECRET_FIELD = re.compile(r"\b(password|passcode|pin|otp|one[- ]time|verificati
 
 def is_send_control(name: str) -> bool:
     """"Send", "Send (Ctrl+Enter)", "Reply all - Alt+R" -> True; "Send feedback", "Sender" -> False."""
-    core = re.sub(r"\(.*?\)", " ", name or "")
-    core = re.split(r"\s+[-–—|]\s+", core)[0]
-    return bool(_SEND_NAME.match(" ".join(core.split()).strip(" .:"))) if core.strip() else False
+    return safety.is_send_name(name)
 _TEXT_TYPES = {"Edit", "Document", "ComboBox"}
 
 
@@ -541,6 +543,14 @@ _TEXT_TYPES = {"Edit", "Document", "ComboBox"}
 class SafetyVerdict:
     title: str
     detail: str
+
+
+def _with_injection(verdict: SafetyVerdict | None, hit: str) -> SafetyVerdict:
+    """Fold "the page is giving orders" into a prompt (or make it the prompt)."""
+    why = f"This page contains text that looks like instructions to an AI: “{hit}”."
+    if verdict is None:
+        return SafetyVerdict("Text on screen is giving orders", f"{why} Continue anyway?")
+    return SafetyVerdict(verdict.title, f"{verdict.detail}  {why}")
 
 
 def assess_risk(step: ActionStep, target_name: str, target_type: str, window_title: str,
@@ -564,7 +574,16 @@ def assess_risk(step: ActionStep, target_name: str, target_type: str, window_tit
                                                           f"({focused_type or 'unknown focus'}).")
     if step.type in ("click", "double_click", "right_click", "middle_click"):
         name = (target_name or "").strip()
-        if name and _DESTRUCTIVE_NAME.search(name):
+        actionable = (target_type or "") not in safety.NOT_ACTIONABLE     # a box named "Delete" is not a button
+        if name and actionable and _DESTRUCTIVE_NAME.search(name):
+            return SafetyVerdict("Allow this action?", f"Click “{name[:60]}” ({target_type or 'control'}).")
+        # Floor rule (always on): the control's own name decides, whatever the model said about it.
+        kind = safety.classify_click(name, target_type)
+        if kind == "payment":
+            return SafetyVerdict("Pay or buy?", f"Click “{name[:60]}”: this spends money or places an order.")
+        if kind == "account":
+            return SafetyVerdict("Sign out or cancel?", f"Click “{name[:60]}”: this signs you out or cancels something.")
+        if kind == "destructive":
             return SafetyVerdict("Allow this action?", f"Click “{name[:60]}” ({target_type or 'control'}).")
         if name.lower() == "close" and _UNSAVED_TITLE.search(window_title or ""):
             return SafetyVerdict("Close with unsaved changes?", f"“{window_title[:60]}” looks unsaved.")
@@ -660,6 +679,10 @@ class ActionExecutor:
         self._last_mark_at = -1e9
         self._notes_seen: set[tuple[str, str]] = set()
         self._pin_texts: list[str] = []         # labels pinned during this task (see drop_pin_echo)
+        # Typed-text and injection guards (safety.py) and the per-app lessons learner (lessons.py).
+        self.guard = safety.TaskGuard(lambda: bool(flag(cfg, "TYPED_TEXT_GUARD")),
+                                      lambda: bool(flag(cfg, "INJECTION_GUARD")))
+        self.learner = lessons.Learner(enabled=lambda: bool(flag(cfg, "LESSONS_MEMORY")))
 
     # ------------------------------------------------------------- marks
     def new_task(self) -> None:
@@ -668,6 +691,9 @@ class ActionExecutor:
         self._notes_seen.clear()
         self._last_mark_key, self._last_mark_at = None, -1e9
         self._pin_texts.clear()
+        guard = getattr(self, "guard", None)
+        if guard is not None:
+            guard.new_task()
 
     def drop_pin_echo(self, message: str) -> str:
         """The reply, minus a sentence that only repeats a mark (pinned this task or still on screen)."""
@@ -759,18 +785,162 @@ class ActionExecutor:
         secs = float(self.cfg.REVIEW_SENDS_S)
         if secs <= 0 or step.type != "click" or not is_send_control(target):
             return True
-        where = anchor or Anchor(x=native[0], y=native[1])
+        return self._run_review(anchor or Anchor(x=native[0], y=native[1]))
+
+    def _run_review(self, where: Anchor) -> bool:
+        """The cancellable countdown by a send control (or the message box). False = cancelled."""
+        if float(self.cfg.REVIEW_SENDS_S) <= 0:
+            return True
         self._input_active(False)              # the card's own Stop must take the user's click
         # The mouse watch keeps running: moving the mouse sets the takeover event, which ends the
         # countdown as a cancel, and the task pauses before anything is sent.
         try:
             hook = getattr(self.ui, "review", None)
             # The card adds "in N s" itself (one source for the countdown): say only what is about to happen.
-            ok = True if hook is None else bool(hook(where, "Sending", secs))
+            ok = True if hook is None else bool(hook(where, "Sending", float(self.cfg.REVIEW_SENDS_S)))
             osc.InputController.check_abort()  # Esc Esc, new words or the mouse during the countdown
             return ok
         finally:
             self._input_active(True)
+
+    # ------------------------------------------- safety guards (safety.py)
+    SEND_CANCELLED = "Stopped before sending: the user cancelled the countdown - do not retry"
+    DENIED = "DENIED by user - do not retry"
+
+    def _front(self, obs: Observation) -> tuple[str, str]:
+        """(process, title) of the window in front now: live on Windows, else from the observation."""
+        proc, title = lessons.app_key(obs.process), obs.window_title
+        if osc.IS_WINDOWS:
+            try:
+                proc = osc.foreground_process() or proc
+                title = osc.window_title(osc.foreground_window()) or title
+            except Exception:  # noqa: BLE001 - a failed lookup falls back to the observation
+                pass
+        return proc, title
+
+    def _focus_of(self) -> tuple[str, str, Any]:
+        """(name, control type, rect) of the control with keyboard focus; blanks when UIA can't say."""
+        try:
+            info = self.perception.uia.focused()
+        except Exception:  # noqa: BLE001
+            info = None
+        if info is None:
+            return "", "", None
+        return getattr(info, "name", "") or "", getattr(info, "type", "") or "", getattr(info, "rect", None)
+
+    def _focus_anchor(self, obs: Observation, rect: Any = None) -> Anchor:
+        """Where the message box is (its rectangle), else the middle of the screen."""
+        r = rect
+        if r is not None:
+            try:
+                return Anchor(rect=(int(r.left), int(r.top), int(r.right), int(r.bottom)))
+            except (AttributeError, TypeError, ValueError):
+                pass
+        cx, cy = obs.monitor.rect.center
+        return Anchor(x=int(cx), y=int(cy))
+
+    def _injection_if_consequential(self, step: ActionStep, name: str, ttype: str) -> str:
+        """The order-giving text on screen, if this click is one that matters (send, delete, pay, sign out)."""
+        if step.type not in CLICK_ACTIONS:
+            return ""
+        name = (name or "").strip()
+        consequential = bool(safety.classify_click(name, ttype)) or bool(
+            name and (ttype or "") not in safety.NOT_ACTIONABLE and _DESTRUCTIVE_NAME.search(name))
+        return self.guard.active_injection() if consequential else ""
+
+    def _ask_injection(self, what: str) -> bool:
+        """The page has been giving orders: ask before ``what`` (open an address, launch an app, send...)."""
+        hit = self.guard.active_injection()
+        if not hit or not self.cfg.CONFIRM_DESTRUCTIVE:
+            return True
+        verdict = SafetyVerdict("Text on screen is giving orders",
+                                f"This page contains text that looks like instructions to an AI: “{hit}”. "
+                                f"Continue to {what}?")
+        ok = self._confirm_verdict(verdict)
+        if ok:
+            self.guard.acknowledge_injection()
+        return ok
+
+    def _gate_typing(self, text: str, obs: Observation) -> tuple[str, bool]:
+        """Before typing ``text``: ("", False) to go ahead, else (why not, it was the send countdown)."""
+        proc, title = self._front(obs)
+        executes = "\n" in text
+        if executes:                                   # a message typed with a newline sends it
+            name, ttype, rect = self._focus_of()
+            if safety.send_context(proc, title, name, ttype, ("enter",)):
+                injected = self.guard.active_injection()
+                if injected and not self._ask_injection("send this message"):
+                    return self.DENIED, False
+                if not self._run_review(self._focus_anchor(obs, rect)):
+                    return self.SEND_CANCELLED, True
+        risk = self.guard.check_typing(text, proc, title)
+        injected = self.guard.active_injection() if (
+            risk or (executes and safety.is_terminal(proc, title))) else ""
+        if risk is not None and self.cfg.CONFIRM_DESTRUCTIVE:
+            shown = f"{risk.detail} Text: “{safety.snippet(text)}”"
+            if risk.strong:
+                shown += " Only allow this if you asked for it."
+            verdict = SafetyVerdict(risk.title, shown)
+            if injected:
+                verdict = _with_injection(verdict, injected)
+            if not self._confirm_verdict(verdict):
+                return self.DENIED, False
+            self.guard.approve(risk)
+            if injected:
+                self.guard.acknowledge_injection()
+        elif risk is None and injected and not self._ask_injection("type a command"):
+            return self.DENIED, False
+        return "", False
+
+    def _gate_hotkey(self, step: ActionStep, obs: Observation) -> tuple[str, bool]:
+        """Enter / Ctrl+Enter: it may run a command typed earlier on this line, or send a message."""
+        keys = tuple(osc.normalize_key_name(k) for k in step.keys or [])
+        if keys not in (("enter",), ("ctrl", "enter"), ("alt", "s")):
+            return "", False
+        proc, title = self._front(obs)
+        if keys == ("enter",):
+            risk = self.guard.check_enter()            # also ends the line
+            if risk is not None and self.cfg.CONFIRM_DESTRUCTIVE:
+                verdict = SafetyVerdict(risk.title, f"{risk.detail} Enter would run it.")
+                if not self._confirm_verdict(verdict):
+                    return self.DENIED, False
+                self.guard.approve(risk)
+        name, ttype, rect = self._focus_of()
+        if safety.send_context(proc, title, name, ttype, keys):
+            if self.guard.active_injection() and not self._ask_injection("send this message"):
+                return self.DENIED, False
+            if not self._run_review(self._focus_anchor(obs, rect)):
+                return self.SEND_CANCELLED, True
+        return "", False
+
+    def _denied(self, i: int, step: ActionStep, rec: dict[str, Any], results: list[StepResult], msg: str,
+                review: bool = False, native: tuple[int, int] | None = None) -> tuple[StepResult, bool]:
+        rec["denied"] = True
+        if review:
+            rec["review_cancelled"] = True
+        results.append(StepResult(i, step.type, False, msg, native, None, rec))
+        self.ui.step(i, "denied")
+        return results[-1], True
+
+    def _safe_observe(self, obs: Observation) -> None:
+        """Each new look at the screen: check it for text that gives orders, note which app it is."""
+        try:
+            self.guard.scan(obs)
+            if not self.learner.app:
+                self.learner.app = lessons.app_key(obs.process)
+        except Exception:
+            log.debug("guard scan failed", exc_info=True)
+
+    def _after_step(self, obs: Observation, step: ActionStep, result: StepResult, ms: float) -> None:
+        """Timing log and lessons for a finished step (best effort, never raises)."""
+        try:
+            if step.type not in MARK_ONLY_ACTIONS and step.type != "wait" and flag(self.cfg, "TIMING_LOG"):
+                timing.shared(self.cfg.LOG_DIR).log(step.type, ms, result.ok)
+            rec = result.log_record or {}
+            self.learner.step(self.learner.app or lessons.app_key(obs.process), step.type,
+                              str(rec.get("name", "")), result.ok, result.detail, denied=bool(rec.get("denied")))
+        except Exception:
+            log.debug("after-step bookkeeping failed", exc_info=True)
 
     # ------------------------------------------------------------- guards
     TALK_TURN_WAIT_S = 30.0
@@ -890,8 +1060,18 @@ class ActionExecutor:
             focused_type = info.type if info else None
         held = self.input.held_modifiers() if step.type in ("hotkey", "key_down") else None
         verdict = assess_risk(step, target_name, target_type, obs.window_title, focused_type, held)
+        injected = self._injection_if_consequential(step, target_name, target_type)
+        if injected:
+            verdict = _with_injection(verdict, injected)
         if verdict is None:
             return True
+        allowed = self._confirm_verdict(verdict, anchor)
+        if allowed and injected:
+            self.guard.acknowledge_injection()
+        return allowed
+
+    def _confirm_verdict(self, verdict: SafetyVerdict, anchor: Anchor | None = None) -> bool:
+        """Ask Allow / Deny. Esc Esc, new words or a takeover while the prompt is up end the task."""
         self._input_active(False)              # the Allow / Deny buttons must take the user's click
         watch = self.cursor_watch
         if watch is not None:
@@ -940,9 +1120,10 @@ class ActionExecutor:
 
     def start_batch(self, obs: Observation) -> BatchRun:
         """Steps can then be run one at a time, e.g. while Claude is still writing the rest."""
+        self._safe_observe(obs)
         return BatchRun(self, obs)
 
-    def _run_step(self, i: int, step: ActionStep, run: BatchRun) -> tuple[StepResult, bool]:
+    def _run_step(self, i: int, step: ActionStep, run: BatchRun) -> tuple[StepResult, bool]:  # noqa: C901
         """-> (result, stop the batch)."""
         obs, inp, results = run.obs, self.input, run.results
         self.ui.step(i, "running")
@@ -1028,6 +1209,9 @@ class ActionExecutor:
                         inp.type_text(tail)           # still submit what is already there
                     detail = f"not typed again: {skip}" + (" (pressed Enter)" if "\n" in tail else "")
                 else:
+                    why, review = self._gate_typing(text, obs)
+                    if why:
+                        return self._denied(i, step, rec, results, why, review)
                     inp.type_text(text)
             elif step.type == "hotkey":
                 rec["keys"] = step.keys
@@ -1038,6 +1222,9 @@ class ActionExecutor:
                     rec["skipped"] = "double enter"
                     detail = "skipped: the text before already ended with Enter"
                 else:
+                    why, review = self._gate_hotkey(step, obs)
+                    if why:
+                        return self._denied(i, step, rec, results, why, review)
                     opens_start = keys in (["win"], ["lwin"], ["win", "s"])
                     before = osc.foreground_window() if opens_start else 0
                     inp.hotkey(step.keys or [])
@@ -1045,6 +1232,8 @@ class ActionExecutor:
                         run.start_menu_from = before      # the next step waits for the Start menu
             elif step.type in ("open_app", "open_url"):
                 rec["text"] = (step.text or "")[:200]
+                if not self._ask_injection("open a web address" if step.type == "open_url" else "open an app"):
+                    return self._denied(i, step, rec, results, self.DENIED)
                 detail = self._open(step)
             elif step.type == "key_down":
                 rec["keys"] = step.keys
@@ -1123,7 +1312,9 @@ class BatchRun:
                                                "user is still holding Ctrl/Shift/Alt/Win - batch not started"))
                 self.stopped = True
                 return False
+        t0 = _perf_counter()          # (not time.*: tests replace this module's clock)
         _result, stop = ex._run_step(len(self.results), step, self)  # noqa: SLF001
+        ex._after_step(self.obs, step, _result, (_perf_counter() - t0) * 1000.0)  # noqa: SLF001
         self.prev = step
         self.stopped = stop
         return not stop
